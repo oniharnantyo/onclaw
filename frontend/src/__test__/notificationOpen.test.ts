@@ -9,9 +9,7 @@
  */
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
-import type {
-  Session,
-} from "../../bindings/github.com/oniharnantyo/buddies/internal/store/models";
+import type { Session } from "../../bindings/github.com/oniharnantyo/buddies/internal/store/models";
 import type { Client } from "../lib/client";
 import { client } from "../lib/client";
 import { useNavStore } from "../stores/nav";
@@ -34,9 +32,7 @@ const mockedClient = client as MockedClient;
 // The deep link reaches the shell through the client's notifications
 // surface; the mock captures the registered handler so a test can fire it
 // without the Wails runtime.
-let handler:
-  | ((event: { kind: string; id: string }) => void)
-  | null = null;
+let handler: ((event: { kind: string; id: string }) => void) | null = null;
 
 let allSessionsResult: Session[] = [];
 
@@ -71,6 +67,8 @@ function session(id: string, agentID: string): Session {
     Effort: "",
     CreatedAt: "2026-01-01T00:00:00Z",
     LastActivityAt: "2026-01-01T00:00:00Z",
+    ArchivedAt: "0001-01-01T00:00:00Z",
+    Preview: "",
   };
 }
 

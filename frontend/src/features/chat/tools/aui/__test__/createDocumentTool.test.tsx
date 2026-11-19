@@ -6,12 +6,14 @@
  * agent; a missing or refused read renders the readable failure state; a
  * rejected call shows the backend's readable error; and the name carries
  * through the result — two results render their own names. The Save As
- * export (add-artifact-save-as design D4) shows only on the desktop build
- * and drives the native save dialog through the client, with the backend's
- * sentinel rejection messages as the UI's match keys. The renderer mounts
- * standalone through the registry map with the shared harness's part props;
- * the Wails client is mocked at the module seam (the sanctioned pattern
- * from toolBodies.test.tsx).
+ * export (add-artifact-save-as design D4; gated on the save-dialog
+ * capability, add-host-capabilities task 3.3) shows only where the host's
+ * capability set advertises it and drives the native save dialog through
+ * the client, with the backend's sentinel rejection messages as the UI's
+ * match keys. The renderer mounts standalone through the registry map with
+ * the shared harness's part props under a CapabilitiesProvider — the
+ * provider defaults to the lib client, which the module seam mocks (the
+ * sanctioned pattern from toolBodies.test.tsx).
  */
 import { act } from "react";
 import { fireEvent, screen, waitFor } from "@testing-library/dom";
@@ -19,11 +21,11 @@ import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { mockedSurface } from "../../../__test__/mockedSurface";
 import { renderUI } from "../../../__test__/test-utils";
-import type { Metadata } from "../../../../../../bindings/github.com/oniharnantyo/buddies/internal/services/models";
 import type {
   Client,
   GeneratedDocumentContent,
 } from "../../../../../lib/client";
+import { CapabilitiesProvider } from "../../../../../lib/capabilities";
 import { dismissToast, getToasts, type Toast } from "../../../../../lib/toasts";
 import { resetCollapseMap } from "../../collapse";
 import { useChatStore } from "../../../store";
@@ -33,10 +35,10 @@ import { toolRenderers } from "../renderers";
 type MockFn = ReturnType<typeof vi.fn>;
 
 /** The mocked client surface this suite drives: the catalog fetch every card
- * triggers on mount, the app metadata the Save As gate reads, and the
- * generated-document bytes read plus the export call. */
+ * triggers on mount, the capability probe the Save As gate reads through the
+ * provider, and the generated-document bytes read plus the export call. */
 type MockedClient = Client & {
-  appInfo: { get: MockFn };
+  appInfo: { capabilities: MockFn };
   settings: { tools: MockFn };
   chat: { generatedDocument: MockFn; saveGeneratedDocumentAs: MockFn };
 };
@@ -51,12 +53,22 @@ const DOC_CONTENT: GeneratedDocumentContent = {
   data: PDF_B64,
 };
 
-/** The desktop metadata the Save As gate passes on (default). */
-const DESKTOP_METADATA: Metadata = {
-  name: "buddies",
-  version: "0.1.0",
-  nativeDialogs: true,
-};
+/** The desktop host's full capability set (spec "Desktop host reports full
+ * set") — the Save As gate passes on it (default). */
+const DESKTOP_CAPABILITIES = [
+  "clipboard",
+  "computer-use",
+  "files-v1",
+  "notifications",
+  "notifications-send",
+  "save-dialog",
+  "takeover",
+  "theme",
+];
+
+/** A host shape without the native dialog (spec "Server host reports
+ * reduced set"): the Save As gate hides on it. */
+const REDUCED_CAPABILITIES = ["files-v1", "notifications"];
 
 /** The export's default resolution: the user-chosen destination. */
 const SAVE_DESTINATION = "/Users/x/Client/report.pdf";
@@ -68,7 +80,9 @@ function makeClient(): MockedClient {
   // through the shared mockedSurface bridge (the audited conversion seam).
   return mockedSurface<MockedClient, object>({
     appInfo: {
-      get: vi.fn(async (): Promise<Metadata> => ({ ...DESKTOP_METADATA })),
+      capabilities: vi.fn(async (): Promise<string[]> => [
+        ...DESKTOP_CAPABILITIES,
+      ]),
     },
     settings: { tools: vi.fn(async (): Promise<never[]> => []) },
     chat: {
@@ -78,6 +92,12 @@ function makeClient(): MockedClient {
       saveGeneratedDocumentAs: vi.fn(
         async (): Promise<string> => SAVE_DESTINATION
       ),
+    },
+    // The takeover availability store registers its gateway-presence
+    // subscription at import time (add-client-takeover task 4.1) whenever
+    // this suite pulls in the tool registry's takeover card.
+    events: {
+      onClientPresence: vi.fn((): (() => void) => () => undefined),
     },
   });
 }
@@ -93,9 +113,9 @@ const mockGenerated = (client as MockedClient).chat.generatedDocument;
 // SAFETY: as above — the mock object carries the export call this suite drives.
 const mockSaveAs = (client as MockedClient).chat.saveGeneratedDocumentAs;
 
-// SAFETY: as above — the mock object carries the metadata probe this suite
-// drives.
-const mockAppInfo = (client as MockedClient).appInfo.get;
+// SAFETY: as above — the mock object carries the capability probe the
+// provider (mounted per renderDoc below) reads this suite's gates through.
+const mockCapabilities = (client as MockedClient).appInfo.capabilities;
 
 beforeEach(async () => {
   vi.clearAllMocks();
@@ -104,9 +124,9 @@ beforeEach(async () => {
   mockGenerated.mockImplementation(
     async (): Promise<GeneratedDocumentContent> => ({ ...DOC_CONTENT })
   );
-  mockAppInfo.mockImplementation(async (): Promise<Metadata> => ({
-    ...DESKTOP_METADATA,
-  }));
+  mockCapabilities.mockImplementation(async (): Promise<string[]> => [
+    ...DESKTOP_CAPABILITIES,
+  ]);
   mockSaveAs.mockImplementation(async (): Promise<string> => SAVE_DESTINATION);
 
   // Leftover toasts would leak into the save-as assertions.
@@ -116,7 +136,6 @@ beforeEach(async () => {
     useChatStore.setState({
       activeAgentID: "a1",
       activeSessionID: "s1",
-      panelTabs: [],
       entries: [],
     });
   });
@@ -135,7 +154,10 @@ type DocToolResult =
   | { ok: true; filename: string; size: number }
   | { ok: false; error: string };
 
-/** Mounts the card for one create_document result. */
+/** Mounts the card for one create_document result. The CapabilitiesProvider
+ * mirrors the app shell's mount (task 3.2): it defaults to the mocked lib
+ * client, so the capability set each scenario needs is arranged on
+ * mockCapabilities. */
 async function renderDoc(
   toolCallId: string,
   result: DocToolResult
@@ -143,17 +165,19 @@ async function renderDoc(
   const Create = toolRenderers.create_document;
 
   return renderUI(
-    <Create
-      {...partProps({
-        toolCallId,
-        toolName: "create_document",
-        argsText: JSON.stringify({
-          markdown: "# Report",
-          filename: result.ok ? result.filename : "report.pdf",
-        }),
-        result: JSON.stringify(result),
-      })}
-    />
+    <CapabilitiesProvider>
+      <Create
+        {...partProps({
+          toolCallId,
+          toolName: "create_document",
+          argsText: JSON.stringify({
+            markdown: "# Report",
+            filename: result.ok ? result.filename : "report.pdf",
+          }),
+          result: JSON.stringify(result),
+        })}
+      />
+    </CapabilitiesProvider>
   );
 }
 
@@ -281,12 +305,8 @@ describe("save as (add-artifact-save-as)", () => {
     return screen.getByTestId("create-doc-save-as");
   }
 
-  it("is hidden when the host reports no native dialogs, and never calls the export", async () => {
-    mockAppInfo.mockResolvedValueOnce({
-      name: "buddies",
-      version: "0.1.0",
-      nativeDialogs: false,
-    });
+  it("is hidden when the host's capability set lacks save-dialog, and never calls the export", async () => {
+    mockCapabilities.mockResolvedValueOnce([...REDUCED_CAPABILITIES]);
 
     const { unmount } = await renderDoc("save-1", {
       ok: true,
@@ -296,9 +316,10 @@ describe("save as (add-artifact-save-as)", () => {
 
     await open("save-1");
 
-    // The gate's probe ran and resolved; the control stays hidden.
+    // The gate's probe ran and resolved once (design D5: one read per
+    // mount); the control stays hidden on the reduced host.
     await waitFor((): void => {
-      expect(mockAppInfo).toHaveBeenCalledTimes(1);
+      expect(mockCapabilities).toHaveBeenCalledTimes(1);
     });
     await act(async () => {});
 

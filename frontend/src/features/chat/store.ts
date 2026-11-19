@@ -44,11 +44,16 @@ import type {
 import type { GroupEvent } from "../../../bindings/github.com/oniharnantyo/buddies/internal/services/models";
 import type { WorkspaceSkill } from "../../../bindings/github.com/oniharnantyo/buddies/internal/services/models";
 import type { ModelCapability } from "../../../bindings/github.com/oniharnantyo/buddies/internal/services/models";
+import type { ChatArchiveResult } from "../../../bindings/github.com/oniharnantyo/buddies/internal/services/models";
+import type { ChatCompactResult } from "../../../bindings/github.com/oniharnantyo/buddies/internal/services/models";
 import type { TurnsChangedEvent } from "../../lib/events";
 import type { Unsubscribe } from "../../lib/transport";
 import { client } from "../../lib/client";
 import { useNavStore } from "../../stores/nav";
 import { mapGroupMessages } from "../groups/groupEntries";
+import { usePanelStore } from "../panel/store";
+import type { PanelTab } from "../panel/types";
+import type { BuddyTabData } from "./components/buddy/BuddyPanel";
 import { useAttachmentStore, type AttachmentChip } from "./attachments";
 import {
   applyEvent,
@@ -56,18 +61,39 @@ import {
   asRichUser,
   entryID,
   expireUnresolvedInputs,
+  hasPendingApproval,
   mergePrepended,
 } from "./entries";
 import type { ToolCatalog } from "./tools/toolDisplay";
-import type {
-  ChatStore,
-  Entry,
-  PanelTab,
-  PickerSkill,
-  QueuedMessage,
-} from "./types";
+import type { ChatStore, Entry, PickerSkill, QueuedMessage } from "./types";
 
 export type { ChatStore, QueuedMessage } from "./types";
+
+/**
+ * The archive refusals' bare sentinel texts (internal/agents/types.go, the
+ * delete guard's two-message precedent): the ChatService wrapping
+ * (internal/services/chat.go, "archive session for agent <id>: archive
+ * session:") prefixes them in the rejected call's message, so the fresh-chat
+ * flow matches the sentinel INSIDE the text — the exact phrases, never a
+ * looser fragment (both read as "turn" wording, and the delete guard's own
+ * refusal carries a different sentence).
+ */
+const ARCHIVE_BUSY_SENTINEL = "the live thread has a turn in flight";
+
+const ARCHIVE_APPROVAL_SENTINEL =
+  "the live thread is waiting on a pending approval";
+
+/**
+ * The compaction refusals' bare sentinel texts (internal/agents/types.go,
+ * the archive guard's two-message precedent): the ChatService wrapping
+ * (internal/services/chat.go, "compact session <id>: ") prefixes them in
+ * the rejected call's message, so the /compact flow matches the sentinel
+ * INSIDE the text — the exact phrases, never a looser fragment.
+ */
+const COMPACT_BUSY_SENTINEL = "the session has a turn in flight";
+
+const COMPACT_APPROVAL_SENTINEL =
+  "the session is waiting on a pending approval";
 
 /** A live terminal outcome of the viewed session (add-live-agent-avatar
  * design D4): reactions are edges, never derivable from a replayed
@@ -105,6 +131,16 @@ export interface ChatStoreExtras {
    * subscriptions.
    */
   runningSessions: Set<string>;
+  /**
+   * Sessions whose in-flight turn is parked on a pending approval
+   * (adopt-single-thread-per-agent): the roster's app-wide waiting source,
+   * beside runningSessions' busy set. The same fold of sources feeds it —
+   * the backend's turns:changed channel (each event carries the whole
+   * app-wide parked set recomputed at emit time) and the boot/focus
+   * re-queries that replace the set wholesale — so a background agent's
+   * paused turn reads "waiting" without ever being opened here.
+   */
+  parkedSessions: Set<string>;
   /** Fetches the next older transcript page and prepends it (task 6.1). */
   loadEarlier: () => Promise<void>;
   /** Deletes the session and its transcript after the UI confirmation
@@ -112,6 +148,18 @@ export interface ChatStoreExtras {
   deleteSession: (sessionID: string) => Promise<void>;
   /** Regenerates a turn's answer as a new variant (task 7.2, design D7). */
   regenerate: (turnID: string) => Promise<void>;
+  /**
+   * The /compact flow for the open session (add-manual-compaction design
+   * D3): compacts the viewed session's context through
+   * client.chat.compactSession and reports whether it ran. A refusal (a
+   * turn in flight, or one parked on a pending approval) and the quiet
+   * no-op surface their reason or note through the store's `error` — the
+   * inline composer notice's slot — and resolve false, so the caller keeps
+   * the composer text. A success sets nothing (the transcript's compaction
+   * marker is the announcement) and resolves true. With no open session it
+   * surfaces the quiet no-op's note without a roundtrip.
+   */
+  compactSession: () => Promise<boolean>;
   /**
    * The send action widened with the attachment keys (task 5.4, design D5).
    * Intersected with the ChatStore member, so existing one-argument callers
@@ -145,13 +193,86 @@ export interface ChatStoreExtras {
    * (viewed) session — a background session's terminal never sets it, and
    * the transcript replay folds in selectSession/loadEarlier never mint one
    * (a reloaded transcript must never react); null on load/init; reset to
-   * null whenever the session switches or clears, beside the panelTabs
-   * resets. Readers react to the object's identity, not its value.
+   * null whenever the session switches or clears. Readers react to the
+   * object's identity, not its value.
    */
   lastTurnOutcome: TurnOutcome | null;
 }
 
 export type ExtendedChatStore = ChatStore & ChatStoreExtras;
+
+/**
+ * The backend-truth turn phase (refine-main-chat-surface design D1): the ONE
+ * derivation every surface that speaks a turn state consumes — the speaking
+ * header's status word and the roster's presence words (adopt-single-thread-
+ * per-agent design D7) — so the two cannot disagree. Computed from the
+ * existing turn state plus the pending-approval keys: the app-wide
+ * `parkedSessions` set is the waiting authority (backend-fed — turns:changed
+ * carries the whole app-wide parked set, boot/focus re-queries replace it;
+ * approvals key to interrupt IDs, so the set is reload-stable), and the
+ * VIEWED thread's own entries refine the open conversation through the
+ * event's transit gap — an approval or browser-attention entry (each keyed
+ * by its interruptID) folds before the turns:changed carrying the parked set
+ * lands. Waiting outranks working: a parked turn is still a turn in flight.
+ */
+export type TurnPhase = "idle" | "working" | "waiting-approval";
+
+/**
+ * The session-level phase (design D1's core, both entry points below funnel
+ * through it): parked → waiting-approval; the viewed thread's pending
+ * approval or attention entry → waiting-approval (the transit-gap read,
+ * exactly the signal the approval card renders against); else a turn in
+ * flight → working; else idle.
+ */
+function sessionTurnPhase(s: ExtendedChatStore, sessionID: string): TurnPhase {
+  if (s.parkedSessions.has(sessionID)) return "waiting-approval";
+
+  if (s.activeSessionID === sessionID && hasPendingApproval(s.entries)) {
+    return "waiting-approval";
+  }
+
+  if (s.runningSessions.has(sessionID)) return "working";
+
+  return "idle";
+}
+
+/**
+ * One conversation's turn phase (design D1), keyed by AGENT id — the roster
+ * row's key: the agent's live thread row joins into the app-wide sets — or
+ * by SESSION id. The key resolves as an agent first: the listing is live-only
+ * (one thread per agent), so a key matching no row is a session-less agent
+ * and the bare key falls through to the session read, where the sets name it
+ * idle — the roster's "no live thread is quiet", unchanged.
+ */
+export function turnPhaseOf(
+  s: ExtendedChatStore,
+  agentOrSessionID: string
+): TurnPhase {
+  const live = s.sessions.find(
+    (row: Session): boolean => row.AgentID === agentOrSessionID
+  );
+
+  return sessionTurnPhase(s, live ? live.ID : agentOrSessionID);
+}
+
+/**
+ * The VIEWED conversation's phase (design D1) — the speaking header's
+ * convenience: the active session's derivation widened with the store's own
+ * busy flag, whose send-synchronous lifecycle (design D7) covers the
+ * dispatch window between send() and the first live event, which the
+ * app-wide sets have not caught up with yet. A waiting phase outranks the
+ * busy read (a parked turn is busy too). No open session — the session-less
+ * empty state or a group surface — is idle: groups have no agent turn phase.
+ */
+export function activeTurnPhase(s: ExtendedChatStore): TurnPhase {
+  if (s.activeSessionID === null) return "idle";
+
+  const phase = sessionTurnPhase(s, s.activeSessionID);
+
+  if (phase !== "idle") return phase;
+
+  return s.busy ? "working" : "idle";
+}
 
 /** Live subscriptions by session id: they persist across session switches so
  * background turns keep their rail indicators (session-row running state). */
@@ -335,9 +456,6 @@ let pendingDeltas: SessionEvent[] = [];
 let pendingFlushHandle: number | null = null;
 
 let nextQueueID = 0;
-
-/** Minted right-panel tab ids (task 8.2). */
-let nextPanelTabID = 0;
 
 /** The in-flight (or settled) catalog load, so `client.tools()` runs once
  * per app run (task 3.3). A failed load resets it — the next call retries. */
@@ -728,7 +846,16 @@ function trackStreamEvent(e: SessionEvent): void {
   }
 }
 
-/** Folds one session's running flag into the per-session set. */
+/**
+ * Folds one session's running flag into the per-session set. A membership
+ * change is also the freshness beat (chat-session-previews design D3): the
+ * all-session listing re-reads through the existing refreshSessions action,
+ * so the rail's preview snippets follow a finished (or started) turn for
+ * ANY agent — one listing query per flip, the identity gate above keeping
+ * the per-event deliveries from querying. The refresh writes only the
+ * `sessions` slice, so it never re-enters this fold nor touches the active
+ * thread's transcript ingest.
+ */
 function setSessionRunning(sessionID: string, running: boolean): void {
   const prev = useChatStore.getState().runningSessions;
 
@@ -739,6 +866,33 @@ function setSessionRunning(sessionID: string, running: boolean): void {
   if (running) next.add(sessionID);
   else next.delete(sessionID);
   useChatStore.setState({ runningSessions: next });
+  void useChatStore.getState().refreshSessions("");
+}
+
+/** Whether two id sets carry the same members (the parked fold's identity
+ * guard: an equal-content set must not churn the store identity — every
+ * turns:changed delivery would otherwise re-render the roster). */
+function sameIDSet(a: Set<string>, b: Set<string>): boolean {
+  if (a.size !== b.size) return false;
+
+  for (const id of a) {
+    if (!b.has(id)) return false;
+  }
+
+  return true;
+}
+
+/**
+ * Replaces the parked set with the backend's authoritative answer
+ * (adopt-single-thread-per-agent): each turns:changed event carries the
+ * app-wide parked set recomputed at emit time, and the boot/focus re-queries
+ * fetch it — the fold lands here. An equal-content set keeps the store state
+ * identity, so unrelated turn flips never re-render the roster.
+ */
+function setParkedSessions(next: Set<string>): void {
+  if (sameIDSet(useChatStore.getState().parkedSessions, next)) return;
+
+  useChatStore.setState({ parkedSessions: next });
 }
 
 /**
@@ -755,6 +909,17 @@ async function syncRunningSessions(): Promise<void> {
     useChatStore.setState({ runningSessions: new Set(running) });
   } catch {
     // Keep the last known set; the next turn flip or focus re-query retries.
+  }
+
+  try {
+    // The parked set seeds beside the running one (adopt-single-thread-
+    // per-agent): an independent fetch so one refusal never starves the
+    // other — each keeps its last known answer for the retry paths.
+    const parked = await client.chat.parkedSessions();
+
+    setParkedSessions(new Set(parked));
+  } catch {
+    // Keep the last known set; the next park flip or focus re-query retries.
   }
 }
 
@@ -912,6 +1077,13 @@ export function connectRunningSessions(): Unsubscribe {
   const offTurns = client.events.onTurnsChanged(
     (event: TurnsChangedEvent): void => {
       setSessionRunning(event.sessionId, event.busy);
+      // The parked set rides every delivery whole (adopt-single-thread-
+      // per-agent): each event carries the backend's app-wide set recomputed
+      // at emit time — park installs and approval resolutions included — so
+      // the roster's waiting state stays honest without a per-session
+      // subscription. Unrelated flips land here too; setParkedSessions
+      // keeps the identity for an equal-content set.
+      setParkedSessions(new Set(event.parked ?? []));
     }
   );
 
@@ -1040,6 +1212,7 @@ function completeTurn(turnID?: string): void {
     // design D6): the next turn counts from zero.
     streamTurns.delete(turnID);
   }
+
   useChatStore.setState({ activeTurnID: null });
   setBusy();
   drainQueue();
@@ -1186,6 +1359,50 @@ async function dispatchGroup(text: string, keys: string[]): Promise<void> {
   setBusy();
 }
 
+/**
+ * The send path's mint (adopt-single-thread-per-agent design D3): the ONLY
+ * session creator for the session-less empty state. client.chat.createSession
+ * is race-safe mint-on-miss — if a telegram message or a scheduled fire
+ * minted the agent's live thread first, it returns that thread and the
+ * desktop joins its conversation instead of minting a sibling. Seeds the
+ * session with the agent's last-used composer override (task 2.1, design
+ * D9); with no sticky default the row stays empty and simply inherits the
+ * agent's configuration. The created (or joined) session opens through
+ * selectAgent (add-grouped-session-rail design D6): the refetched listing
+ * carries the persisted row, so no optimistic insert is needed.
+ */
+async function mintSession(agentID: string): Promise<void> {
+  try {
+    const session = await client.chat.createSession(agentID);
+    // Seed the new session with the agent's last-used composer override
+    // (task 2.1, design D9); with no sticky default the row stays empty and
+    // simply inherits the agent's configuration.
+    const seed = storedOverride(agentID);
+
+    if (seed) {
+      try {
+        await client.chat.setSessionOverrides(
+          session.ID,
+          seed.model,
+          seed.effort
+        );
+      } catch (err: unknown) {
+        // The session stays usable unseeded (it inherits); the failure
+        // still surfaces instead of silently dropping the default.
+        useChatStore.setState({
+          error: errorMessage(err, "Failed to apply defaults"),
+        });
+      }
+    }
+
+    await useChatStore.getState().selectAgent(agentID, session.ID);
+  } catch (err: unknown) {
+    useChatStore.setState({
+      error: errorMessage(err, "Failed to create session"),
+    });
+  }
+}
+
 export const useChatStore = create<ExtendedChatStore>(
   (set: ChatSetState, get: ChatGetState) => ({
     agents: [],
@@ -1216,17 +1433,13 @@ export const useChatStore = create<ExtendedChatStore>(
     oldestSeq: null,
     loadingEarlier: false,
     runningSessions: new Set<string>(),
+    parkedSessions: new Set<string>(),
 
     busy: false,
     dispatching: false,
     activeTurnID: null,
     finishedTurnIDs: new Set<string>(),
     queue: [],
-
-    sidebarCollapsed: false,
-
-    panelTabs: [],
-    activePanelTabID: null,
 
     // add-live-agent-avatar design D4: no outcome until a live terminal of
     // the viewed session arrives.
@@ -1250,6 +1463,31 @@ export const useChatStore = create<ExtendedChatStore>(
           // selection that follows (loadAgentSkills).
           skills: pickerSkills(null, []),
         });
+
+        // The deleted-agent sweep (add-buddy-panel): this fresh all-agents
+        // list is the chat side's authoritative roster, and the one seam a
+        // deletion reflects in — the agents menu deletes while the chat
+        // view is unmounted, and this init re-run lands the updated list on
+        // remount. A buddy tab whose agent is missing from the list is
+        // stale content: the agent, and every row the tab would read, is
+        // gone. The open tabs' own identities are what close — the sweep
+        // reads kind + payload here (the grammar this feature registered),
+        // and the kit's closeIdentities applies the close with the
+        // active-tab fallback.
+        const { tabs, closeIdentities } = usePanelStore.getState();
+
+        const deadIdentities = tabs
+          .filter((t: PanelTab) => t.kind === "buddy")
+          .filter((t: PanelTab) => {
+            // SAFETY: a buddy tab was opened through buddyTab, which shapes
+            // `data` exactly as BuddyTabData declares.
+            const { agentID } = t.data as BuddyTabData;
+
+            return !agents.some((a: Agent) => a.ID === agentID);
+          })
+          .map((t: PanelTab) => t.identity);
+
+        if (deadIdentities.length > 0) closeIdentities(deadIdentities);
       } catch (err: unknown) {
         set({ error: errorMessage(err, "Failed to load chat") });
 
@@ -1356,17 +1594,21 @@ export const useChatStore = create<ExtendedChatStore>(
 
       // The opened session must belong to the agent being selected — with
       // the all-agents list in the store, the plain newest row could belong
-      // to another agent.
+      // to another agent. The listing is LIVE-ONLY (adopt-single-thread-per-
+      // agent design D2: schema v25's partial unique index), so this holds
+      // the agent's live thread or nothing — an archived row never reaches
+      // the frontend.
       const agentSessions = sessions.filter(
         (s: Session): boolean => s.AgentID === agentID
       );
 
-      // An explicit null forces the fresh-chat state (the rail's + button):
-      // no session is picked, none is created — the composer starts empty
-      // and the send path mints the session on the first send. Subscriptions
-      // persist (the keep-set teardown above already closed orphans), so a
-      // background turn in the previously open session keeps streaming and
-      // its rail dot keeps working.
+      // An explicit null lands on the session-less empty state (the archive
+      // flow's landing, design D4/D5): no session is picked, none is created
+      // — the composer starts empty and the send path mints the thread on
+      // the first send. Subscriptions persist (the keep-set teardown above
+      // already closed orphans — an archived thread's subscription dies
+      // exactly here), so a background turn in the previously open session
+      // keeps streaming and its rail dot keeps working.
       if (sessionID === null) {
         set({
           activeSessionID: null,
@@ -1377,8 +1619,6 @@ export const useChatStore = create<ExtendedChatStore>(
           dispatching: false,
           activeTurnID: null,
           finishedTurnIDs: new Set<string>(),
-          panelTabs: [],
-          activePanelTabID: null,
           // Nothing to react for (add-live-agent-avatar design D4).
           lastTurnOutcome: null,
           // The override state resets to inherit; a newly created session is
@@ -1397,6 +1637,13 @@ export const useChatStore = create<ExtendedChatStore>(
         return;
       }
 
+      // The live-thread resolution (adopt-single-thread-per-agent design
+      // D3): the live-only listing holds the agent's thread or nothing —
+      // exactly one row loads its transcript, zero rows land on the
+      // session-less empty state, which is legitimate ONLY for a brand-new
+      // agent or a post-archive one. A stale explicit sessionID (a nav
+      // target naming an archived row) falls through to the same live
+      // resolution instead of opening a hidden session.
       const next =
         sessionID && agentSessions.some((s: Session) => s.ID === sessionID)
           ? sessionID
@@ -1416,16 +1663,14 @@ export const useChatStore = create<ExtendedChatStore>(
           entries: [],
           usage: null,
           loadingSession: false,
-          panelTabs: [],
-          activePanelTabID: null,
           // No session to react for (add-live-agent-avatar design D4).
           lastTurnOutcome: null,
-          // No open session: the override state resets to inherit; a newly
-          // created session is seeded from the sticky default instead.
+          // No open session: the override state resets to inherit; the send
+          // path's mint is seeded from the sticky default instead.
           modelOverride: "",
           effortOverride: "",
-          // The windowing state restarts here too: an agent with no sessions
-          // lands on the same session-less transcript as the rail's +.
+          // The windowing state restarts here too: the session-less
+          // transcript has nothing earlier to load.
           oldestSeq: null,
           loadingEarlier: false,
         });
@@ -1464,9 +1709,6 @@ export const useChatStore = create<ExtendedChatStore>(
         // The windowing state restarts with the session (task 6.1).
         oldestSeq: null,
         loadingEarlier: false,
-        // Spec chat-panels: switching sessions resets the panel to closed.
-        panelTabs: [],
-        activePanelTabID: null,
         // Reactions are edges (add-live-agent-avatar design D4): the session
         // being opened starts with no live outcome — replaying its
         // transcript below must never fire a gesture.
@@ -1624,8 +1866,6 @@ export const useChatStore = create<ExtendedChatStore>(
         effortOverride: "",
         oldestSeq: null,
         loadingEarlier: false,
-        panelTabs: [],
-        activePanelTabID: null,
         lastTurnOutcome: null,
       });
       setBusy();
@@ -1908,8 +2148,6 @@ export const useChatStore = create<ExtendedChatStore>(
         dispatching: false,
         activeTurnID: null,
         finishedTurnIDs: new Set<string>(),
-        panelTabs: [],
-        activePanelTabID: null,
         // Nothing left to react for (add-live-agent-avatar design D4).
         lastTurnOutcome: null,
         modelOverride: "",
@@ -1979,54 +2217,110 @@ export const useChatStore = create<ExtendedChatStore>(
       }));
     },
 
-    // Creation routes through selectAgent for BOTH same-agent and
-    // cross-agent creation (add-grouped-session-rail design D6): the
-    // refetched all-agents listing returns the persisted row — with the
-    // seeded overrides already applied — so no optimistic insert is needed.
-    // Bare calls (the composer's send-path auto-create, the rail's active-
-    // group button) default to the active agent.
-    newSession: async (agentID?: string): Promise<void> => {
-      const target = agentID ?? get().activeAgentID;
-
-      if (!target) return;
-
-      try {
-        const session = await client.chat.createSession(target);
-        // Seed the new session with the agent's last-used composer override
-        // (task 2.1, design D9); with no sticky default the row stays empty
-        // and simply inherits the agent's configuration.
-        const seed = storedOverride(target);
-
-        if (seed) {
-          try {
-            await client.chat.setSessionOverrides(
-              session.ID,
-              seed.model,
-              seed.effort
-            );
-          } catch (err: unknown) {
-            // The session stays usable unseeded (it inherits); the failure
-            // still surfaces instead of silently dropping the default.
-            set({ error: errorMessage(err, "Failed to apply defaults") });
-          }
-        }
-
-        await get().selectAgent(target, session.ID);
-      } catch (err: unknown) {
-        set({ error: errorMessage(err, "Failed to create session") });
-      }
-    },
-
-    // Fresh chat without minting a session (the rail's + button): the view
-    // clears to the empty state and the send path auto-creates the session
-    // on the first send (task 3.4) — exactly the boot state of a
-    // session-less agent, so pressing + never leaves an Untitled row behind.
+    // The /new flow (adopt-single-thread-per-agent design D4/D5): archives
+    // the agent's live thread through client.chat.archiveSession — the same
+    // seam Telegram /new and every scheduled/webhook fire share — then lands
+    // on its session-less empty state (the explicit-null branch of
+    // selectAgent: windowing markers, pending deltas, queue, and turn-phase
+    // state all reset exactly like a fresh chat). Bare calls (the rail's
+    // per-agent + button, the composer's /new command) default to the active
+    // agent. On success a skipped tidy flush's note surfaces through the
+    // store error (the rail toasts it); a refusal — a turn in flight, or one
+    // parked on a pending approval, matched by the exact sentinel texts —
+    // surfaces its reason there and leaves EVERY view state untouched: the
+    // live thread stays open exactly as viewed.
     newChat: async (agentID?: string): Promise<void> => {
       const target = agentID ?? get().activeAgentID;
 
       if (!target) return;
 
+      let result: ChatArchiveResult;
+
+      try {
+        result = await client.chat.archiveSession(target);
+      } catch (err: unknown) {
+        const message = errorMessage(err, "Failed to start a new chat");
+
+        // The refusals (the delete guard's precedent, two messages) match by
+        // their exact sentinel texts inside the wrapped chain — never a
+        // looser fragment. A recognized refusal surfaces its reason alone
+        // (the sentinel sentence onward: the busy guard's text, or the
+        // approval-pending one naming the parked command), dropping the
+        // backend's plumbing prefix; anything else surfaces raw. BOTH leave
+        // every view state untouched.
+        const refusal = message.includes(ARCHIVE_BUSY_SENTINEL)
+          ? message.slice(message.indexOf(ARCHIVE_BUSY_SENTINEL))
+          : message.includes(ARCHIVE_APPROVAL_SENTINEL)
+            ? message.slice(message.indexOf(ARCHIVE_APPROVAL_SENTINEL))
+            : null;
+
+        set({ error: refusal ?? message });
+
+        return;
+      }
+
       await get().selectAgent(target, null);
+
+      // The landing ran first (selectAgent clears the error slot); the
+      // fresh-start flow renders the flush's outcome note — why the tidy
+      // flush was skipped — on top of it, unless the landing itself failed
+      // (its load error is the one that matters). A flushed archive needs no
+      // announcement: the empty composer IS the fresh start.
+      if (!result.flushed && result.note !== "" && get().error === null) {
+        set({ error: result.note });
+      }
+    },
+
+    // The /compact flow (add-manual-compaction design D3): compacts the
+    // open session's context through client.chat.compactSession — the same
+    // entry the automatic 80% gate drives — instead of sending. Unlike /new
+    // the composer's text is the caller's to clear: the action only
+    // REPORTS success, so every refusal and the quiet no-op leave the
+    // draft untouched (spec chat-view "Compact composer command": only a
+    // success clears the composer). Refusals match by the exact sentinel
+    // texts inside the wrapped chain (the archive guard's two-message
+    // precedent) and surface their reason alone — the sentinel sentence
+    // onward, the backend's plumbing prefix dropped; anything else surfaces
+    // raw. Both land in the store error slot, the inline composer notice's
+    // surface. The quiet no-op surfaces the backend's note like a skipped
+    // tidy flush does. A success sets nothing: the compaction marker
+    // arrives through the live event stream and IS the announcement.
+    compactSession: async (): Promise<boolean> => {
+      const sessionID = get().activeSessionID;
+
+      // No open session — the fresh-chat empty state: nothing to compact,
+      // so no roundtrip; the note says why nothing ran.
+      if (!sessionID) {
+        set({ error: "nothing to compact yet" });
+
+        return false;
+      }
+
+      let result: ChatCompactResult;
+
+      try {
+        result = await client.chat.compactSession(sessionID);
+      } catch (err: unknown) {
+        const message = errorMessage(err, "Failed to compact the session");
+
+        const refusal = message.includes(COMPACT_BUSY_SENTINEL)
+          ? message.slice(message.indexOf(COMPACT_BUSY_SENTINEL))
+          : message.includes(COMPACT_APPROVAL_SENTINEL)
+            ? message.slice(message.indexOf(COMPACT_APPROVAL_SENTINEL))
+            : null;
+
+        set({ error: refusal ?? message });
+
+        return false;
+      }
+
+      if (!result.compacted) {
+        set({ error: result.note });
+
+        return false;
+      }
+
+      return true;
     },
 
     // Attachment keys ride the send (task 5.4, design D5): ready uploads
@@ -2048,14 +2342,17 @@ export const useChatStore = create<ExtendedChatStore>(
         return;
       }
 
-      // No open session: create the active agent's session first (task 3.4)
-      // so typing + Enter never silently no-ops. `newSession` selects the
-      // created session through the same path as the rail's new-session
-      // button — exactly one session, no duplicates; on failure it records
-      // the store error and the send is dropped.
+      // No open session: mint the active agent's thread first (task 3.4, the
+      // session-less state's only minter — adopt-single-thread-per-agent
+      // design D3) so typing + Enter never silently no-ops. createSession is
+      // race-safe: a telegram or scheduled fire that minted first returns
+      // its thread and the desktop joins it. On failure the store error is
+      // recorded and the send is dropped.
       if (!get().activeSessionID) {
-        if (!get().activeAgentID) return;
-        await get().newSession();
+        const agentID = get().activeAgentID;
+
+        if (!agentID) return;
+        await mintSession(agentID);
 
         if (!get().activeSessionID) return;
       }
@@ -2180,10 +2477,6 @@ export const useChatStore = create<ExtendedChatStore>(
       });
     },
 
-    toggleSidebar: (): void => {
-      set((prev: ChatStore) => ({ sidebarCollapsed: !prev.sidebarCollapsed }));
-    },
-
     // The tools catalog loads once per app run (task 3.3, design D3): the
     // settings listing supplies the display names and icon keys the card
     // headers render; unknown/MCP names fall back to the raw name at the
@@ -2234,60 +2527,6 @@ export const useChatStore = create<ExtendedChatStore>(
       } catch {
         // Keep the last known list; the next schedules:changed retries.
       }
-    },
-
-    // Panel state is pure view state (task 8.2): opening or closing a tab
-    // touches nothing the turn lifecycle owns, so using the panel mid-turn
-    // can never interrupt a streaming turn.
-    openPanelTab: (tab: Omit<PanelTab, "id">): void => {
-      const existing = get().panelTabs.find(
-        (t: PanelTab) => t.identity === tab.identity
-      );
-
-      // Re-activating a row whose tab is already open must raise it, not
-      // just no-op: the row click is the activation gesture.
-      if (existing !== undefined) {
-        set({ activePanelTabID: existing.id });
-
-        return;
-      }
-
-      nextPanelTabID += 1;
-
-      // SAFETY: the spread of the PanelTab union plus the id re-forms exactly
-      // one union member at runtime; the union's per-member `data` shapes
-      // defeat the structural check, so the re-formed record is asserted.
-      const opened = {
-        ...tab,
-        id: `panel-${nextPanelTabID}`,
-      } as PanelTab;
-
-      set((prev: ChatStore) => ({
-        panelTabs: [...prev.panelTabs, opened],
-        activePanelTabID: opened.id,
-      }));
-    },
-
-    // `null` is the pinned identity tab (design D1): the existing reducers
-    // already read it correctly — closing a non-active tab leaves it, the
-    // last close yields it, and every reset path writes it.
-    activatePanelTab: (id: string | null): void => {
-      set({ activePanelTabID: id });
-    },
-
-    closePanelTab: (id: string): void => {
-      set((prev: ChatStore) => {
-        const panelTabs = prev.panelTabs.filter((t: PanelTab) => t.id !== id);
-
-        return {
-          panelTabs,
-          // Closing the active tab raises the last remaining one.
-          activePanelTabID:
-            prev.activePanelTabID === id
-              ? (panelTabs[panelTabs.length - 1]?.id ?? null)
-              : prev.activePanelTabID,
-        };
-      });
     },
   })
 );

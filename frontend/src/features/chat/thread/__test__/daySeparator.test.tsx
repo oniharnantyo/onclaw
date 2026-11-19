@@ -85,8 +85,22 @@ describe("thread day dividers (task 3.3)", () => {
   });
 
   it("reveals a message's time on hover and focus without reserving space", async () => {
+    // Assistant rows: the user rows' exact time now lives in their author
+    // cue (refine-main-chat-surface design D3), so the hover-revealed time
+    // is asserted on the rows that still carry it.
     const h = await renderThread(
-      fold(prompt(noonLocal(0), "hello"), prompt(noonLocal(0), "again"))
+      fold(
+        ev(Kind.KindAssistantMessage, {
+          occurred_at: noonLocal(0),
+          text: "first answer",
+          turn_id: "t1",
+        }),
+        ev(Kind.KindAssistantMessage, {
+          occurred_at: noonLocal(0),
+          text: "second answer",
+          turn_id: "t2",
+        })
+      )
     );
 
     const times = screen.getAllByTestId("message-time");

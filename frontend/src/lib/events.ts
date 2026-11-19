@@ -7,6 +7,10 @@
 import type {
   ChannelChangedEvent,
   ChannelStateEvent,
+  ClientBridgeAnnounceEvent,
+  ClientBridgeResultEvent,
+  ClientPresenceEvent,
+  ConnectLinkEvent,
   GroupEvent,
   GroupsChangedEvent,
   KnowledgeChangedEvent,
@@ -114,6 +118,19 @@ export const NOTIFICATIONS_OPEN_EVENT = "notifications:open";
 export type { NotificationOpenEvent };
 
 /**
+ * Event requesting the desktop connect form (add-server-switcher design
+ * D7.4): the buddies://connect deep-link intake emits it with the parsed
+ * {url, name}, and the native menu's Add Gateway… item emits it with an
+ * empty url, so the form opens blank. Links carry no secrets (design D4) —
+ * the payload can only prefill url and name; payload is ConnectLinkEvent.
+ */
+export const SERVERS_CONNECT_EVENT = "servers:connect";
+
+/** The generated payload of SERVERS_CONNECT_EVENT, re-exported so callers
+ * keep one import surface beside the constant. */
+export type { ConnectLinkEvent };
+
+/**
  * Event announcing any webhook endpoint mutation (add-webhook-triggers task
  * 7.1): saves, the enable toggle, deletes, and completed self-tests emit it;
  * payload is WebhooksChangedEvent, so the Channels pane's Webhooks section
@@ -124,6 +141,42 @@ export const WEBHOOKS_CHANGED_EVENT = "webhooks:changed";
 /** The generated payload of WEBHOOKS_CHANGED_EVENT, re-exported so callers
  * keep one import surface beside the constant. */
 export type { WebhooksChangedEvent };
+
+/**
+ * Event announcing which client actions the desktop shell's bridge supports
+ * (add-client-takeover task 1.3): emitted by the SHELL into every window —
+ * remote gateway workspaces included — so a viewer page's takeover card
+ * learns the client path exists. The payload is ClientBridgeAnnounceEvent;
+ * Available is false when the bridge withdraws, so offers stop immediately.
+ */
+export const CLIENT_BRIDGE_ANNOUNCE_EVENT = "client-bridge:announce";
+
+/** The generated payload of CLIENT_BRIDGE_ANNOUNCE_EVENT, re-exported so
+ * callers keep one import surface beside the constant. */
+export type { ClientBridgeAnnounceEvent };
+
+/**
+ * Event carrying the desktop shell's answer to one client-bridge request
+ * (add-client-takeover task 1.3): launch accepted, or the fixed refusal
+ * reason. The payload is ClientBridgeResultEvent.
+ */
+export const CLIENT_BRIDGE_RESULT_EVENT = "client-bridge:result";
+
+/** The generated payload of CLIENT_BRIDGE_RESULT_EVENT, re-exported so
+ * callers keep one import surface beside the constant. */
+export type { ClientBridgeResultEvent };
+
+/**
+ * Event announcing that a gateway gained or lost a capable connected client
+ * (add-client-takeover task 4.1): emitted by the gateway to its workspaces,
+ * so pages gate the client takeover path on it. The payload is
+ * ClientPresenceEvent.
+ */
+export const CLIENT_PRESENCE_EVENT = "client:presence";
+
+/** The generated payload of CLIENT_PRESENCE_EVENT, re-exported so callers
+ * keep one import surface beside the constant. */
+export type { ClientPresenceEvent };
 
 /**
  * Event announcing one agent-group's live transcript and task updates

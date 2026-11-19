@@ -18,6 +18,7 @@ import type {
 } from "../../../bindings/github.com/oniharnantyo/buddies/internal/services/models";
 import type { KnowledgeDocument } from "../../lib/client";
 import type { Unsubscribe } from "../../lib/transport";
+import type { PanelTabInput } from "../panel/types";
 
 /**
  * Who authored a group-conversation entry (add-agent-groups design D7): the
@@ -192,56 +193,19 @@ export interface KnowledgeDocTabData {
 }
 
 /**
- * One open right-panel tab (task 8.2). `kind` selects the renderer in the
- * panel's content registry; `identity` deduplicates re-opens of the same
- * content. Sources (task 8.3): prompt documents, workspace files (also
- * serving subagent trajectory files — those are workspace-relative paths in
- * `.tasks/`), workspace directory listings, delegated task trajectories
- * (design D3, spec merge-right-bar-previews), and knowledge documents
- * (add-knowledge-corpus, spec chat-panels).
+ * The chat feature's panel tab payloads (add-panel-host, design D2): the
+ * closed `PanelTab` union moved to the panel kit as the wide
+ * `{ kind, identity, title, data: unknown }` model — type safety lives at
+ * the factory boundary, so these payload interfaces stay here (the factories
+ * shape `data` with them) and each registered renderer narrows its own
+ * `tab.data` back (panelRenderers.tsx).
  */
-export type PanelTab =
-  | {
-      id: string;
-      kind: "prompt-doc";
-      identity: string;
-      title: string;
-      data: PromptDocTabData;
-    }
-  | {
-      id: string;
-      kind: "workspace-file";
-      identity: string;
-      title: string;
-      data: WorkspaceFileTabData;
-    }
-  | {
-      id: string;
-      kind: "workspace-dir";
-      identity: string;
-      title: string;
-      data: WorkspaceDirTabData;
-    }
-  | {
-      id: string;
-      kind: "trajectory";
-      identity: string;
-      title: string;
-      data: TrajectoryTabData;
-    }
-  | {
-      id: string;
-      kind: "knowledge-doc";
-      identity: string;
-      title: string;
-      data: KnowledgeDocTabData;
-    };
 
 /** Builds a knowledge-document preview tab (add-knowledge-corpus): the
  * knowledge panel and the Knowledge menu open documents through this; the
  * identity pins the catalog id, so re-activating the same document raises
  * the open tab instead of duplicating it. */
-export function knowledgeDocTab(doc: KnowledgeDocument): Omit<PanelTab, "id"> {
+export function knowledgeDocTab(doc: KnowledgeDocument): PanelTabInput {
   return {
     kind: "knowledge-doc",
     identity: `knowledge-doc:${doc.id}`,
@@ -323,20 +287,6 @@ export interface ChatStore {
   finishedTurnIDs: Set<string>;
   queue: QueuedMessage[];
 
-  sidebarCollapsed: boolean;
-
-  /** Open right-panel preview tabs (task 8.2); cleared when the session
-   * switches so the panel reopens closed for the new session. */
-  panelTabs: PanelTab[];
-
-  /** The raised tab's id. `null` is the pinned identity tab
-   * (add-pinned-identity-tab, design D1): with no tabs open it is the
-   * identity island, with tabs open it shows the identity view inside the
-   * tab shell while every tab stays listed. Lives in the store because
-   * activations come from outside the bar too (a run-card row click raises
-   * its trajectory tab). */
-  activePanelTabID: string | null;
-
   /** Loads reference data and consumes the nav store's chat target. */
   init: () => Promise<void>;
   /** Loads the agent and opens sessionID; without one, the agent's most
@@ -378,17 +328,13 @@ export interface ChatStore {
    * next group send (design D4). */
   setGroupRecipient: (agentID: string | null) => void;
   /**
-   * Creates a session for `agentID` — the active agent when omitted (the
-   * composer's send-path auto-create calls it bare) — and opens it through
-   * the same selectAgent path for same- and cross-agent creation
-   * (add-grouped-session-rail design D6).
-   */
-  newSession: (agentID?: string) => Promise<void>;
-  /**
-   * Opens a fresh composer for `agentID` — the active agent when omitted —
-   * WITHOUT creating a session row: the chat view clears to the empty
-   * state and the send path mints the session on the first send. The rail's
-   * + button, so pressing it never leaves an Untitled row behind.
+   * The /new flow for `agentID` — the active agent when omitted (adopt-
+   * single-thread-per-agent design D4/D5): archives the agent's live thread
+   * through client.chat.archiveSession and lands on its session-less empty
+   * state; the send path mints the fresh thread on the first send. A skipped
+   * tidy flush's note surfaces through the store's `error`; a refusal (turn
+   * in flight, or parked on a pending approval) surfaces its reason there
+   * and leaves every view state untouched.
    */
   newChat: (agentID?: string) => Promise<void>;
   /** Sends now, queues while a turn is in flight, or — with no open session
@@ -407,14 +353,6 @@ export interface ChatStore {
   /** Cancels the open session's in-flight turn (task 3.3). */
   stop: () => void;
   removeQueued: (id: string) => void;
-  toggleSidebar: () => void;
-  /** Opens a preview tab, raising it; an identical open tab is raised, not
-   * duplicated. */
-  openPanelTab: (tab: Omit<PanelTab, "id">) => void;
-  /** Raises an already-open tab; `null` raises the pinned identity tab
-   * (design D1). */
-  activatePanelTab: (id: string | null) => void;
-  closePanelTab: (id: string) => void;
 }
 
 /** Which of the composer's three trigger-token menus is open. */

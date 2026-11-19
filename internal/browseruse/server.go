@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -28,6 +29,13 @@ const profileArgDesc = "Named browser profile to use (its own persistent cookie 
 type browserTools struct {
 	cfg Config
 	mgr *manager
+	// streamSelected is the begin-time takeover resolution seam
+	// (add-remote-takeover-viewer, design D5): it reports whether a begin
+	// selects the streamed takeover (a display-less host advertising the
+	// takeover-remote capability) instead of the headed relaunch. Nil — the
+	// default — never selects streamed, keeping the headed path byte-identical
+	// until the spawn wiring fills it.
+	streamSelected func() bool
 }
 
 // allowPrivate reports the effective private-network policy: the spawn flag
@@ -47,10 +55,40 @@ func (b *browserTools) profile(arg string) (string, error) {
 // profileResolution is one call's resolved profile: Key is the sessions-map
 // key and the ProfileDir input — a validated profile name, or the bound
 // profile's absolute directory — and Name is the display-only name for
-// receipts. Unbound, Key and Name are the same string.
+// receipts. Unbound, Key and Name are the same string. A machine-backed
+// resolution (add-machine-sandbox task 2.4) carries CDPURL: the session
+// then attaches to the guest Chromium behind that endpoint instead of
+// launching a host Chromium, and Key IS the CDP URL (one machine runs
+// exactly one browser; the host profile directory is unused).
 type profileResolution struct {
-	Key  string
-	Name string
+	Key    string
+	Name   string
+	CDPURL string
+}
+
+// machineResolutionFromKey rebuilds a machine-backed resolution from a
+// sessions key: machine sessions key by their CDP URL (a ws://host:port
+// endpoint can never collide with a named profile — the name contract
+// forbids it — or a bound directory, which must be an absolute path), so a
+// ws:// key rebuilds the resolution losslessly. The attention entries store
+// only the key (the channel calls come back by key), which is what makes
+// this the rebuild seam. ok is false for every non-machine key.
+func machineResolutionFromKey(key string) (profileResolution, bool) {
+	if strings.HasPrefix(key, "ws://") {
+		return profileResolution{Key: key, Name: key, CDPURL: key}, true
+	}
+	return profileResolution{}, false
+}
+
+// resolutionForSessionKey rebuilds a call's session resolution from a stored
+// attention-entry key: machine-backed keys rebuild the attach resolution,
+// every other key (named or bound) rebuilds unbound — the entry's key is
+// already a live session's key in that case, so the acquire never relaunches.
+func resolutionForSessionKey(key string) profileResolution {
+	if prof, ok := machineResolutionFromKey(key); ok {
+		return prof
+	}
+	return profileResolution{Key: key, Name: key}
 }
 
 // resolveProfile is the one seam every handler resolves its profile through
@@ -59,8 +97,15 @@ type profileResolution struct {
 // demand, keys the sessions map, and never touches ValidateBrowserProfile —
 // while any call without the binding resolves exactly like direct CLI use.
 // The values ride the request metadata, never the arguments, so the model can
-// neither see nor influence the binding.
+// neither see nor influence the binding. A machine-backed call
+// (add-machine-sandbox task 2.4, MetaCDPURL) wins over BOTH: the session
+// attaches to the guest Chromium behind the stamped endpoint, the host
+// profile directory is unused (state lives in the machine disk), and the
+// profile argument is ignored exactly like the bound case.
 func (b *browserTools) resolveProfile(req mcp.CallToolRequest, arg string) (profileResolution, error) {
+	if cdp, ok := metaCDPURL(req); ok {
+		return profileResolution{Key: cdp, Name: metaProfileName(req), CDPURL: cdp}, nil
+	}
 	if dir, ok := metaProfileDir(req); ok {
 		// The bound directory is created on first use (private to the user) so
 		// a fresh agent's first action — and its takeover readiness check —
@@ -111,19 +156,50 @@ func metaProfileName(req mcp.CallToolRequest) string {
 	return name
 }
 
+// metaCDPURL parses the machine-backed call's CDP binding
+// (add-machine-sandbox task 2.4): the host-stamped guest CDP endpoint
+// (ws://127.0.0.1:<host port>, the sandbox Resolution.CDPURL shape).
+// Accepted only in that shape — the child must never attach anywhere but a
+// loopback ws endpoint the parent resolved from the sandbox seam; absent or
+// malformed values leave the local resolution paths in charge.
+func metaCDPURL(req mcp.CallToolRequest) (string, bool) {
+	if req.Params.Meta == nil {
+		return "", false
+	}
+	raw, ok := req.Params.Meta.AdditionalFields[MetaCDPURL].(string)
+	if !ok || raw == "" {
+		return "", false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "ws" || u.Host == "" {
+		return "", false
+	}
+	return raw, true
+}
+
 // ctxTimeout bounds one action by the configured action timeout.
 func (b *browserTools) ctxTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(ctx, actionTimeout(b.cfg))
 }
 
 // NewMCPServer builds the Browser Use MCP server: the 11 discrete page tools,
-// the two model-facing handover tools (submit_secret, request_takeover —
-// guarded refusals; the value travels through the parent host only), and the
-// five __-prefixed internal channel tools the parent filters from the model
-// and invokes itself (design D7). The config snapshot comes from the spawn
-// flags (design D8); version tags the server info reported at initialize.
+// the guarded handover tools, and the __-prefixed internal channel tools the
+// parent filters from the model and invokes itself (design D7). The
+// display-bound takeover trio — request_takeover, __request_takeover,
+// __begin_takeover — registers only when the config's TakeoverAvailable is
+// set (add-host-capabilities task 4.2): unregistered, it leaves no
+// model-facing trace, the tool list being the prompt surface. The config
+// snapshot comes from the spawn flags (design D8); version tags the server
+// info reported at initialize.
 func NewMCPServer(cfg Config, version string) *server.MCPServer {
 	b := &browserTools{cfg: cfg, mgr: managerInstance()}
+	// The begin-time selection seam fill (add-remote-takeover-viewer, design
+	// D5): on a spawn whose parent passed --takeover-stream (a display-less
+	// host advertising takeover-remote), every begin selects the streamed
+	// takeover — the display-less begin streams instead of falling through to
+	// the headed relaunch. Without the flag the seam stays nil and the headed
+	// path runs byte-identical.
+	b.applyStreamSelection()
 	s := server.NewMCPServer(ServerName, version)
 	for _, t := range b.toolset() {
 		s.AddTool(t.Tool, t.Handler)
@@ -131,10 +207,28 @@ func NewMCPServer(cfg Config, version string) *server.MCPServer {
 	return s
 }
 
+// applyStreamSelection fills the begin-time takeover resolution seam from the
+// spawn flag (add-remote-takeover-viewer, design D5). Split out of
+// NewMCPServer so the fill itself is testable without the process-singleton
+// manager the server binds.
+func (b *browserTools) applyStreamSelection() {
+	if b.cfg.StreamSelected {
+		b.streamSelected = func() bool { return true }
+	}
+}
+
 // toolset defines the tools with their schemas and handlers: the 11 page
-// tools, the 2 guarded handover tools, and the 5 internal channel tools.
+// tools, the guarded handover tools, and the internal channel tools — all
+// unconditional except the display-bound takeover pair (request_takeover is
+// the model-facing guarded refusal, __request_takeover / __begin_takeover the
+// parent's channel), which registers only when the config's
+// TakeoverAvailable is set (add-host-capabilities task 4.2), and the client
+// jar-delivery channel (__client_takeover_deliver, add-client-takeover),
+// which registers only when TakeoverViaClient is set. The
+// secret-handover family (submit_secret, __request_secret, __deliver_secret)
+// and __resolve_attention are not display-bound and stay unconditional.
 func (b *browserTools) toolset() []server.ServerTool {
-	return []server.ServerTool{
+	tools := []server.ServerTool{
 		{Tool: navigateTool(), Handler: b.handleNavigate},
 		{Tool: snapshotTool(), Handler: b.handleSnapshot},
 		{Tool: clickTool(), Handler: b.handleClick},
@@ -147,13 +241,26 @@ func (b *browserTools) toolset() []server.ServerTool {
 		{Tool: readTool(), Handler: b.handleRead},
 		{Tool: waitTool(), Handler: b.handleWait},
 		{Tool: submitSecretTool(), Handler: b.handleSubmitSecret},
-		{Tool: requestTakeoverTool(), Handler: b.handleTakeover},
 		{Tool: requestSecretTool(), Handler: b.handleRequestSecret},
 		{Tool: deliverSecretTool(), Handler: b.handleDeliverSecret},
-		{Tool: requestTakeoverInternalTool(), Handler: b.handleRequestTakeover},
-		{Tool: beginTakeoverTool(), Handler: b.handleBeginTakeover},
 		{Tool: resolveAttentionTool(), Handler: b.handleResolveAttention},
 	}
+	if b.cfg.TakeoverAvailable {
+		tools = append(tools,
+			server.ServerTool{Tool: requestTakeoverTool(), Handler: b.handleTakeover},
+			server.ServerTool{Tool: requestTakeoverInternalTool(), Handler: b.handleRequestTakeover},
+			server.ServerTool{Tool: beginTakeoverTool(), Handler: b.handleBeginTakeover},
+		)
+	}
+	// The client-jar delivery channel (add-client-takeover) registers only on
+	// spawns whose parent enabled the client resolution: without it the child
+	// neither holds client-mode begins nor accepts delivered jars.
+	if b.cfg.TakeoverViaClient {
+		tools = append(tools,
+			server.ServerTool{Tool: clientTakeoverDeliverTool(), Handler: b.handleClientTakeoverDeliver},
+		)
+	}
+	return tools
 }
 
 // Tool schemas. Each carries its slice of the old tool Info() text; only the
@@ -338,7 +445,7 @@ func (b *browserTools) handleNavigate(ctx context.Context, req mcp.CallToolReque
 	// session lock releases (never hold s.mu while taking the registry's
 	// mutex).
 	var releasedWeakID string
-	res, err := b.withSession(ctx, prof.Key, func(actx context.Context, s *profileSession) (any, error) {
+	res, err := b.withSession(ctx, prof, func(actx context.Context, s *profileSession) (any, error) {
 		// The urlCarriesSecret guard blocks any navigation whose URL would
 		// carry the protected value (design D1's page-echo closure).
 		if err := s.guardNavigation(u.String()); err != nil {
@@ -367,7 +474,7 @@ func (b *browserTools) handleSnapshot(ctx context.Context, req mcp.CallToolReque
 	if err != nil {
 		return errResult(err), nil
 	}
-	res, err := b.withSession(ctx, prof.Key, func(actx context.Context, s *profileSession) (any, error) {
+	res, err := b.withSession(ctx, prof, func(actx context.Context, s *profileSession) (any, error) {
 		// Protection freeze: inspection is refused from request to
 		// scrub-release (design D1).
 		if err := s.guardInspection(); err != nil {
@@ -424,7 +531,7 @@ func (b *browserTools) targetSessionAction(ctx context.Context, req mcp.CallTool
 	if err != nil {
 		return nil, err
 	}
-	return b.withSession(ctx, prof.Key, func(actx context.Context, s *profileSession) (any, error) {
+	return b.withSession(ctx, prof, func(actx context.Context, s *profileSession) (any, error) {
 		return fn(actx, s)
 	})
 }
@@ -447,7 +554,7 @@ func (b *browserTools) handlePressKey(ctx context.Context, req mcp.CallToolReque
 	if !ok {
 		return errResult(fmt.Errorf("browser: unsupported key %q; use Enter, Tab, Escape, Backspace, Delete, Space, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, Home, End, PageUp, PageDown, or a single character", args.Key)), nil
 	}
-	res, err := b.withSession(ctx, prof.Key, func(actx context.Context, s *profileSession) (any, error) {
+	res, err := b.withSession(ctx, prof, func(actx context.Context, s *profileSession) (any, error) {
 		return s.pressKey(actx, key, args.Key)
 	})
 	return renderResult(res, err)
@@ -467,7 +574,7 @@ func (b *browserTools) handleScroll(ctx context.Context, req mcp.CallToolRequest
 	default:
 		return errResult(fmt.Errorf("browser: direction must be up or down, got %q", args.Direction)), nil
 	}
-	res, err := b.withSession(ctx, prof.Key, func(actx context.Context, s *profileSession) (any, error) {
+	res, err := b.withSession(ctx, prof, func(actx context.Context, s *profileSession) (any, error) {
 		return s.scroll(actx, args.Direction)
 	})
 	return renderResult(res, err)
@@ -482,7 +589,7 @@ func (b *browserTools) handleBack(ctx context.Context, req mcp.CallToolRequest) 
 	if err != nil {
 		return errResult(err), nil
 	}
-	res, err := b.withSession(ctx, prof.Key, func(actx context.Context, s *profileSession) (any, error) {
+	res, err := b.withSession(ctx, prof, func(actx context.Context, s *profileSession) (any, error) {
 		return s.back(actx)
 	})
 	return renderResult(res, err)
@@ -497,7 +604,7 @@ func (b *browserTools) handleScreenshot(ctx context.Context, req mcp.CallToolReq
 	if err != nil {
 		return errResult(err), nil
 	}
-	res, err := b.withSession(ctx, prof.Key, func(actx context.Context, s *profileSession) (any, error) {
+	res, err := b.withSession(ctx, prof, func(actx context.Context, s *profileSession) (any, error) {
 		// Protection freeze: inspection is refused from request to
 		// scrub-release (design D1).
 		if err := s.guardInspection(); err != nil {
@@ -530,6 +637,16 @@ const MetaProfileDir = "buddies.dev/profile-dir"
 // profile-name contract, because bound profiles never touch it.
 const MetaProfileName = "buddies.dev/profile-name"
 
+// MetaCDPURL is the _meta key carrying a machine-backed call's guest CDP
+// endpoint (add-machine-sandbox task 2.4): the parent stamps the sandbox
+// Resolution.CDPURL (ws://127.0.0.1:<host port>) on every browser-use call
+// it forwards for a machine-backed agent. A call carrying it attaches to
+// the guest Chromium behind the endpoint — the profile argument and the
+// bound profile directory are both ignored, the guest profile inside the
+// machine disk being the state store. Like every meta key it is
+// host-stamped: the model can neither see nor influence it.
+const MetaCDPURL = "buddies.dev/cdp-url"
+
 // screenshotDir resolves where one screenshot call writes: the meta dir when
 // the host supplied a clean absolute path, otherwise the browser dir's own
 // screenshots/ (direct child use, the CLI, and the tests). The model-visible
@@ -559,7 +676,7 @@ func (b *browserTools) handleCookies(ctx context.Context, req mcp.CallToolReques
 	if err := validateCookiesOp(args); err != nil {
 		return errResult(err), nil
 	}
-	res, err := b.withSession(ctx, prof.Key, func(actx context.Context, s *profileSession) (any, error) {
+	res, err := b.withSession(ctx, prof, func(actx context.Context, s *profileSession) (any, error) {
 		// Protection freeze: inspection is refused from request to
 		// scrub-release (design D1).
 		if err := s.guardInspection(); err != nil {
@@ -601,7 +718,7 @@ func (b *browserTools) handleRead(ctx context.Context, req mcp.CallToolRequest) 
 	if args.MaxLength != nil {
 		maxLength = *args.MaxLength
 	}
-	res, err := b.withSession(ctx, prof.Key, func(actx context.Context, s *profileSession) (any, error) {
+	res, err := b.withSession(ctx, prof, func(actx context.Context, s *profileSession) (any, error) {
 		// Protection freeze + SPA-keep hold: the evaluate paths are refused
 		// for the full protection arc (design D1/D4).
 		if err := s.guardEvaluate(); err != nil {
@@ -621,7 +738,7 @@ func (b *browserTools) handleWait(ctx context.Context, req mcp.CallToolRequest) 
 	if err != nil {
 		return errResult(err), nil
 	}
-	res, err := b.withSession(ctx, prof.Key, func(actx context.Context, s *profileSession) (any, error) {
+	res, err := b.withSession(ctx, prof, func(actx context.Context, s *profileSession) (any, error) {
 		if err := s.waitSettle(actx, args.Ms); err != nil {
 			return nil, err
 		}
@@ -635,8 +752,11 @@ func (b *browserTools) handleWait(ctx context.Context, req mcp.CallToolRequest) 
 // configured timeout, runs fn under the session lock, and exports the cookie
 // jar after the action completes — jar durability is what makes a respawn at
 // the idle boundary safe. A takeover-held session refuses every public tool.
-func (b *browserTools) withSession(ctx context.Context, profile string, fn func(actx context.Context, s *profileSession) (any, error)) (any, error) {
-	return b.withSessionInternal(ctx, profile, func(actx context.Context, s *profileSession) (any, error) {
+// A machine-backed resolution (add-machine-sandbox task 2.4) acquires over
+// the guest CDP endpoint instead of the local launcher; its jar export is a
+// no-op (the guest profile owns its state).
+func (b *browserTools) withSession(ctx context.Context, prof profileResolution, fn func(actx context.Context, s *profileSession) (any, error)) (any, error) {
+	return b.withSessionInternal(ctx, prof, func(actx context.Context, s *profileSession) (any, error) {
 		if err := s.checkHeld(); err != nil {
 			return nil, err
 		}
@@ -647,8 +767,8 @@ func (b *browserTools) withSession(ctx context.Context, profile string, fn func(
 // withSessionInternal is withSession without the takeover-held refusal: the
 // internal handover channel must keep reaching a held session (its own fixed
 // reason codes decide), while public tools never do.
-func (b *browserTools) withSessionInternal(ctx context.Context, profile string, fn func(actx context.Context, s *profileSession) (any, error)) (any, error) {
-	s, release, err := b.mgr.acquire(ctx, b.cfg.BrowserDir, profile, b.cfg)
+func (b *browserTools) withSessionInternal(ctx context.Context, prof profileResolution, fn func(actx context.Context, s *profileSession) (any, error)) (any, error) {
+	s, release, err := b.acquireFor(ctx, prof)
 	if err != nil {
 		return nil, err
 	}
@@ -658,6 +778,18 @@ func (b *browserTools) withSessionInternal(ctx context.Context, profile string, 
 	res, err := fn(actx, s)
 	s.saveCookieJar()
 	return res, err
+}
+
+// acquireFor acquires the resolution's session from the right manager path:
+// a machine-backed resolution attaches over its guest CDP endpoint
+// (add-machine-sandbox task 2.4), every other resolution launches (or
+// reuses) the local Chromium child on the profile directory — today's path,
+// byte-identical.
+func (b *browserTools) acquireFor(ctx context.Context, prof profileResolution) (*profileSession, func(), error) {
+	if prof.CDPURL != "" {
+		return b.mgr.acquireRemote(ctx, prof.CDPURL, b.cfg)
+	}
+	return b.mgr.acquire(ctx, b.cfg.BrowserDir, prof.Key, b.cfg)
 }
 
 // renderResult converts a handler outcome into the tool result: payloads as

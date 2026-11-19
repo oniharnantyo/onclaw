@@ -44,6 +44,8 @@ const sessions: Session[] = [
     Effort: "",
     CreatedAt: "2026-01-01T00:00:00Z",
     LastActivityAt: "2026-01-01T00:00:00Z",
+    ArchivedAt: "0001-01-01T00:00:00Z",
+    Preview: "",
   },
   {
     ID: "s2",
@@ -53,6 +55,8 @@ const sessions: Session[] = [
     Effort: "",
     CreatedAt: "2026-01-01T00:00:00Z",
     LastActivityAt: "2026-01-01T00:00:00Z",
+    ArchivedAt: "0001-01-01T00:00:00Z",
+    Preview: "",
   },
 ];
 
@@ -161,8 +165,6 @@ function resetStore(): void {
     activeTurnID: null,
     finishedTurnIDs: new Set<string>(),
     queue: [],
-    panelTabs: [],
-    activePanelTabID: null,
     // Seeded as running so the first delta's rail flip (setSessionRunning)
     // cannot add a subscriber notification the commit counts would see.
     runningSessions: new Set<string>(["s1"]),

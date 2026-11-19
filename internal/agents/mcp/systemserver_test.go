@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -171,26 +172,56 @@ func (f *supervisorFixture) exitChild(excerpt string) {
 }
 
 func TestSystemBrowserUseRefMatchesContract(t *testing.T) {
-	ref := systemBrowserUseRef("/usr/local/bin/buddies", "/data/browser", SystemServerConfig{
-		DefaultProfile:       "work",
-		Headless:             true,
-		IdleTimeoutSeconds:   45,
-		ActionTimeoutSeconds: 90,
-		AllowPrivate:         true,
-	})
-	require.Equal(t, SystemServerID, ref.ServerID)
-	require.Equal(t, SystemServerID, ref.Name, "the naming pass must yield mcp__browser-use__<tool>")
-	require.Equal(t, TransportStdio, ref.Conn.Transport)
-	require.Equal(t, "/usr/local/bin/buddies", ref.Conn.Command)
-	require.Equal(t, []string{
-		"browser-mcp",
-		"--browser-dir", "/data/browser",
-		"--default-profile", "work",
-		"--headless", "true",
-		"--idle-timeout", "45",
-		"--action-timeout", "90",
-		"--allow-private", "true",
-	}, ref.Conn.Args, "the child argv must match the spawn contract exactly")
+	// The takeover flags ride the spawn argv in every shape
+	// (add-host-capabilities task 4.2, add-client-takeover): the child cannot
+	// consult the parent's capability derivation or the client presence, so
+	// both decisions pass explicitly, always.
+	tests := []struct {
+		name              string
+		takeover          bool
+		takeoverViaClient bool
+		takeoverStream    bool
+	}{
+		{"the host backs takeover, no client", true, false, false},
+		{"the host cannot back takeover", false, false, false},
+		{"a capable client is connected", true, true, false},
+		{"a display-less host streams (add-remote-takeover-viewer)", true, false, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ref := systemBrowserUseRef("/usr/local/bin/buddies", "/data/browser", SystemServerConfig{
+				DefaultProfile:       "work",
+				Headless:             true,
+				IdleTimeoutSeconds:   45,
+				ActionTimeoutSeconds: 90,
+				AllowPrivate:         true,
+				TakeoverAvailable:    tt.takeover,
+				TakeoverViaClient:    tt.takeoverViaClient,
+				StreamSelected:       tt.takeoverStream,
+			})
+			require.Equal(t, SystemServerID, ref.ServerID)
+			require.Equal(t, SystemServerID, ref.Name, "the naming pass must yield mcp__browser-use__<tool>")
+			require.Equal(t, TransportStdio, ref.Conn.Transport)
+			require.Equal(t, "/usr/local/bin/buddies", ref.Conn.Command)
+			// Bool flags ride the attached "--flag=value" form: urfave/cli
+			// bools never consume a following token, so a space-separated
+			// "--takeover false" parses as bare "--takeover" (true) — the
+			// child would register the takeover surface regardless of this
+			// snapshot (add-client-takeover task 5.3 live smoke, leg C).
+			require.Equal(t, []string{
+				"browser-mcp",
+				"--browser-dir", "/data/browser",
+				"--default-profile", "work",
+				"--headless=true",
+				"--idle-timeout", "45",
+				"--action-timeout", "90",
+				"--allow-private=true",
+				"--takeover=" + strconv.FormatBool(tt.takeover),
+				"--takeover-via-client=" + strconv.FormatBool(tt.takeoverViaClient),
+				"--takeover-stream=" + strconv.FormatBool(tt.takeoverStream),
+			}, ref.Conn.Args, "the child argv must match the spawn contract exactly")
+		})
+	}
 }
 
 func TestSystemServerWithoutOptionChangesNothing(t *testing.T) {
@@ -310,7 +341,9 @@ func TestSystemSupervisorSpawnsAtFirstTick(t *testing.T) {
 	require.Equal(t, "browser-mcp", f.spawner.lastRef().Conn.Args[0])
 	require.Contains(t, f.spawner.lastRef().Conn.Args, "--browser-dir")
 	require.Contains(t, f.spawner.lastRef().Conn.Args, "/data/browser")
-	require.Contains(t, f.spawner.lastRef().Conn.Args, "--allow-private")
+	// Bool flags ride the attached form (urfave/cli bools never consume a
+	// following token — see systemBrowserUseRef).
+	require.Contains(t, f.spawner.lastRef().Conn.Args, "--allow-private=false")
 
 	state, ok = f.m.SystemServerState(SystemServerID)
 	require.True(t, ok)
@@ -460,12 +493,12 @@ func TestSystemSupervisorDefersConfigRestartWhileCallsInFlight(t *testing.T) {
 	require.NotEqual(t, f.spawner.lastRef().Conn.Args[1:], []string{
 		"browser-mcp", "--browser-dir", "/data/browser",
 		"--default-profile", "default",
-		"--headless", "true",
+		"--headless=true",
 		"--idle-timeout", "30", "--action-timeout", "60",
-		"--allow-private", "false",
+		"--allow-private=false",
 	}, "the respawn must carry the new snapshot")
-	require.Equal(t, "false", f.spawner.lastRef().Conn.Args[6], "headless=false reached the argv")
-	require.Equal(t, "true", f.spawner.lastRef().Conn.Args[12], "allow-private=true reached the argv")
+	require.Equal(t, "--headless=false", f.spawner.lastRef().Conn.Args[5], "headless=false reached the argv (attached bool form)")
+	require.Equal(t, "--allow-private=true", f.spawner.lastRef().Conn.Args[10], "allow-private=true reached the argv (attached bool form)")
 }
 
 func TestSystemSupervisorRestartsConfigImmediatelyWhenIdle(t *testing.T) {
@@ -491,7 +524,7 @@ func TestSystemSupervisorEntryExemptFromIdleSweep(t *testing.T) {
 	// Backdate past the idle TTL, then sweep: the supervised entry survives —
 	// the supervisor owns that child's lifecycle.
 	f.m.mu.Lock()
-	f.m.entries[key{SystemServerID}].lastUsed = time.Now().Add(-2 * DefaultIdleTTL)
+	f.m.entries[key{serverID: SystemServerID}].lastUsed = time.Now().Add(-2 * DefaultIdleTTL)
 	f.m.mu.Unlock()
 	f.m.sweepIdle()
 
@@ -517,7 +550,7 @@ func TestSystemSupervisorToolsNeverDialDirectly(t *testing.T) {
 
 	// A missing entry (before any attempt) reports starting, still no dial.
 	f.m.mu.Lock()
-	delete(f.m.entries, key{SystemServerID})
+	delete(f.m.entries, key{serverID: SystemServerID})
 	f.m.mu.Unlock()
 	_, err = f.m.Tools(context.Background(), ref)
 	require.Error(t, err)

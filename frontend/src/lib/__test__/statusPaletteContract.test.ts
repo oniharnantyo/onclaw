@@ -86,26 +86,30 @@ describe("status palette contract (design D2: token-only status hues)", () => {
   // The source scans walk every frontend file; the 5s default is a
   // coin-flip under the full suite's parallel load, so these carry an
   // explicit budget (the earlier full-run flakes were timeouts, not hits).
-  it("production source carries no palette-encoded status classes", { timeout: 30_000 }, () => {
-    const violations: { file: string; classes: string[] }[] = [];
+  it(
+    "production source carries no palette-encoded status classes",
+    { timeout: 30_000 },
+    () => {
+      const violations: { file: string; classes: string[] }[] = [];
 
-    for (const file of walk(SRC)) {
-      const id = rel(file);
+      for (const file of walk(SRC)) {
+        const id = rel(file);
 
-      if (KNOWN_LATE.some((late) => id === rel(late))) continue;
+        if (KNOWN_LATE.some((late) => id === rel(late))) continue;
 
-      const body = stripComments(readFileSync(file, "utf8"));
-      const hits = [...body.matchAll(PALETTE_CLASS)].map((m) => m[1]);
+        const body = stripComments(readFileSync(file, "utf8"));
+        const hits = [...body.matchAll(PALETTE_CLASS)].map((m) => m[1]);
 
-      if (hits.length > 0) {
-        if (KNOWN_NON_STATUS.some((skip) => id === rel(skip))) continue;
+        if (hits.length > 0) {
+          if (KNOWN_NON_STATUS.some((skip) => id === rel(skip))) continue;
 
-        violations.push({ file: id, classes: hits });
+          violations.push({ file: id, classes: hits });
+        }
       }
-    }
 
-    expect(violations).toEqual([]);
-  });
+      expect(violations).toEqual([]);
+    }
+  );
 
   // Fill-tier-as-text ban (re-audit 2026-11-02): the lifted tiers exist so
   // small text never rides the raw fills — the baseline's 1.92:1 composer
@@ -115,28 +119,33 @@ describe("status palette contract (design D2: token-only status hues)", () => {
   // for the D2 large-glyph rule (≥18px or bold, 3:1 suffices) — a grep
   // cannot judge size, so that half is review-enforced and pinned by the
   // re-based small-text sites.
-  it("small status text uses the lifted tiers, never the raw fills", { timeout: 30_000 }, () => {
-    const FILL_AS_TEXT =
-      /(?:^|[\s"'`])((?:[a-z0-9-]+:)*text-(?:warn|danger))(?=$|["'`\s])/g;
+  it(
+    "small status text uses the lifted tiers, never the raw fills",
+    { timeout: 30_000 },
+    () => {
+      const FILL_AS_TEXT =
+        /(?:^|[\s"'`])((?:[a-z0-9-]+:)*text-(?:warn|danger))(?=$|["'`\s])/g;
 
-    const planted = `<p className="text-[11px] text-warn">Stopped</p>`;
-    expect(planted.match(FILL_AS_TEXT)).not.toBeNull();
-    // The tier utilities must not trip the ban, and fill-derived non-text
-    // utilities (bg-/border-/opacity variants) are not text.
-    expect(`"text-warntext text-dangertext"`.match(FILL_AS_TEXT)).toBeNull();
-    expect(`"bg-danger/10 border-danger/40"`.match(FILL_AS_TEXT)).toBeNull();
+      const planted = `<p className="text-[11px] text-warn">Stopped</p>`;
+      expect(planted.match(FILL_AS_TEXT)).not.toBeNull();
+      // The tier utilities must not trip the ban, and fill-derived non-text
+      // utilities (bg-/border-/opacity variants) are not text.
+      expect(`"text-warntext text-dangertext"`.match(FILL_AS_TEXT)).toBeNull();
+      expect(`"bg-danger/10 border-danger/40"`.match(FILL_AS_TEXT)).toBeNull();
 
-    const violations: { file: string; classes: string[] }[] = [];
+      const violations: { file: string; classes: string[] }[] = [];
 
-    for (const file of walk(SRC)) {
-      const body = stripComments(readFileSync(file, "utf8"));
-      const hits = [...body.matchAll(FILL_AS_TEXT)].map((m) => m[1]);
+      for (const file of walk(SRC)) {
+        const body = stripComments(readFileSync(file, "utf8"));
+        const hits = [...body.matchAll(FILL_AS_TEXT)].map((m) => m[1]);
 
-      if (hits.length > 0) violations.push({ file: rel(file), classes: hits });
+        if (hits.length > 0)
+          violations.push({ file: rel(file), classes: hits });
+      }
+
+      expect(violations).toEqual([]);
     }
-
-    expect(violations).toEqual([]);
-  });
+  );
 
   it("the late-wave allowance still points at real palette hits", () => {
     // Every KNOWN_LATE entry must still offend — when the owning wave

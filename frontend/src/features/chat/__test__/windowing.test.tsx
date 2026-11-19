@@ -44,6 +44,8 @@ const sessions: Session[] = [
     Effort: "",
     CreatedAt: "2026-01-01T00:00:00Z",
     LastActivityAt: "2026-01-01T00:00:00Z",
+    ArchivedAt: "0001-01-01T00:00:00Z",
+    Preview: "",
   },
 ];
 

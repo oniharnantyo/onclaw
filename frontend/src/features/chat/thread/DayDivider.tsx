@@ -126,14 +126,13 @@ export function ChatDayDivider({ at }: { at: string }): ReactElement | null {
 }
 
 /** The message's own time of day, revealed on hover or focus without
- * reserving space (`hidden` until the group hover/focus-within fires).
- * `side` picks which edge of the message it hangs beside: assistant content
- * is left-aligned (time to its right), user bubbles right-aligned (time to
- * their left). Reads the current message scope. */
+ * reserving space (`hidden` until the group hover/focus-within fires). It
+ * hangs to the right of left-aligned assistant content. Reads the current
+ * message scope. */
 export function MessageTime({
-  side,
+  side: _side,
 }: {
-  side: "start" | "end";
+  side: "end";
 }): ReactElement | null {
   const createdAt = useAuiState((s: AssistantState) => s.message.createdAt);
 
@@ -144,7 +143,7 @@ export function MessageTime({
       data-testid="message-time"
       className={cn(
         "pointer-events-none absolute top-1 hidden font-mono text-[10px] tabular-nums text-muted-foreground group-hover/msg:block group-focus-within/msg:block",
-        side === "end" ? "start-full ms-2" : "end-full me-2"
+        "start-full ms-2"
       )}
     >
       {TIME_FORMAT.format(createdAt)}

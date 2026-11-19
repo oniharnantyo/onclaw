@@ -14,6 +14,7 @@ import { act } from "react";
 import type { ReactElement } from "react";
 import { mockedSurface } from "../../__test__/mockedSurface";
 import { renderUI } from "../../__test__/test-utils";
+import { CapabilitiesProvider } from "../../../../lib/capabilities";
 import { vi } from "vite-plus/test";
 
 import {
@@ -236,16 +237,47 @@ export interface ThreadHarness {
   unmount: () => Promise<void>;
 }
 
-export async function renderThread(entries: Entry[]): Promise<ThreadHarness> {
+/** Optional mount knobs: `capabilities` mounts the app shell's
+ * CapabilitiesProvider (add-host-capabilities task 3.2) over the thread and
+ * resolves its one read with the given set — the scenarios that exercise
+ * capability-gated affordances (the artifacts Save-As chip) inject their
+ * host shape here; omitted, no provider mounts and the context's safe
+ * default applies (everything gated off). */
+export interface RenderThreadOptions {
+  capabilities?: string[];
+}
+
+export async function renderThread(
+  entries: Entry[],
+  options: RenderThreadOptions = {}
+): Promise<ThreadHarness> {
   await act(async () => {
     useChatStore.setState({ entries });
   });
 
-  const { container, unmount } = await renderUI(
+  const surface = (
     <ChatRuntimeProvider>
       <AuiProbe />
       <ChatThread />
     </ChatRuntimeProvider>
+  );
+
+  const { container, unmount } = await renderUI(
+    options.capabilities === undefined ? (
+      surface
+    ) : (
+      <CapabilitiesProvider
+        client={mockedSurface<Client, object>({
+          appInfo: {
+            capabilities: vi.fn(async (): Promise<string[]> => [
+              ...options.capabilities!,
+            ]),
+          },
+        })}
+      >
+        {surface}
+      </CapabilitiesProvider>
+    )
   );
 
   // SAFETY: the transcript testid renders the viewport div by contract, and

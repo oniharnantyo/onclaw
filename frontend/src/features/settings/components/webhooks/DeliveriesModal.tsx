@@ -44,11 +44,13 @@ export function DeliveriesModal({
   const [deliveries, setDeliveries] = useState<WebhookDeliveryView[] | null>(
     null
   );
+
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const openChat = useNavStore(
     (s: ReturnType<typeof useNavStore.getState>) => s.openChat
   );
+
   const openGroup = useNavStore(
     (s: ReturnType<typeof useNavStore.getState>) => s.openGroup
   );
@@ -120,9 +122,11 @@ export function DeliveriesModal({
         <SettingsList testId="webhook-deliveries-list">
           {deliveries.map((row: WebhookDeliveryView) => {
             const tone = outcomeTone(row.outcome);
+
             const dispatched =
               (row.sessionId !== "" || row.messageId !== "") &&
               (row.outcome === "accepted" || row.outcome === "ran");
+
             // Auth failures (and dispatch failures) read in the lifted
             // danger ink so a silently rotated secret jumps out of the log
             // (spec: "auth failure is diagnosable").

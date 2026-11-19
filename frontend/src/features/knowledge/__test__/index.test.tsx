@@ -8,7 +8,12 @@
  * confirm dialog; promote/demote call setScope with the right args; the
  * description editor calls setDescription; a markdown document grows the
  * Raw|Preview toggle; and `knowledge:changed` triggers a coalesced refetch.
- * The lib client is mocked wholesale (the scheduler suite's pattern).
+ * The transport switch (add-remote-file-transfer task 2.4): on a files-v1
+ * host the modal upload rides the chunked route with the knowledge block
+ * and the preview reads the document route (the PDF blob typed from
+ * doc.mime), never the binding; on a binding host neither route is
+ * fetched. The lib client is mocked wholesale (the scheduler suite's
+ * pattern).
  */
 import { act } from "react";
 import { fireEvent, screen, waitFor } from "@testing-library/dom";
@@ -22,8 +27,10 @@ import {
 } from "vite-plus/test";
 
 import type { Agent } from "../../../../bindings/github.com/oniharnantyo/buddies/internal/store/models";
+import { setCapabilitySnapshot } from "../../../lib/capabilities";
 import type { Client, KnowledgeDocument } from "../../../lib/client";
 import type { KnowledgeChangedEvent } from "../../../lib/events";
+import { resetFileTransportForTests } from "../../../lib/files";
 import { renderUI } from "../../../__test__/test-utils";
 import { useNavStore } from "../../../stores/nav";
 
@@ -166,6 +173,26 @@ const agents: Agent[] = [
 
 const unmounts: Array<() => Promise<void>> = [];
 
+/** The global fetch stub the chunked scenarios route through; the binding
+ * scenarios never reach it. */
+const fetchMock =
+  vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>();
+
+/** A JSON 2xx response (the routes' success shapes). */
+function jsonResponse(payload: unknown): Response {
+  return new Response(JSON.stringify(payload), {
+    status: 200,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+/** jsdom lacks the blob URL factory; the PDF preview test stubs it. */
+const createObjectURL = vi.fn<(obj: Blob | MediaSource) => string>(
+  (): string => "blob:mock-url"
+);
+
+const revokeObjectURL = vi.fn<(fileURL: string) => void>((): void => undefined);
+
 async function renderView(): Promise<void> {
   const view = await renderUI(<KnowledgeView />);
 
@@ -217,6 +244,14 @@ function fireKnowledgeChanged(): void {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  // The per-session transport decision resets per scenario; the null
+  // snapshot selects the binding default the legacy scenarios expect.
+  setCapabilitySnapshot(null);
+  resetFileTransportForTests();
+  fetchMock.mockReset();
+  vi.stubGlobal("fetch", fetchMock);
+  window.URL.createObjectURL = createObjectURL;
+  window.URL.revokeObjectURL = revokeObjectURL;
   docs = [
     makeDoc(),
     makeDoc({
@@ -241,6 +276,9 @@ afterEach(async (): Promise<void> => {
   }
 
   document.body.innerHTML = "";
+  vi.unstubAllGlobals();
+  setCapabilitySnapshot(null);
+  resetFileTransportForTests();
 });
 
 describe("KnowledgeView", () => {
@@ -616,5 +654,179 @@ describe("KnowledgeView", () => {
     const error = await waitFor(() => screen.getByTestId("knowledge-error"));
 
     expect(error.textContent).toContain("store unavailable");
+  });
+});
+
+describe("the transport switch (add-remote-file-transfer task 2.4)", () => {
+  it("the chunked route serves the preview text and the binding read is never made", async () => {
+    setCapabilitySnapshot(["files-v1"]);
+
+    fetchMock.mockImplementation(
+      async (input: RequestInfo | URL): Promise<Response> => {
+        expect(String(input)).toBe("/v1/files/knowledge/d2");
+
+        return new Response("hello", {
+          status: 200,
+          headers: { "Content-Type": "text/plain" },
+        });
+      }
+    );
+
+    await renderView();
+    await waitFor(() => screen.getByTestId("knowledge-row-d2"));
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("knowledge-row-d2"));
+    });
+
+    const content = await waitFor(() =>
+      screen.getByTestId("knowledge-preview-content")
+    );
+
+    // Same rendered state as the binding path: the decoded text.
+    expect(content.textContent).toBe("hello");
+
+    // Selection drove the switch: chunked → route fetch, NO binding call.
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(mockedClient.knowledge.content).not.toHaveBeenCalled();
+  });
+
+  it("the chunked route serves the preview PDF as a blob typed from doc.mime", async () => {
+    setCapabilitySnapshot(["files-v1"]);
+
+    docs = [
+      makeDoc({
+        id: "d-pdf",
+        filename: "report.pdf",
+        mime: "application/pdf",
+        size: 3,
+      }),
+    ];
+
+    fetchMock.mockImplementation(
+      async (input: RequestInfo | URL): Promise<Response> => {
+        expect(String(input)).toBe("/v1/files/knowledge/d-pdf");
+
+        return new Response(new Uint8Array([1, 2, 3]), {
+          status: 200,
+          // The route serves raw bytes (octet-stream); the FE types the
+          // blob from the document's own mime.
+          headers: { "Content-Type": "application/octet-stream" },
+        });
+      }
+    );
+
+    await renderView();
+    await waitFor(() => screen.getByTestId("knowledge-row-d-pdf"));
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("knowledge-row-d-pdf"));
+    });
+
+    const embed = await waitFor(() =>
+      screen.getByTestId("knowledge-preview-pdf")
+    );
+
+    // The same blob-URL embed the binding path renders.
+    expect(embed.getAttribute("data")).toBe("blob:mock-url");
+
+    const blob = createObjectURL.mock.calls[0]?.[0] as Blob;
+
+    expect(blob.type).toBe("application/pdf");
+    expect(blob.size).toBe(3);
+    expect(mockedClient.knowledge.content).not.toHaveBeenCalled();
+  });
+
+  it("the binding preview keeps the binding read and never fetches the route", async () => {
+    await renderView();
+    await waitFor(() => screen.getByTestId("knowledge-row-d2"));
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("knowledge-row-d2"));
+    });
+
+    const content = await waitFor(() =>
+      screen.getByTestId("knowledge-preview-content")
+    );
+
+    expect(content.textContent).toBe("hello");
+    expect(mockedClient.knowledge.content).toHaveBeenCalledWith("d2");
+
+    // Selection drove the switch: binding → binding call, NO fetch.
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("the upload modal rides the chunked route with the knowledge block", async () => {
+    setCapabilitySnapshot(["files-v1"]);
+
+    fetchMock.mockImplementation(
+      async (
+        input: RequestInfo | URL,
+        init?: RequestInit
+      ): Promise<Response> => {
+        const url = String(input);
+
+        if (url === "/v1/files/uploads" && init?.method === "POST") {
+          // The modal's scope choice and description ride the init, the
+          // same placement the binding call carries; the description
+          // travels inside the knowledge block.
+          expect(JSON.parse(String(init.body))).toEqual({
+            name: "runbook.txt",
+            mime: "text/plain",
+            size: 5,
+            target: "knowledge",
+            knowledge: {
+              scope: "agent",
+              agentID: "a1",
+              description: "ops doc",
+            },
+          });
+
+          return jsonResponse({ uploadId: "up-m" });
+        }
+
+        if (url === "/v1/files/uploads/up-m/chunks/0") {
+          return jsonResponse({ received: 5 });
+        }
+
+        if (url === "/v1/files/uploads/up-m/commit") {
+          return jsonResponse({
+            id: "doc-route",
+            name: "runbook.txt",
+            mime: "text/plain",
+          });
+        }
+
+        throw new Error(`unexpected fetch: ${init?.method ?? "GET"} ${url}`);
+      }
+    );
+
+    await renderView();
+    await waitFor(() => screen.getByTestId("knowledge-row-d1"));
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("btn-upload-knowledge"));
+    });
+    await chooseFile(
+      new File(["hello"], "runbook.txt", { type: "text/plain" })
+    );
+
+    await act(async () => {
+      fireEvent.change(selectOf("knowledge-upload-scope"), {
+        target: { value: "a1" },
+      });
+      fireEvent.change(inputOf("knowledge-upload-description"), {
+        target: { value: "ops doc" },
+      });
+      fireEvent.click(screen.getByTestId("btn-confirm-upload"));
+    });
+
+    // The upload resolved: the modal closed, nothing surfaced as an error,
+    // and the binding upload was never made.
+    await waitFor(() =>
+      expect(screen.queryByTestId("knowledge-upload-modal")).toBeNull()
+    );
+    expect(mockedClient.knowledge.upload).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("knowledge-upload-error")).toBeNull();
   });
 });

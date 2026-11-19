@@ -1,8 +1,10 @@
 /**
  * Shell tests (redesign-shell-layout tasks 1.1–1.3): the quiet textless
  * strip, the Settings full-island swap of the Sessions island, and the
- * persisted rail collapse. The heavy view modules are mocked wholesale; the
- * real SessionRail renders against a seeded chat store.
+ * persisted rail hide (compact-nav-rail: the icon rail is the rail's
+ * permanent grammar; hiding folds it to zero while mounted). The heavy view
+ * modules are mocked wholesale; the real SessionRail renders against a
+ * seeded chat store.
  */
 import { act, createElement, type ReactElement } from "react";
 import { fireEvent, screen, within } from "@testing-library/dom";
@@ -23,15 +25,36 @@ import { renderUI } from "./test-utils";
 // The shell subscribes to the settings signal and the notification deep
 // links (add-desktop-notifications task 6.3), and the theme store's platform
 // sync touches windowTheme; all route through the mocked client.
+// add-host-capabilities 3.2: the mounted CapabilitiesProvider probes the
+// host's capability set once on mount — a rejected read is the safe default
+// (the empty set), and the shell tests gate on nothing.
 vi.mock("../lib/client", () => ({
   client: {
+    appInfo: {
+      capabilities: vi.fn(async (): Promise<string[]> => [
+        "files-v1",
+        "notifications",
+      ]),
+    },
     events: {
       onSettingsOpen: vi.fn((_handler: () => void) => (): void => undefined),
+      // The desktop rail's workspace switcher (add-server-switcher tasks
+      // 1.2/1.3) boots through these on its desktop-gated init; an empty
+      // registry and no pending link keep the shell tests quiet.
+      onServersConnect: vi.fn((_handler: () => void) => (): void => undefined),
     },
     notifications: {
       onNotificationOpen: vi.fn(
         (_handler: () => void) => (): void => undefined
       ),
+    },
+    servers: {
+      list: vi.fn(async () => []),
+      add: vi.fn(async () => null),
+      remove: vi.fn(async (): Promise<void> => undefined),
+      probe: vi.fn(async () => ({ alive: true, status: 200 })),
+      open: vi.fn(async (): Promise<void> => undefined),
+      takePendingConnect: vi.fn(async () => null),
     },
     windowTheme: {
       setLight: vi.fn((): Promise<void> => Promise.resolve()),
@@ -98,6 +121,8 @@ const sessions: Session[] = [
     Effort: "",
     CreatedAt: "2026-01-01T00:00:00Z",
     LastActivityAt: "2026-01-01T00:00:00Z",
+    ArchivedAt: "0001-01-01T00:00:00Z",
+    Preview: "",
   },
   {
     ID: "s2",
@@ -107,6 +132,8 @@ const sessions: Session[] = [
     Effort: "",
     CreatedAt: "2026-01-02T00:00:00Z",
     LastActivityAt: "2026-01-02T00:00:00Z",
+    ArchivedAt: "0001-01-01T00:00:00Z",
+    Preview: "",
   },
   {
     ID: "s3",
@@ -116,6 +143,8 @@ const sessions: Session[] = [
     Effort: "",
     CreatedAt: "2026-01-03T00:00:00Z",
     LastActivityAt: "2026-01-03T00:00:00Z",
+    ArchivedAt: "0001-01-01T00:00:00Z",
+    Preview: "",
   },
 ];
 
@@ -138,12 +167,6 @@ function railNav(): HTMLElement {
   return railAside().querySelector("nav") as HTMLElement;
 }
 
-async function clickToggle(): Promise<void> {
-  await act(async () => {
-    fireEvent.click(screen.getByTestId("btn-toggle-rail"));
-  });
-}
-
 beforeEach(() => {
   window.localStorage.clear();
   useChatStore.setState({
@@ -157,6 +180,9 @@ beforeEach(() => {
     menu: "chat",
     chatTarget: null,
     settingsPaneLabel: "Providers",
+    // The rail hide tests flip this and persist it; every test starts from
+    // the default (icon rail visible).
+    railHidden: false,
   });
   usePlatformStore.setState({ isDesktopApp: false, isMac: false });
 });
@@ -190,7 +216,11 @@ describe("App shell", () => {
 
   it("renders the schedules rail item and swaps the pane when activated", async () => {
     const view = await renderUI(<App />);
-    expect(railAside().textContent).toContain("Schedules");
+    // Icon rail (compact-nav-rail design D1): the destination is reachable
+    // by accessible name — no text label renders in the rail.
+    expect(
+      within(railAside()).getByRole("button", { name: "Schedules" })
+    ).toBeTruthy();
 
     await act(async () => {
       useNavStore.setState({ menu: "schedules" });
@@ -209,7 +239,9 @@ describe("App shell", () => {
 
   it("renders the knowledge rail item and swaps the pane when activated", async () => {
     const view = await renderUI(<App />);
-    expect(railAside().textContent).toContain("Knowledge");
+    expect(
+      within(railAside()).getByRole("button", { name: "Knowledge" })
+    ).toBeTruthy();
 
     await act(async () => {
       useNavStore.setState({ menu: "knowledge" });
@@ -224,11 +256,10 @@ describe("App shell", () => {
     await view.unmount();
   });
 
-  it("keeps the schedules item clickable in the collapsed rail", async () => {
+  it("keeps the schedules item clickable in the icon rail", async () => {
     const view = await renderUI(<App />);
-    await clickToggle();
 
-    // Collapsed rows are icon-only: the name moves onto the button.
+    // Icon-only rows: the name moves onto the button (no text label).
     expect(railAside().textContent).not.toContain("Schedules");
 
     await act(async () => {
@@ -298,12 +329,15 @@ describe("App shell", () => {
     });
 
     // No strip copy in either rail state: the corner expand button owns
-    // the band's left edge when collapsed, and the view's own PaneHeader
-    // is the title (a strip copy rendered under that button — user report).
+    // the band's left edge when the rail is hidden, and the view's own
+    // PaneHeader is the title (a strip copy rendered under that button —
+    // user report).
     const strip = screen.getByTestId("titlebar-strip");
     expect(strip.textContent).not.toContain("Settings");
 
-    await clickToggle();
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("btn-hide-rail"));
+    });
     expect(screen.getByTestId("btn-toggle-rail")).toBeTruthy();
     expect(strip.textContent).not.toContain("Settings");
 
@@ -324,36 +358,51 @@ describe("App shell", () => {
     // Structural, not lazy: the rail's content is queryable immediately —
     // no delayed mount behind the reveal.
     expect(screen.getByTestId("chat-session-rail")).toBeTruthy();
-    expect(screen.getByTestId("session-search")).toBeTruthy();
+    expect(screen.getByTestId("agent-row-a1")).toBeTruthy();
 
     await view.unmount();
   });
 
-  it("collapses the rail to icons and persists the preference", async () => {
+  it("hides the rail (fold to zero) and persists the preference", async () => {
     const view = await renderUI(<App />);
-    expect(window.localStorage.getItem("buddies.railCollapsed")).toBeNull();
+    expect(window.localStorage.getItem("buddies.railHidden")).toBeNull();
 
-    // Design D8: the w-20 ↔ w-56 collapse animates the rail's inline width
+    // Design D8: the w-20 ↔ w-0 hide animates the rail's inline width
     // on the shared motion grammar (--motion-base 200ms, --ease-standard)
     // instead of snapping; reduced motion collapses it globally, so no
     // branch is asserted here.
     expect(railAside().className).toContain("transition-[width]");
     expect(railAside().className).toContain("duration-[var(--motion-base)]");
     expect(railAside().className).toContain("ease-[var(--ease-standard)]");
-
-    await clickToggle();
-    // Collapsed width fits the macOS traffic lights that overlay the rail's
-    // top-left corner (80px island).
-    expect(railAside().className).toContain("w-20");
-    // Scoped to the rail: the below-lg bar island keeps its (CSS-hidden)
-    // labels by contract.
+    // The resting grammar is the icon rail: no text labels render in it,
+    // and the hide affordance rides the rail itself (design D3).
     expect(railAside().textContent).not.toContain("Agents");
-    // Collapsed, the way back is view-local: chat hosts it in the sessions
-    // rail (above the SESSIONS label — the shell's island-corner button
-    // would collide with that label); every other menu gets the shell's
-    // island-corner button. The rail header itself keeps no toggle while
-    // collapsed.
-    expect(screen.getByTestId("btn-toggle-rail")).toBeTruthy();
+    expect(
+      railAside().querySelector('[data-testid="btn-hide-rail"]')
+    ).toBeTruthy();
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("btn-hide-rail"));
+    });
+
+    // Hidden (design D2): folded to zero inline size while MOUNTED — the
+    // w-0 class and the inline fold agree, nothing intercepts pointers,
+    // the subtree goes inert, and the work area (flex-1 island) takes the
+    // freed width.
+    expect(railAside().className).toContain("w-0");
+    expect(railAside().style.width).toBe("0px");
+    expect(railAside().style.pointerEvents).toBe("none");
+    expect(railAside().hasAttribute("inert")).toBe(true);
+    // The folded rail stops contributing the row's flex gap: the island
+    // sits at the same p-2 distance as the other edges (design D2).
+    expect(railAside().parentElement?.className).toContain("gap-0");
+    expect(screen.getByTestId("chat-view-mock")).toBeTruthy();
+    expect(window.localStorage.getItem("buddies.railHidden")).toBe("1");
+    // Restore affordances (design D3): on chat there is exactly ONE — the
+    // sessions column's host above its label; the shell's island-corner
+    // button stands down on chat unconditionally (it takes over off chat).
+    // The rail itself hosts neither.
+    expect(screen.getAllByTestId("btn-toggle-rail")).toHaveLength(1);
     expect(
       screen
         .getByTestId("chat-session-rail")
@@ -362,10 +411,40 @@ describe("App shell", () => {
     expect(
       railAside().querySelector('[data-testid="btn-toggle-rail"]')
     ).toBeNull();
-    expect(window.localStorage.getItem("buddies.railCollapsed")).toBe("1");
 
-    // Switch to agents while collapsed: the shell's island-corner button
-    // takes over, on every non-chat menu.
+    // The sessions-rail host restores the rail in place.
+    await act(async () => {
+      fireEvent.click(
+        // SAFETY: the host lives in the mounted sessions rail when the
+        // roster is visible; the query above already proved both hosts.
+        screen
+          .getByTestId("chat-session-rail")
+          .querySelector('[data-testid="btn-toggle-rail"]') as HTMLElement
+      );
+    });
+    expect(railAside().className).not.toContain("w-0");
+    expect(railAside().className).toContain("w-20");
+    expect(railAside().hasAttribute("inert")).toBe(false);
+    expect(window.localStorage.getItem("buddies.railHidden")).toBe("0");
+    // The icon rail is back: destinations reachable by accessible name.
+    expect(
+      within(railAside()).getByRole("button", { name: "Agents" })
+    ).toBeTruthy();
+
+    // Hide again: back on chat the sessions column's host is the one
+    // control (the corner button stands down there).
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("btn-hide-rail"));
+    });
+    expect(screen.getByTestId("chat-session-rail")).toBeTruthy();
+    expect(screen.getAllByTestId("btn-toggle-rail")).toHaveLength(1);
+    expect(
+      screen
+        .getByTestId("chat-session-rail")
+        .querySelector('[data-testid="btn-toggle-rail"]')
+    ).toBeTruthy();
+    // Switch to agents: the chat layer unmounts and the shell's island-
+    // corner button takes over, alone on the non-chat menu.
     await act(async () => {
       useNavStore.setState({ menu: "agents" });
     });
@@ -375,42 +454,85 @@ describe("App shell", () => {
     expect(railAside().contains(corner)).toBe(false);
 
     await act(async () => {
-      useNavStore.getState().toggleRail();
+      fireEvent.click(corner);
     });
-    expect(railAside().className).not.toContain("w-20");
-    expect(railAside().textContent).toContain("Agents");
-    expect(window.localStorage.getItem("buddies.railCollapsed")).toBe("0");
+    expect(railAside().className).not.toContain("w-0");
+    expect(window.localStorage.getItem("buddies.railHidden")).toBe("0");
     await view.unmount();
   });
 
-  it("restores the collapsed rail from storage on a fresh mount", async () => {
-    window.localStorage.setItem("buddies.railCollapsed", "1");
+  it("restores the hidden rail from storage on a fresh mount", async () => {
+    window.localStorage.setItem("buddies.railHidden", "1");
     const view = await renderUI(<App />);
-    expect(railAside().className).toContain("w-20");
+    // The shell syncs the stored preference on mount: a restored session
+    // opens with the rail folded (work area widened) and the restore
+    // affordance reachable (design D2/D3) — on chat, the strip's host.
+    expect(railAside().className).toContain("w-0");
+    expect(railAside().style.width).toBe("0px");
+    expect(screen.getAllByTestId("btn-toggle-rail")).toHaveLength(1);
+    expect(
+      document.querySelector("main")?.getAttribute("data-active-menu")
+    ).toBe("chat");
     await view.unmount();
   });
 
-  // Task 2.5: the rail theme control reads as a control, not a status — its
-  // visible label and accessible name both carry the CURRENT preference
-  // (ThemeCycleButton's contract, onclaw parity), and cycling from the rail
-  // keeps them in agreement while walking light → dark → system.
-  it("rail theme control: label and aria-label agree and cycle together", async () => {
+  // compact-nav-rail design D4: with the rail hidden on the desktop app the
+  // strip reserves the traffic lights' zone (the below-lg header's ps-20);
+  // every other state keeps the ps-4 lead-in.
+  it("reserves the traffic lights on the strip while hidden on the desktop app", async () => {
+    const web = await renderUI(<App />);
+    const strip = (): HTMLElement => screen.getByTestId("titlebar-strip");
+
+    expect(strip().className).toContain("ps-4");
+    expect(strip().className).not.toContain("ps-20");
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("btn-hide-rail"));
+    });
+    // Hidden on the web: no traffic lights, no reserve.
+    expect(strip().className).toContain("ps-4");
+    expect(strip().className).not.toContain("ps-20");
+    await web.unmount();
+
+    // Start the desktop mount from the visible rail again (the hide above
+    // persisted through the module store and storage).
+    window.localStorage.setItem("buddies.railHidden", "0");
+    useNavStore.setState({ railHidden: false });
+    usePlatformStore.setState({ isDesktopApp: true, isMac: true });
+    const desktop = await renderUI(<App />);
+
+    expect(strip().className).toContain("ps-4");
+    expect(strip().className).not.toContain("ps-20");
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("btn-hide-rail"));
+    });
+    expect(strip().className).toContain("ps-20");
+    expect(strip().className).not.toContain("ps-4");
+    await desktop.unmount();
+  });
+
+  // Task 2.5 + compact-nav-rail design D1: the rail theme control is
+  // icon-only — its accessible name carries the CURRENT preference (the
+  // ThemeCycleButton contract, onclaw parity), no visible label renders,
+  // and cycling from the rail walks light → dark → system in the aria-label
+  // alone.
+  it("rail theme control: the aria-label names the state and cycles with no visible label", async () => {
     const view = await renderUI(<App />);
     const button = screen.getByTestId("rail-theme");
 
-    expect(button.textContent).toContain("Theme: system");
+    expect(button.textContent).toBe("");
     expect(button.getAttribute("aria-label")).toContain("Theme: system");
 
     await act(async () => {
       fireEvent.click(button);
     });
-    expect(button.textContent).toContain("Theme: light");
+    expect(button.textContent).toBe("");
     expect(button.getAttribute("aria-label")).toContain("Theme: light");
 
     await act(async () => {
       fireEvent.click(button);
     });
-    expect(button.textContent).toContain("Theme: dark");
     expect(button.getAttribute("aria-label")).toContain("Theme: dark");
     await view.unmount();
   });
@@ -431,10 +553,11 @@ describe("App shell", () => {
   });
 });
 
-// The expanded rail's island pins the SideRow grammar (openspec
-// replace-menu-island-git-helper, app-shell): a flat menu where selection is
-// an accent-tint pill + aria-current — not a text-color/weight change — and
-// the bottom cluster reads as menu rows, not a footer.
+// The rail's island pins the icon-row grammar (compact-nav-rail design D1,
+// openspec replace-menu-island-git-helper, app-shell): a flat menu of icon
+// controls where selection is an accent-tint pill + aria-current — not a
+// text-color/weight change — and the bottom cluster shares the compact icon
+// geometry, not a footer.
 describe("App shell nav grammar", () => {
   it("renders the rail as a flat canvas column with no card of its own", async () => {
     const view = await renderUI(<App />);
@@ -450,27 +573,23 @@ describe("App shell nav grammar", () => {
     await view.unmount();
   });
 
-  it("renders the expanded island as four flat icon rows with no headings", async () => {
+  it("renders the island as four flat icon rows with accessible names and no text labels", async () => {
     const view = await renderUI(<App />);
     const rows = within(railNav()).getAllByRole("button");
 
     // Exactly the four destinations: a group heading would be a non-button
     // child, so the exact count pins the flat grammar structurally.
     expect(rows).toHaveLength(4);
-    expect(rows.map((row: HTMLElement) => row.textContent)).toEqual([
-      "Chat",
-      "Agents",
-      "Schedules",
-      "Knowledge",
-    ]);
+    expect(
+      rows.map((row: HTMLElement) => row.getAttribute("aria-label"))
+    ).toEqual(["Chat", "Agents", "Schedules", "Knowledge"]);
 
     for (const row of rows) {
-      // SideRow geometry: 30px row, leading icon, truncated label span.
-      expect(row.className).toContain("h-[30px]");
+      // Icon-row geometry (compact-nav-rail design D1): 44px row, icon,
+      // the name on the button — NO text label anywhere in the island.
+      expect(row.className).toContain("h-11");
       expect(row.querySelector("svg")).toBeTruthy();
-      const label = row.querySelector("span.truncate");
-      expect(label).toBeTruthy();
-      expect(label?.textContent?.length ?? 0).toBeGreaterThan(0);
+      expect(row.textContent).toBe("");
     }
 
     await view.unmount();
@@ -481,35 +600,37 @@ describe("App shell nav grammar", () => {
     const chatRow = within(railNav()).getByRole("button", { name: "Chat" });
 
     expect(chatRow.getAttribute("aria-current")).toBe("page");
-    // The 15% accent pill carries selection; \b guards against the
-    // text-fg/text-fg2 substring trap.
-    expect(chatRow.className).toContain("color-mix(in_oklab,var(--accent)_15%");
-    expect(chatRow.className).toMatch(/\btext-fg\b/);
-    expect(chatRow.className).not.toContain("text-accenttext");
-    expect(chatRow.className).not.toContain("font-semibold");
+    // The 16% accent pill + weight carries selection on the icon row; the
+    // accenttext ink rides the same pill (active vs. the idle muted ink).
+    expect(chatRow.className).toContain("color-mix(in_oklab,var(--accent)_16%");
+    expect(chatRow.className).toContain("font-semibold");
+    expect(chatRow.className).toMatch(/\btext-accenttext\b/);
 
     const agentsRow = within(railNav()).getByRole("button", {
       name: "Agents",
     });
 
     expect(agentsRow.getAttribute("aria-current")).toBeNull();
-    expect(agentsRow.className).not.toContain("var(--accent)_15%");
+    expect(agentsRow.className).not.toContain("var(--accent)_16%");
     // Idle rows only tint on hover.
     expect(agentsRow.className).toContain(
-      "hover:bg-[color-mix(in_oklab,var(--fg)_6%"
+      "hover:bg-[color-mix(in_oklab,var(--fg)_7%"
     );
     await view.unmount();
   });
 
-  it("styles the bottom cluster as menu rows and swaps the pane on Settings", async () => {
+  it("styles the bottom cluster as compact icon controls and swaps the pane on Settings", async () => {
     const view = await renderUI(<App />);
     const theme = screen.getByTestId("rail-theme");
     const settings = screen.getByTestId("rail-settings");
 
-    // Same 30px row geometry as the destination rows above.
-    expect(theme.className).toContain("h-[30px]");
-    expect(settings.className).toContain("h-[30px]");
-    expect(settings.className).toContain("rounded-md");
+    // Same icon geometry as the destination rows: settings shares the
+    // 44px rounded row; the theme control is the compact 36px icon button
+    // (compact-nav-rail design D1 — the labeled rows are retired).
+    expect(settings.className).toContain("h-11");
+    expect(settings.className).toContain("rounded-[12px]");
+    expect(theme.className).toContain("h-9");
+    expect(theme.className).toContain("w-9");
 
     await act(async () => {
       fireEvent.click(settings);
@@ -522,11 +643,10 @@ describe("App shell nav grammar", () => {
     await view.unmount();
   });
 
-  it("keeps knowledge and settings operable in the collapsed rail", async () => {
+  it("keeps knowledge and settings operable in the icon rail", async () => {
     const view = await renderUI(<App />);
-    await clickToggle();
 
-    // Collapsed rows are icon-only: the names move onto the buttons.
+    // Icon-only rows: the names move onto the buttons (no text labels).
     expect(railAside().textContent).not.toContain("Knowledge");
     expect(railAside().textContent).not.toContain("Settings");
 
@@ -592,11 +712,11 @@ describe("App shell titlebar drag", () => {
         .getByTestId("chat-session-rail")
         .classList.contains("titlebar-drag")
     ).toBe(true);
-    // Controls inside a carrier opt out: the collapse button must not be a
+    // Controls inside a carrier opt out: the hide button must not be a
     // drag handle.
     expect(
       within(rail)
-        .getByTestId("btn-toggle-rail")
+        .getByTestId("btn-hide-rail")
         .classList.contains("titlebar-drag")
     ).toBe(false);
     await view.unmount();

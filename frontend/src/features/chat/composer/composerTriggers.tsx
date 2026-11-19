@@ -36,9 +36,11 @@ import type { ChatStore, PickerSkill } from "../types";
 /** The three trigger characters the composer owns. */
 type TriggerChar = "/" | "@" | "$";
 
-/** Base slash commands; `/new` is intercepted locally before any send. */
+/** Base slash commands; `/new` and `/compact` are intercepted locally before
+ * any send. */
 const BASE_COMMANDS: readonly { cmd: string; desc: string }[] = [
-  { cmd: "/new", desc: "Start a new session" },
+  { cmd: "/new", desc: "Archive this chat and start fresh" },
+  { cmd: "/compact", desc: "Compact this chat's context now" },
 ];
 
 /** Icons keyed by each item's `metadata.icon` (read by the vendored popover). */
@@ -135,23 +137,32 @@ function skillMatcher(
   return matchComposerToken("$", text, caret);
 }
 
-/** The slash catalogue, filtered with the legacy prefix rule. */
-function slashItems(query: string): readonly TriggerItem[] {
+/** The slash catalogue, filtered with the legacy prefix rule. In a GROUP
+ * conversation `/compact` is hidden (spec chat-view "Compact composer
+ * command": a group has no single session to compact); `/new` stays — the
+ * group surface routes its literal text like any other message. Exported
+ * for the catalogue test's direct items assertion. */
+export function slashItems(
+  query: string,
+  group: boolean
+): readonly TriggerItem[] {
   const needle = query.toLowerCase();
 
   return BASE_COMMANDS.flatMap(
     (command: { cmd: string; desc: string }): TriggerItem[] =>
-      command.cmd.slice(1).startsWith(needle)
-        ? [
-            {
-              id: command.cmd.slice(1),
-              type: "command",
-              label: command.cmd,
-              description: command.desc,
-              metadata: { icon: "command" },
-            },
-          ]
-        : []
+      group && command.cmd === "/compact"
+        ? []
+        : command.cmd.slice(1).startsWith(needle)
+          ? [
+              {
+                id: command.cmd.slice(1),
+                type: "command",
+                label: command.cmd,
+                description: command.desc,
+                metadata: { icon: "command" },
+              },
+            ]
+          : []
   );
 }
 
@@ -208,13 +219,12 @@ function triggerAdapter(
   };
 }
 
-/** The slash catalogue is static, so its adapter is module-level. */
-const SLASH_ADAPTER: TriggerAdapter = triggerAdapter(slashItems);
-
 /** The three trigger menus, mounted once inside TriggerPopoverRoot. In a
  * GROUP conversation the `@` menu offers the group's members and `@everyone`
  * instead of the agents list (add-agent-groups task 5.4): a member pick also
- * records the explicit recipient the send binding carries (design D4). */
+ * records the explicit recipient the send binding carries (design D4). The
+ * `/` catalogue follows the same surface switch (add-manual-compaction D3):
+ * with a group open `/compact` drops out — no single session to compact. */
 export function ComposerTriggers(): ReactElement {
   const agents = useChatStore((s: ChatStore) => s.agents);
   const skills = useChatStore((s: ChatStore) => s.skills);
@@ -226,6 +236,12 @@ export function ComposerTriggers(): ReactElement {
   );
 
   const groupMention = activeGroupID !== null;
+
+  const slashAdapter = useMemo(
+    (): TriggerAdapter =>
+      triggerAdapter((query: string) => slashItems(query, groupMention)),
+    [groupMention]
+  );
 
   const mentionAdapter = useMemo(
     (): TriggerAdapter =>
@@ -248,7 +264,7 @@ export function ComposerTriggers(): ReactElement {
       <ComposerTriggerPopover
         char="/"
         matcher={slashMatcher}
-        adapter={SLASH_ADAPTER}
+        adapter={slashAdapter}
         directive={{ formatter: SLASH_FORMATTER }}
         iconMap={TRIGGER_ICONS}
         fallbackIcon={Terminal}

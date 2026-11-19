@@ -49,6 +49,50 @@ type Manager interface {
 	// store.ErrNotFound when the agent does not exist. The runtime titles
 	// the session from its first message.
 	CreateSession(ctx context.Context, agentID string) (sessions.Session, error)
+	// SessionForInbound resolves the agent's live (non-archived) thread for
+	// an inbound trigger (adopt-single-thread-per-agent design D3) — the one
+	// routing seam every entry surface shares: the desktop send path,
+	// scheduled fires, webhook deliveries, and telegram dispatch. The agent's
+	// live session returns as-is; when none exists one is minted (untitled,
+	// like CreateSession); when a concurrent surface mints first, the unique
+	// conflict re-resolves the winner — exactly one session results from a
+	// race (design D2). store.ErrNotFound when the agent does not exist.
+	// Group member sessions do not pass through this seam (design D3).
+	SessionForInbound(ctx context.Context, agentID string) (sessions.Session, error)
+	// ArchiveSession archives the agent's live thread (adopt-single-thread-
+	// per-agent design D4/D5): nothing is deleted, the session row is marked
+	// archived so the agent's next inbound trigger mints a fresh thread. The
+	// archive first refuses when the live thread has a turn in flight —
+	// ErrArchiveApprovalPending naming the approval when the turn is parked
+	// on one, ErrArchiveBusy otherwise (the delete precedent's guard, two
+	// messages); the archived state is left intact on a refusal. Before the
+	// write, a best-effort tidy flush runs one compaction pass over the
+	// thread's history (RunCompaction — the checkpoint lands, the memory
+	// flush rides the summarizer prompt); any flush failure (provider down,
+	// nothing compactable) becomes the result's note and the archive
+	// proceeds. An agent with no live thread is a safe no-op with a note
+	// (the delete precedent), as is an unknown agent's ErrNotFound.
+	ArchiveSession(ctx context.Context, agentID string) (ArchiveResult, error)
+	// CompactSession compacts the session on the user's explicit request
+	// (add-manual-compaction design D1, spec agent-runtime "Manual
+	// compaction"): the log boundary is taken at the last complete turn
+	// edge, the session's effective model resolves through the same path the
+	// turn gate uses (the session row's model/effort overrides win per
+	// field; empty inherits the agent's), and RunCompaction summarizes the
+	// view up to the boundary — the checkpoint persists whole or not at all,
+	// the durable facts ride the summarizer's memory flush, and the
+	// compaction marker lands on the transcript and the live subscriptions
+	// exactly as for an automatic compaction. No threshold gate applies: a
+	// manual compaction runs below the automatic 80% threshold. A turn in
+	// flight refuses the invocation — ErrCompactApprovalPending naming the
+	// parked approval's command, ErrCompactBusy otherwise — with the log and
+	// the checkpoint left intact; a session with no compactable view (a
+	// fresh thread, or nothing message-bearing beyond the last compaction)
+	// is a quiet no-op — Compacted false with a note, no checkpoint written.
+	// A summarizer failure surfaces as the error and mutates nothing
+	// (RunCompaction's whole-or-nothing rule). store.ErrNotFound for an
+	// unknown session, or when the session's agent no longer exists.
+	CompactSession(ctx context.Context, sessionID string) (CompactResult, error)
 	// Send submits one user message (with optional attachment capability
 	// keys, design D5) and returns promptly, while the turn proceeds in the
 	// background. The turn persists its events regardless of any subscriber;
@@ -155,10 +199,20 @@ type Manager interface {
 	ResolveInput(ctx context.Context, sessionID, interruptID, text, identifier string, savedAs bool, savedLoginID string) error
 	// BeginTakeover approves the session's pending browser takeover request
 	// (design D8): the parked tool call hands the profile's browser over to
-	// the user (headed relaunch on the child) and the card flips active when
-	// this returns nil. A request that is not a live pending takeover fails
-	// with ErrInputNotPending and changes nothing.
-	BeginTakeover(ctx context.Context, sessionID, interruptID string) error
+	// the user (headed relaunch on the child, or the streamed takeover on a
+	// display-less host — the result then carries the stream session id the
+	// takeover card's canvas mode and the WS lane ride,
+	// add-remote-takeover-viewer; empty on the headed and client paths) and
+	// the card flips active when this returns nil. A request that is not a
+	// live pending takeover fails with ErrInputNotPending and changes nothing.
+	BeginTakeover(ctx context.Context, sessionID, interruptID string) (BeginTakeoverResult, error)
+	// BeginTakeoverViaClient approves the session's pending browser takeover
+	// request through the connected client (add-client-takeover): the parked
+	// tool call holds the session without the headed relaunch and the
+	// harvested jar returns via DeliverClientTakeoverJar. The card flips
+	// active exactly when this returns nil; the same stale-id rules as
+	// BeginTakeover apply.
+	BeginTakeoverViaClient(ctx context.Context, sessionID, interruptID string) error
 	// ResolveAttention ends the session's pending browser takeover (design
 	// D8): outcome is "completed" (the user pressed Done) or "cancelled" —
 	// the receipt lands on the transcript and the parked tool call returns
@@ -179,6 +233,12 @@ type Manager interface {
 	// per-session subscription. The result is empty, never nil, when no turn
 	// is in flight.
 	RunningSessions(ctx context.Context) []string
+	// ParkedSessions reports the session IDs whose in-flight turn is parked
+	// on a pending approval (adopt-single-thread-per-agent): the app-wide
+	// view the roster's waiting state reads — the same source the archive
+	// guard's parked refusal consults (turnBlocker). The result is empty,
+	// never nil, when nothing is parked.
+	ParkedSessions(ctx context.Context) []string
 }
 
 // Option configures the agent runtime at construction.
@@ -208,6 +268,33 @@ func WithMCPManager(source mcp.ToolSource) Option {
 	return func(m *manager) {
 		if source != nil {
 			m.mcpManager = source
+		}
+	}
+}
+
+// WithComputerSandbox supplies the sandbox-resolution seam behind the
+// computer-use toolset registration (add-sandbox-seam design D5, see
+// computer_sandbox.go): registration consults the agent's resolution instead
+// of the build tag. Unset — the default — registered system servers ride the
+// allowlist rule alone.
+func WithComputerSandbox(cs ComputerUseSandbox) Option {
+	return func(m *manager) {
+		if cs != nil {
+			m.computer = cs
+		}
+	}
+}
+
+// WithBrowserSandbox supplies the sandbox-resolution seam behind the
+// browser-use calls' machine-backed execution site (add-machine-sandbox
+// task 2.4, see browser_sandbox.go): machine-backed agents' calls stamp the
+// guest CDP endpoint and attach to the machine's own Chromium; every other
+// agent keeps the local launcher. Unset — the default — browser calls stay
+// byte-identical to the pre-machine behavior.
+func WithBrowserSandbox(bs BrowserSandbox) Option {
+	return func(m *manager) {
+		if bs != nil {
+			m.browser = bs
 		}
 	}
 }
@@ -365,6 +452,23 @@ func WithSessionParked(cb func(sessionID string, kind ParkKind, interruptID, det
 	return func(m *manager) {
 		if cb != nil {
 			m.onSessionParked = cb
+		}
+	}
+}
+
+// WithSessionUnparked supplies the callback fired when a live-parked approval
+// resolves and the turn stays in flight (adopt-single-thread-per-agent): the
+// session, read after the busy record's pending approval cleared, so an emit
+// that recomputes the app-wide parked set at fire time sees it already
+// unparked. The park itself announces through WithSessionParked; a resolution
+// that ends the turn (a cancel, a terminal) announces through
+// WithTurnTransition instead — those are the parked set's only signals, since
+// parks and live resolutions fire no in-flight transition. Unset — the
+// default — unparks go unobserved.
+func WithSessionUnparked(cb func(sessionID string)) Option {
+	return func(m *manager) {
+		if cb != nil {
+			m.onSessionUnparked = cb
 		}
 	}
 }

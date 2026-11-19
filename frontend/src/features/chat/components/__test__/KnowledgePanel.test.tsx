@@ -8,12 +8,24 @@
  * files before any round trip, backend upload rejections surface inline with
  * their reason, promote moves an agent document to global and re-lists it as
  * global, and knowledge:changed refetches coalesced while the panel is open.
+ * The transport switch (add-remote-file-transfer task 2.4): on a files-v1
+ * host the upload rides the chunked route with the knowledge block and never
+ * touches the binding; the binding host never reaches the routes.
  */
 import { act } from "react";
 import { fireEvent, screen, waitFor } from "@testing-library/dom";
-import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vite-plus/test";
 
+import { setCapabilitySnapshot } from "../../../../lib/capabilities";
 import type { Client, KnowledgeDocument } from "../../../../lib/client";
+import { resetFileTransportForTests } from "../../../../lib/files";
 import { KnowledgePanel, knowledgeRejection } from "../KnowledgePanel";
 import { renderUI } from "../../__test__/test-utils";
 
@@ -99,9 +111,34 @@ function doc(overrides: Partial<KnowledgeDocument> = {}): KnowledgeDocument {
   };
 }
 
+/** The global fetch stub the chunked scenarios route through; the binding
+ * scenarios never reach it. */
+const fetchMock =
+  vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>();
+
+/** A JSON 2xx response (the routes' success shapes). */
+function jsonResponse(payload: unknown): Response {
+  return new Response(JSON.stringify(payload), {
+    status: 200,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
   knowledgeChangedHandler = null;
+  // The per-session transport decision resets per scenario; the null
+  // snapshot selects the binding default the legacy scenarios expect.
+  setCapabilitySnapshot(null);
+  resetFileTransportForTests();
+  fetchMock.mockReset();
+  vi.stubGlobal("fetch", fetchMock);
+});
+
+afterEach((): void => {
+  vi.unstubAllGlobals();
+  setCapabilitySnapshot(null);
+  resetFileTransportForTests();
 });
 
 describe("KnowledgePanel — listing", () => {
@@ -560,5 +597,147 @@ describe("knowledgeRejection — the corpus pre-gate", () => {
     expect(knowledgeRejection("video/mp4", 10)).toContain(
       "text, PDF, and OOXML documents are accepted"
     );
+  });
+});
+
+describe("the transport switch (add-remote-file-transfer task 2.4)", () => {
+  /** Mounts the panel ready for an upload through its file input. */
+  async function mountedPanel(): Promise<{
+    unmount: () => Promise<void>;
+    upload: (file: File) => Promise<void>;
+  }> {
+    const view = await renderUI(
+      <KnowledgePanel agentID="a1" onOpenDoc={vi.fn()} onBack={vi.fn()} />
+    );
+
+    await waitFor(() => screen.getByTestId("knowledge-upload-input"));
+
+    return {
+      unmount: view.unmount,
+      upload: async (file: File): Promise<void> => {
+        await act(async () => {
+          fireEvent.change(screen.getByTestId("knowledge-upload-input"), {
+            target: { files: [file] },
+          });
+        });
+      },
+    };
+  }
+
+  it("the chunked route carries the knowledge block and never touches the binding", async () => {
+    setCapabilitySnapshot(["files-v1"]);
+
+    const deletes: string[] = [];
+
+    fetchMock.mockImplementation(
+      async (
+        input: RequestInfo | URL,
+        init?: RequestInit
+      ): Promise<Response> => {
+        const url = String(input);
+
+        if (url === "/v1/files/uploads" && init?.method === "POST") {
+          // The init declares the document and its placement: the agent
+          // scope with this panel's agent, plus the (empty) description
+          // riding inside the knowledge block.
+          expect(JSON.parse(String(init.body))).toEqual({
+            name: "notes.txt",
+            mime: "text/plain",
+            size: 5,
+            target: "knowledge",
+            knowledge: { scope: "agent", agentID: "a1", description: "" },
+          });
+
+          return jsonResponse({ uploadId: "up-k" });
+        }
+
+        if (url === "/v1/files/uploads/up-k/chunks/0") {
+          return jsonResponse({ received: 5 });
+        }
+
+        if (url === "/v1/files/uploads/up-k/commit") {
+          return jsonResponse({
+            id: "doc-route",
+            name: "notes.txt",
+            mime: "text/plain",
+          });
+        }
+
+        if (url === "/v1/files/uploads/up-k" && init?.method === "DELETE") {
+          deletes.push(url);
+
+          return new Response(null, { status: 200 });
+        }
+
+        throw new Error(`unexpected fetch: ${init?.method ?? "GET"} ${url}`);
+      }
+    );
+
+    const panel = await mountedPanel();
+
+    await panel.upload(
+      new File(["hello"], "notes.txt", { type: "text/plain" })
+    );
+
+    // The chunked upload resolved: the corpus refetch ran and no error
+    // surfaced — identical downstream state to the binding path.
+    await waitFor(() => expect(mockedClient.knowledge.list).toHaveBeenCalled());
+    expect(screen.queryByTestId("knowledge-action-error")).toBeNull();
+    expect(deletes).toEqual([]);
+
+    // Selection drove the switch: chunked → route fetch, NO binding call.
+    expect(mockedClient.knowledge.upload).not.toHaveBeenCalled();
+
+    await panel.unmount();
+  });
+
+  it("a chunked refusal surfaces the fixed body inline", async () => {
+    setCapabilitySnapshot(["files-v1"]);
+
+    fetchMock.mockImplementation(
+      async (): Promise<Response> =>
+        new Response('duplicate filename "notes.txt" in this scope', {
+          status: 409,
+        })
+    );
+
+    const panel = await mountedPanel();
+
+    await panel.upload(
+      new File(["hello"], "notes.txt", { type: "text/plain" })
+    );
+
+    await waitFor(() =>
+      expect(
+        screen.getByTestId("knowledge-action-error").textContent
+      ).toContain('duplicate filename "notes.txt" in this scope')
+    );
+    expect(mockedClient.knowledge.upload).not.toHaveBeenCalled();
+
+    await panel.unmount();
+  });
+
+  it("the binding path keeps the binding upload and never fetches the routes", async () => {
+    const panel = await mountedPanel();
+
+    await panel.upload(
+      new File(["hello"], "notes.txt", { type: "text/plain" })
+    );
+
+    await waitFor(() =>
+      expect(mockedClient.knowledge.upload).toHaveBeenCalledWith(
+        "notes.txt",
+        "text/plain",
+        btoa("hello"),
+        "agent",
+        "a1",
+        ""
+      )
+    );
+
+    // Selection drove the switch: binding → binding call, NO fetch.
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    await panel.unmount();
   });
 });

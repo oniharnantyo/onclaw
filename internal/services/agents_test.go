@@ -96,7 +96,7 @@ func newAgentsFixture(t *testing.T) *agentsFixture {
 	know := knowledge.NewStore(t.TempDir(), st.Documents())
 	skills := t.TempDir()
 	return &agentsFixture{
-		svc:    NewAgentsService(st, gen, ws, know, skills),
+		svc:    NewAgentsService(st, gen, ws, know, skills, nil, nil),
 		st:     st,
 		gen:    gen,
 		ws:     ws,
@@ -586,6 +586,144 @@ func TestAgentsService_Delete_KeepsSessionsRemovesWorkspace(t *testing.T) {
 	require.Len(t, sessions, 1)
 	require.Equal(t, session.ID, sessions[0].ID)
 	requireDirAbsent(t, workspaceDir(t, f.ws, "scout"))
+}
+
+// fakeSandboxRelease records the sandbox-release seam's calls (the deletion
+// hook — add-sandbox-seam spec sandbox "Agent deletion tears down its
+// display") and fails on demand.
+type fakeSandboxRelease struct {
+	mu    sync.Mutex
+	calls []string
+	err   error
+}
+
+func (f *fakeSandboxRelease) release(_ context.Context, agentID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, agentID)
+	return f.err
+}
+
+func (f *fakeSandboxRelease) released() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.calls...)
+}
+
+// TestAgentsService_Delete_ReleasesSandbox covers the delete-time sandbox
+// teardown (add-sandbox-seam spec sandbox "Agent deletion tears down its
+// display"): deleting an agent invokes the sandbox release with the deleted
+// agent's id, after the row delete succeeded.
+func TestAgentsService_Delete_ReleasesSandbox(t *testing.T) {
+	st := fake.New()
+	agent := &store.Agent{Name: "Scout", Slug: "scout"}
+	require.NoError(t, st.Agents().Create(context.Background(), agent))
+
+	release := &fakeSandboxRelease{}
+	svc := NewAgentsService(st, &fakeGenerator{}, workspaces.NewManager(t.TempDir()),
+		knowledge.NewStore(t.TempDir(), st.Documents()), t.TempDir(), release.release, nil)
+
+	require.NoError(t, svc.Delete(context.Background(), agent.ID))
+	require.Equal(t, []string{agent.ID}, release.released())
+
+	_, err := st.Agents().ByID(context.Background(), agent.ID)
+	require.ErrorIs(t, err, store.ErrNotFound)
+}
+
+// TestAgentsService_Delete_SandboxReleaseFailureKeepsDelete pins the hook's
+// best-effort semantics: a sandbox-release failure is logged, never
+// returned — the store row is already gone when the teardown runs, so the
+// delete must not fail on it.
+func TestAgentsService_Delete_SandboxReleaseFailureKeepsDelete(t *testing.T) {
+	st := fake.New()
+	agent := &store.Agent{Name: "Scout", Slug: "scout"}
+	require.NoError(t, st.Agents().Create(context.Background(), agent))
+
+	release := &fakeSandboxRelease{err: errors.New("daemon stop failed")}
+	svc := NewAgentsService(st, &fakeGenerator{}, workspaces.NewManager(t.TempDir()),
+		knowledge.NewStore(t.TempDir(), st.Documents()), t.TempDir(), release.release, nil)
+
+	require.NoError(t, svc.Delete(context.Background(), agent.ID))
+	require.Equal(t, []string{agent.ID}, release.released())
+
+	_, err := st.Agents().ByID(context.Background(), agent.ID)
+	require.ErrorIs(t, err, store.ErrNotFound, "the row stays deleted despite the release failure")
+}
+
+// fakeMachineDelete records the machine-deletion seam's calls (the confirmed
+// deletion path — add-machine-sandbox task 2.3, spec machine-sandbox
+// "Machine lifecycle bounds") and fails on demand.
+type fakeMachineDelete struct {
+	mu    sync.Mutex
+	calls []string
+	err   error
+}
+
+func (f *fakeMachineDelete) delete(_ context.Context, agentID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, agentID)
+	return f.err
+}
+
+func (f *fakeMachineDelete) deleted() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.calls...)
+}
+
+// TestAgentsService_DeleteAgentMachine_InvokesCallback covers the confirmed
+// machine-deletion binding (add-machine-sandbox task 2.3): the call reaches
+// the seam with the agent's id and answers nil. Delete itself never invokes
+// the seam — the machine disk keeps its logins unless this step runs.
+func TestAgentsService_DeleteAgentMachine_InvokesCallback(t *testing.T) {
+	st := fake.New()
+	agent := &store.Agent{Name: "Scout", Slug: "scout"}
+	require.NoError(t, st.Agents().Create(context.Background(), agent))
+
+	md := &fakeMachineDelete{}
+	svc := NewAgentsService(st, &fakeGenerator{}, workspaces.NewManager(t.TempDir()),
+		knowledge.NewStore(t.TempDir(), st.Documents()), t.TempDir(), nil, md.delete)
+
+	require.NoError(t, svc.DeleteAgentMachine(context.Background(), agent.ID))
+	require.Equal(t, []string{agent.ID}, md.deleted())
+
+	// The confirmed step is standalone: the agent row is untouched — the
+	// frontend deletes it separately after the machine deletion succeeded.
+	stored, err := st.Agents().ByID(context.Background(), agent.ID)
+	require.NoError(t, err)
+	require.NotNil(t, stored)
+}
+
+// TestAgentsService_DeleteAgentMachine_NilCallbackRejects pins the
+// unavailable-surface posture: a runtime without machine support (nil seam)
+// rejects the binding with the capability-off error instead of pretending to
+// delete.
+func TestAgentsService_DeleteAgentMachine_NilCallbackRejects(t *testing.T) {
+	st := fake.New()
+	svc := NewAgentsService(st, &fakeGenerator{}, workspaces.NewManager(t.TempDir()),
+		knowledge.NewStore(t.TempDir(), st.Documents()), t.TempDir(), nil, nil)
+
+	err := svc.DeleteAgentMachine(context.Background(), "a1")
+	require.ErrorContains(t, err, "machine sandbox is not configured")
+}
+
+// TestAgentsService_DeleteAgentMachine_FailureSurfaces pins the confirmed
+// path's honesty (spike.md: the machine disk holds logins — a destroyed disk
+// cannot be un-destroyed): a deletion failure is returned wrapped, never
+// swallowed, so the frontend can abort the agent delete and show it.
+func TestAgentsService_DeleteAgentMachine_FailureSurfaces(t *testing.T) {
+	st := fake.New()
+	agent := &store.Agent{Name: "Scout", Slug: "scout"}
+	require.NoError(t, st.Agents().Create(context.Background(), agent))
+
+	md := &fakeMachineDelete{err: errors.New("machine delete failed")}
+	svc := NewAgentsService(st, &fakeGenerator{}, workspaces.NewManager(t.TempDir()),
+		knowledge.NewStore(t.TempDir(), st.Documents()), t.TempDir(), nil, md.delete)
+
+	err := svc.DeleteAgentMachine(context.Background(), agent.ID)
+	require.ErrorContains(t, err, "machine delete failed")
+	require.Equal(t, []string{agent.ID}, md.deleted())
 }
 
 func TestAgentsService_RegeneratePrompts_Success(t *testing.T) {

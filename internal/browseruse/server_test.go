@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/mark3labs/mcp-go/mcp"
@@ -189,6 +190,53 @@ func TestNewMCPServer_ListTools(t *testing.T) {
 	require.Contains(t, byName["cookies"].InputSchema.Required, "op")
 	require.NotContains(t, byName["click"].InputSchema.Required, "name",
 		"click addresses by ref OR name; neither is required at the schema level")
+}
+
+// takeoverToolNames is the display-bound takeover trio (add-host-capabilities
+// task 4.2): registered only when the config's TakeoverAvailable is set. The
+// model-facing guarded refusal (request_takeover) and the parent's internal
+// channel pair (__request_takeover, __begin_takeover) rise and fall together.
+var takeoverToolNames = []string{"request_takeover", "__request_takeover", "__begin_takeover"}
+
+// TestNewMCPServer_TakeoverGatedOnCapability pins the agent-toolset gating
+// rule (add-host-capabilities spec "Agent toolset gating rule"): a toolset
+// the host cannot back is not registered, and an unregistered toolset leaves
+// no prompt-facing trace — the tool list IS the prompt surface. With the
+// capability present the surface is exactly the pre-gating one.
+func TestNewMCPServer_TakeoverGatedOnCapability(t *testing.T) {
+	withoutTakeover := make([]string, 0, len(wantToolNames))
+	for _, name := range wantToolNames {
+		if !slices.Contains(takeoverToolNames, name) {
+			withoutTakeover = append(withoutTakeover, name)
+		}
+	}
+
+	t.Run("no takeover leaves no trace of the trio", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.TakeoverAvailable = false
+		res := listTools(t, NewMCPServer(cfg, "test"))
+		names := make([]string, 0, len(res.Tools))
+		for _, tool := range res.Tools {
+			names = append(names, tool.Name)
+		}
+		require.ElementsMatch(t, withoutTakeover, names,
+			"exactly the ungated surface remains: the 11 page tools, the secret-handover family, __resolve_attention")
+		for _, name := range takeoverToolNames {
+			require.NotContains(t, names, name,
+				"an unregistered tool must not appear in the model-facing tool list")
+		}
+	})
+
+	t.Run("takeover available keeps the full surface", func(t *testing.T) {
+		require.True(t, DefaultConfig().TakeoverAvailable,
+			"the default keeps the trio: the production parent passes --takeover explicitly, and the default preserves legacy behavior for flag-unaware spawns")
+		res := listTools(t, NewMCPServer(DefaultConfig(), "test"))
+		names := make([]string, 0, len(res.Tools))
+		for _, tool := range res.Tools {
+			names = append(names, tool.Name)
+		}
+		require.ElementsMatch(t, wantToolNames, names)
+	})
 }
 
 func TestNewMCPServer_ToolCallValidation(t *testing.T) {

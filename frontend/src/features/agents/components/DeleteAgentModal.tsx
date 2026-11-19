@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import type { ReactElement } from "react";
 
 import { ConfirmDialog } from "../../../components";
+import { Checkbox } from "../../../components/ui/Checkbox";
 import { Input } from "../../../components/ui/Input";
 import { client, type KnowledgeDocument } from "../../../lib/client";
 import type { DeleteAgentModalProps } from "../types";
@@ -14,6 +15,11 @@ import type { DeleteAgentModalProps } from "../types";
  * dialog itself commits to the destructive tone (tasks.md 4.7). When the
  * agent has knowledge documents in its scope (add-knowledge-corpus D9), the
  * copy names that consequence — confirming removes them with the agent.
+ * The agent's machine is NOT deleted with the agent by default
+ * (add-machine-sandbox task 2.3): its disk keeps the agent's logins and
+ * files, so destroying it is a separate opt-in — ticked here it runs BEFORE
+ * the agent delete, and a machine-deletion failure keeps the dialog open
+ * with the error (the agent still exists; nothing else was removed).
  */
 export function DeleteAgentModal({
   agent,
@@ -22,6 +28,12 @@ export function DeleteAgentModal({
 }: DeleteAgentModalProps): ReactElement {
   const [typed, setTyped] = useState("");
   const [deleting, setDeleting] = useState(false);
+  // The machine option is opt-in (default off): deleting the agent keeps the
+  // machine's disk — logins and files survive — unless the user asks for it.
+  const [withMachine, setWithMachine] = useState(false);
+  // The failure surfaced when a confirmed machine deletion (or the delete
+  // itself) rejected: the dialog stays open, the agent still exists.
+  const [error, setError] = useState<string | null>(null);
   // The agent-scoped document count, fetched once on open; null while the
   // lookup is in flight or failed — the line is informational (the backend
   // cascades regardless), so a failed lookup degrades to no line.
@@ -55,11 +67,21 @@ export function DeleteAgentModal({
   const handleDelete = async (): Promise<void> => {
     if (!matches) return;
     setDeleting(true);
+    setError(null);
 
     try {
+      // The machine deletion is the confirmed step and runs FIRST
+      // (add-machine-sandbox task 2.3): a failure aborts the flow before
+      // anything else is removed, and the error surfaces here.
+      if (withMachine) {
+        await client.agents.deleteMachine(agent.ID);
+      }
+
       await client.agents.delete(agent.ID);
       onDeleted(agent.ID);
       onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
     } finally {
       setDeleting(false);
     }
@@ -89,6 +111,28 @@ export function DeleteAgentModal({
             ? "1 knowledge document"
             : `${scopedDocs} knowledge documents`}{" "}
           saved to this agent will be deleted.
+        </p>
+      )}
+      <div className="mt-3 flex flex-col gap-1">
+        <Checkbox
+          checked={withMachine}
+          onChange={setWithMachine}
+          label="Also delete machine data"
+          disabled={deleting}
+          testId="delete-agent-machine-option"
+          id="delete-agent-machine-option"
+        />
+        <p className="text-[12px] text-fg2">
+          The agent's machine keeps its logins and files unless deleted.
+        </p>
+      </div>
+      {error !== null && (
+        <p
+          className="mt-2 text-xs text-dangertext"
+          role="alert"
+          data-testid="delete-agent-error"
+        >
+          {error}
         </p>
       )}
       <div className="mt-4 flex flex-col gap-1.5">

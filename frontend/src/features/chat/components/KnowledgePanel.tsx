@@ -5,9 +5,12 @@
  * and a scope marker — with upload defaulting to the agent's scope (global
  * as an explicit choice), the corpus pre-gates applied client-side before
  * the round trip (the backend stays the authority), and a promote action on
- * agent-scoped documents. Activation opens the document's preview tab
- * through the bar. The list refetches coalesced on `knowledge:changed` while
- * mounted, so a mid-turn `save_document` save appears without reopening.
+ * agent-scoped documents. Uploads ride the transport-agnostic file transfer
+ * (add-remote-file-transfer design D4): the chunked route when the host
+ * advertises `files-v1`, the base64 binding call otherwise. Activation opens
+ * the document's preview tab through the bar. The list refetches coalesced
+ * on `knowledge:changed` while mounted, so a mid-turn `save_document` save
+ * appears without reopening.
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ChangeEvent, ReactElement } from "react";
@@ -16,6 +19,7 @@ import { ChevronLeft, File as FileIcon, Upload } from "lucide-react";
 import type { KnowledgeDocument } from "../../../lib/client";
 import { cn } from "../../../lib/cn";
 import { client } from "../../../lib/client";
+import { fileTransport, uploadFile } from "../../../lib/files";
 
 /** Bursts of knowledge:changed (an upload, an agent save, a scope change)
  * coalesce into one refetch inside this window (scheduler pattern). */
@@ -96,6 +100,36 @@ function fileToBase64(file: File): Promise<string> {
 
       reader.onerror = (): void => reject(new Error("Could not read the file"));
       reader.readAsDataURL(file);
+    }
+  );
+}
+
+/** File → raw bytes for the chunked upload (the same FileReader read the
+ * base64 helper rides), local to this panel. */
+function fileToBytes(file: File): Promise<ArrayBuffer> {
+  return new Promise(
+    (
+      resolve: (value: ArrayBuffer) => void,
+      reject: (cause: Error) => void
+    ): void => {
+      const reader = new FileReader();
+
+      reader.onload = (): void => {
+        // SAFETY: readAsArrayBuffer always resolves an ArrayBuffer (never a
+        // string); anything else means the read produced nothing.
+        const result = reader.result;
+
+        if (typeof result !== "object" || result === null) {
+          reject(new Error("Could not read the file"));
+
+          return;
+        }
+
+        resolve(result);
+      };
+
+      reader.onerror = (): void => reject(new Error("Could not read the file"));
+      reader.readAsArrayBuffer(file);
     }
   );
 }
@@ -225,17 +259,36 @@ export function KnowledgePanel({
     setActionError(null);
     setUploading(true);
 
-    try {
-      const base64 = await fileToBase64(file);
+    // The chunked route when the host advertises files-v1 (design D4), the
+    // base64 binding call otherwise — identical downstream state either way
+    // (the corpus lands in the store; this panel only refetches).
+    const targetAgentID = scope === "global" ? "" : agentID;
 
-      await client.knowledge.upload(
-        file.name,
-        file.type,
-        base64,
-        scope,
-        scope === "global" ? "" : agentID,
-        description
-      );
+    try {
+      if (fileTransport() === "chunked") {
+        await uploadFile(
+          {
+            name: file.name,
+            mime: file.type,
+            size: file.size,
+            scope,
+            agentID: targetAgentID,
+            description,
+          },
+          await fileToBytes(file)
+        );
+      } else {
+        const base64 = await fileToBase64(file);
+
+        await client.knowledge.upload(
+          file.name,
+          file.type,
+          base64,
+          scope,
+          targetAgentID,
+          description
+        );
+      }
 
       if (mountedRef.current) setDescription("");
       await refetch();

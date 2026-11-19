@@ -73,10 +73,13 @@ import { useChatStore } from "../store";
 import type { ChatStore, QueuedMessage } from "../types";
 import type { ExtendedChatStore } from "../store";
 import { ContextMeter } from "./ComposerContext";
-import { ComposerPickers } from "./ComposerPickers";
+import { ComposerModePill } from "./ComposerModePill";
 import { ComposerTriggers } from "./composerTriggers";
 
-/** One trigger-token hint: the token in accent, the word muted. */
+/** One trigger-token hint: the token in accent, the word muted. `min-w-0` +
+ * `truncate` let the row yield its width gracefully under squeeze (task
+ * 2.2): the discoverability tokens ellipsize before the mode pill's label
+ * does, and vanish whole once the draft exists. */
 function Hint({
   token,
   label,
@@ -85,13 +88,14 @@ function Hint({
   label: string;
 }): ReactElement {
   return (
-    <span className="font-mono text-[10px] text-muted">
+    <span className="min-w-0 truncate font-mono text-[10px] text-muted">
       <span className="text-accenttext">{token}</span> {label}
     </span>
   );
 }
 
-/** One chip in the tray: progress (indeterminate), ready, or rejected with
+/** One chip in the tray: progress (indeterminate, or a percent once the
+ * chunked transport reports one), ready, or rejected with
  * its reason and a retry when a retry can succeed (upload failure, not a cap
  * rejection — the same file would reject again). Removal goes through the
  * runtime draft so the adapter drops the chip too. */
@@ -148,7 +152,9 @@ function Chip({ chip }: { chip: AttachmentChip }): ReactElement {
           data-testid={`chip-state-${chip.id}`}
         >
           {chip.status === "uploading"
-            ? "Uploading…"
+            ? chip.progress !== undefined
+              ? `${chip.progress}%`
+              : "Uploading…"
             : chip.status === "rejected"
               ? (chip.reason ?? "Rejected")
               : formatBytes(chip.size)}
@@ -202,7 +208,11 @@ function ComposerSurface(): ReactElement {
   const busy = useChatStore((s: ChatStore) => s.busy);
   const queue = useChatStore((s: ChatStore) => s.queue);
   const removeQueued = useChatStore((s: ChatStore) => s.removeQueued);
-  const newSession = useChatStore((s: ChatStore) => s.newSession);
+  const newChat = useChatStore((s: ChatStore) => s.newChat);
+
+  const compactSession = useChatStore(
+    (s: ExtendedChatStore) => s.compactSession
+  );
 
   const chips = useAttachmentStore((s: AttachmentChipState) => s.chips);
 
@@ -373,15 +383,36 @@ function ComposerSurface(): ReactElement {
 
     if (!trimmed && readyKeys.length === 0) return;
 
-    // The /new command mints a session — a group send has none to mint, so
-    // the literal text routes to the group like any other message.
+    // The /new command archives the live thread and lands on the fresh
+    // empty state (adopt-single-thread-per-agent design D4/D5) — a group
+    // conversation has no thread to archive, so the literal text routes to
+    // the group like any other message.
     if (
       trimmed === "/new" &&
       readyKeys.length === 0 &&
       activeGroupID === null
     ) {
       aui.composer.setText("");
-      void newSession();
+      void newChat();
+
+      return;
+    }
+
+    // The /compact command compacts the open session's context in place
+    // (add-manual-compaction design D3) — the same seam and guards /new
+    // uses: a group conversation has no single session to compact, so the
+    // literal text routes to the group like any other message. Unlike /new
+    // the draft clears only on success (spec chat-view "Compact composer
+    // command"): a refusal or the quiet no-op keeps the text so the user
+    // can retry, and the store's error slot carries the reason.
+    if (
+      trimmed === "/compact" &&
+      readyKeys.length === 0 &&
+      activeGroupID === null
+    ) {
+      void compactSession().then((compacted: boolean): void => {
+        if (compacted) aui.composer.setText("");
+      });
 
       return;
     }
@@ -409,7 +440,7 @@ function ComposerSurface(): ReactElement {
   };
 
   return (
-    <div className="w-full px-4 pb-3">
+    <div className="w-full px-3 pb-3">
       {queue.length > 0 && (
         <div
           className="mx-auto w-full max-w-3xl pb-1"
@@ -488,10 +519,12 @@ function ComposerSurface(): ReactElement {
             />
             <ComposerToolbar className="pt-0.5">
               <div className="flex min-w-0 items-center gap-3">
-                {/* Session controls on the rail (design D9): agent / model /
-                    effort popovers — context and override state, not textarea
-                    tokens. */}
-                <ComposerPickers />
+                {/* The mode pill on the rail (refine-main-chat-surface task
+                    2.1, design D2): ONE control for model and effort — how
+                    this buddy thinks — with its own popover and reset row.
+                    No agent picker rides the composer anymore (task 2.2):
+                    switching agents happens on the roster. */}
+                <ComposerModePill />
                 {/* Attach: the runtime's AddAttachment joins the chip tray;
                     pasted files land on the same adapter path. */}
                 <ComposerAddAttachment />
@@ -500,10 +533,13 @@ function ComposerSurface(): ReactElement {
                     yields to the draft (design D4): visible only while the
                     draft is empty — a chip alone counts as a draft (task
                     4.2), so the attachment tray hides it too — and back the
-                    moment it clears. */}
+                    moment it clears. It yields to the pill under squeeze too
+                    (task 2.2): the tokens ellipsize first, so the pill reads
+                    whole in the resting state and keeps its label in the
+                    draft state. */}
                 {text.trim().length === 0 && chips.length === 0 && (
                   <div
-                    className="flex items-center gap-3"
+                    className="flex min-w-0 items-center gap-3"
                     data-testid="composer-hints"
                   >
                     <Hint token="/" label="commands" />

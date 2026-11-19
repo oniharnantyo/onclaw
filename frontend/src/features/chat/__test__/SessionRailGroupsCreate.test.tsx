@@ -1,14 +1,14 @@
 /**
  * Session rail create-group tests (spec agent-groups "Group entity and
- * membership", scenario "Create a group with members"): the Groups section
- * header carries a "+" affordance (the per-agent new-session grammar's
- * section-header twin) that stays reachable with zero groups — the section
- * only hides with zero agents, where there is nothing to roster — and opens
- * the settings pane's create mode in a dialog. Filling the dialog and
- * creating calls the groups create binding with the entered fields and
+ * membership", scenario "Create a group with members"): the Groups header
+ * carries a "+" affordance that stays reachable with zero groups — the
+ * section only hides with zero agents, where there is nothing to roster —
+ * and opens the settings pane's create mode in a dialog. Filling the dialog
+ * and creating calls the groups create binding with the entered fields and
  * roster; on success the store selects the created group (activeGroupID),
- * the rail lists it, and the dialog closes. Name gates the Create button; a
- * refused create toasts the failure and keeps the form.
+ * the rail lists its named row under the Groups header, and the dialog
+ * closes. Name gates the Create button; a refused create toasts the failure
+ * and keeps the form.
  */
 import { act } from "react";
 import { fireEvent, screen, waitFor } from "@testing-library/dom";
@@ -211,6 +211,7 @@ describe("the rail's create-group affordance (spec: Create a group with members)
     await renderRail();
 
     expect(screen.queryByTestId("group-list")).toBeNull();
+    expect(screen.getByText("Groups")).not.toBeNull();
     expect(screen.getByTestId("btn-new-group")).not.toBeNull();
   });
 
@@ -319,8 +320,14 @@ describe("the rail's create-group affordance (spec: Create a group with members)
       expect(screen.queryByTestId("group-create-modal")).toBeNull()
     );
 
-    // The rail lists the created group (untitled, so the name voice).
-    await waitFor(() => expect(screen.getByText("research")).not.toBeNull());
+    // The rail lists the created group's named row under the Groups header
+    // (untitled, so the name voice is the row text).
+    await waitFor(() =>
+      expect(
+        document.querySelector<HTMLElement>('[data-od-id="chat-group-g-new"]')
+          ?.textContent
+      ).toContain("research")
+    );
     expect(screen.getByTestId("group-list")).not.toBeNull();
   });
 

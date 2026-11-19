@@ -272,6 +272,14 @@ func (m *manager) ResolveApproval(ctx context.Context, sessionID, interruptID st
 	if !wasInFlight {
 		m.notifyTransition(sessionID, true)
 	}
+	// The live resolve is the unpark (adopt-single-thread-per-agent): the
+	// record swap above cleared the pending approval, so the app-wide parked
+	// set changed without an in-flight flip — this is its one signal. The
+	// cold path never held a parked record here; the install's transition
+	// above announced the fresh state.
+	if live {
+		m.notifySessionUnparked(sessionID)
+	}
 	// The liveness beacon rebinds to the resumed record (enhance-resumable-
 	// streams design D4): the replaced record's ticker stops — the record it
 	// reads is gone — and the resumed run's starts, so the turn keeps
@@ -549,8 +557,16 @@ func (m *manager) composeResumeRun(ctx context.Context, rt *runningTurn, sess se
 		// resume mirrors the fresh turn's step-8 wiring.
 		fsCap.ToolResultPDFParts = carriage.CarriesPDFPartsInToolResults(providerType)
 		if surface.shell {
-			fsCap.Shell = backend.NewJailedShell(surface.agentDir,
-				backend.WithApprovalGate(checkpointLedger{checkpoints: m.store.Checkpoints()}))
+			// The cold resume mirrors the fresh turn's shell wiring (the
+			// approval gate, design D4, plus the sandbox display env,
+			// add-sandbox-seam task 2.3).
+			shellOpts := []backend.ShellOption{
+				backend.WithApprovalGate(checkpointLedger{checkpoints: m.store.Checkpoints()}),
+			}
+			if env := m.displayEnv(ctx, agent.ID); len(env) > 0 {
+				shellOpts = append(shellOpts, backend.WithDisplayEnv(env))
+			}
+			fsCap.Shell = backend.NewJailedShell(surface.agentDir, shellOpts...)
 		}
 		if skillsCap != nil && m.skillsDir != "" {
 			fsCap.ExtraRoots = []string{m.skillsDir}
@@ -599,6 +615,7 @@ func (m *manager) composeResumeRun(ctx context.Context, rt *runningTurn, sess se
 		record:      record,
 		profileDir:  profileDir,
 		profileName: profileName,
+		cdp:         m.browserCDPResolver(agent.ID),
 	})
 	if err != nil {
 		return turnRun{}, err

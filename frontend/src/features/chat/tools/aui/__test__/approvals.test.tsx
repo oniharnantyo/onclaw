@@ -81,6 +81,12 @@ function makeClient(): MockedClient {
   // conversion funnels through the shared mockedSurface bridge.
   return mockedSurface<MockedClient, object>({
     chat: { resolveApproval: vi.fn(async (): Promise<void> => undefined) },
+    // The takeover availability store registers its gateway-presence
+    // subscription at import time (add-client-takeover task 4.1) whenever
+    // this suite pulls in the tool registry's takeover card.
+    events: {
+      onClientPresence: vi.fn((): (() => void) => () => undefined),
+    },
   });
 }
 

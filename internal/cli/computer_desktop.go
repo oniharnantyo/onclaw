@@ -6,26 +6,25 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
-	"os"
-	"time"
 
+	"github.com/oniharnantyo/buddies/internal/agents"
 	"github.com/oniharnantyo/buddies/internal/agents/mcp"
-	"github.com/oniharnantyo/buddies/internal/computeruse"
+	"github.com/oniharnantyo/buddies/internal/sandbox"
 	"github.com/oniharnantyo/buddies/internal/services"
 )
 
-// The desktop Computer Use composition (add-computer-use design D6/D9, tasks
-// 2.6 + 3.1's wiring half): the lane is wired whole — the supervised
-// computer-use spec with its warm-up-gated config provider, the settings
-// service's hooks, and the boot warm-up. Server mode compiles the
-// computer_server.go stubs instead (spec computer-use "Desktop-only
-// availability").
-
-// computerDriverFetchTimeout bounds one pinned-driver acquisition: a stalled
-// release fetch must never pin a supervision tick or a settings call
-// indefinitely (the acquire answers a readable hold, and the next boundary
-// re-checks).
-const computerDriverFetchTimeout = 5 * time.Minute
+// The desktop Computer Use composition (add-computer-use design D6/D9,
+// tasks 2.6 + 3.1's wiring half; add-sandbox-seam task 4.2): the lane is
+// wired whole — the supervised computer-use spec with its warm-up-gated
+// config provider, the settings service's hooks, and the boot warm-up —
+// and the sandbox composition keeps the HOST implementation as the default
+// (design D2: the shared display, the lane's single daemon, one lease
+// across every agent — byte-identical semantics incl. busy refusal). The
+// machine implementation joins where the host can run machines
+// (add-machine-sandbox design D6: desktop MAY, and here it does when
+// available — the registry's default-selection rule keeps the default
+// host, so composing changes nothing for an unpinned agent). The server
+// build compiles the computer_server.go stubs instead.
 
 // managerOption returns the computer-use system server's supervision option
 // (design D6: WithSystemComputerUse mirrors WithSystemBrowserUse — the app
@@ -75,120 +74,6 @@ func (l *computerLane) spawnConfig(ctx context.Context) (mcp.ComputerServerConfi
 	}, nil
 }
 
-// driverPin answers the driver-readiness gate (spec computer-use "Driver
-// acquisition and integrity": a digest mismatch refuses to run). A verified
-// install is memoized and re-checked by stat (size + mtime) — the supervisor
-// ticks twice a second and a full SHA-256 re-verification per tick is not
-// tick-cheap; any change (or a vanished binary) falls through to the full
-// idempotent ensure, so an enabled lane self-heals onto the pinned release.
-// The acquisition is single-flight: a boundary that finds one in flight
-// answers not-ready and lets the next tick re-check, never queueing behind
-// the fetch.
-func (l *computerLane) driverPin(ctx context.Context) (computeruse.PinStatus, bool) {
-	l.pinMu.Lock()
-	pin, sig := l.pin, l.pinSig
-	l.pinMu.Unlock()
-	if pin.Ready && sig != "" {
-		if info, err := os.Stat(pin.BinaryPath); err == nil && statSignature(info) == sig {
-			return pin, true
-		}
-	}
-	if !l.ensureMu.TryLock() {
-		return computeruse.PinStatus{Reason: "a pinned-driver fetch is already in flight"}, false
-	}
-	defer l.ensureMu.Unlock()
-	fetchCtx, cancel := context.WithTimeout(ctx, computerDriverFetchTimeout)
-	defer cancel()
-	l.ensuring.Store(true)
-	defer l.ensuring.Store(false)
-	pin = computeruse.EnsureDriverDownloaded(fetchCtx, computeruse.DriversRoot())
-	l.setPin(pin)
-	return pin, pin.Ready
-}
-
-// setPin records an acquisition snapshot; the stat signature memoizes the
-// verified binary between boundaries (the digest itself was verified by the
-// ensure — the memo re-checks that the very same file is still on disk).
-func (l *computerLane) setPin(pin computeruse.PinStatus) {
-	sig := ""
-	if pin.Ready && pin.BinaryPath != "" {
-		if info, err := os.Stat(pin.BinaryPath); err == nil {
-			sig = statSignature(info)
-		}
-	}
-	l.pinMu.Lock()
-	l.pin, l.pinSig = pin, sig
-	l.pinMu.Unlock()
-}
-
-// statSignature identifies a file by its size and mtime: the cheap
-// change-detection behind the memoized verified pin.
-func statSignature(info os.FileInfo) string {
-	return fmt.Sprintf("%d:%d", info.Size(), info.ModTime().UnixNano())
-}
-
-// computerPinReason renders a not-ready pin for a readable hold or error:
-// the acquisition's failure class when it carries one, a neutral pending
-// text otherwise.
-func computerPinReason(pin computeruse.PinStatus) string {
-	if pin.Reason != "" {
-		return pin.Reason
-	}
-	return "the pinned driver is not acquired yet"
-}
-
-// ensure acquires the pinned driver if needed and starts the daemon (the
-// enable hook's kick and the boot warm-up's path; spec computer-use "Driver
-// daemon lifecycle": a direct child of the app on a private socket, started
-// only when the warm-up gate allows). The daemon start is idempotent.
-func (l *computerLane) ensure(ctx context.Context) error {
-	pin, ready := l.driverPin(ctx)
-	if !ready {
-		return fmt.Errorf("computer driver: %s", computerPinReason(pin))
-	}
-	l.daemonMu.Lock()
-	defer l.daemonMu.Unlock()
-	return l.daemonManager(pin.BinaryPath).Start(ctx)
-}
-
-// restart is the grant-change path (spec computer-use "Grant change
-// restarts the daemon": permission answers are cached per process): stop and
-// start the daemon at what is by definition an idle boundary, re-resolving
-// the driver first so a pin bump rides along.
-func (l *computerLane) restart(ctx context.Context) error {
-	pin, ready := l.driverPin(ctx)
-	if !ready {
-		return fmt.Errorf("computer driver: %s", computerPinReason(pin))
-	}
-	l.daemonMu.Lock()
-	defer l.daemonMu.Unlock()
-	return l.daemonManager(pin.BinaryPath).Restart(ctx)
-}
-
-// stop tears the daemon down (the disable path, spec computer-use
-// "Configuration and spawn boundaries": no tools are offered from the next
-// turn on). Stopping a never-started lane is a no-op.
-func (l *computerLane) stop(_ context.Context) error {
-	l.daemonMu.Lock()
-	defer l.daemonMu.Unlock()
-	if l.daemon == nil {
-		return nil
-	}
-	return l.daemon.Stop()
-}
-
-// daemonManager returns the lane's daemon manager, rebuilt for the verified
-// binary when the pin changed (a re-download or version bump replaces it
-// outright). The caller holds daemonMu.
-func (l *computerLane) daemonManager(binPath string) *computeruse.Manager {
-	if l.daemon != nil && l.binPath == binPath {
-		return l.daemon
-	}
-	l.daemon = computeruse.NewManager(binPath, l.computerDir())
-	l.binPath = binPath
-	return l.daemon
-}
-
 // driverState adapts the lane's acquisition snapshot into the pane's driver
 // state (design D6: download state + verification outcome — the pin's
 // reason names only the failure class, never a digest).
@@ -235,88 +120,66 @@ func (l *computerLane) settingsHooks(mgr *mcp.MCPManager) services.SettingsOptio
 	})
 }
 
-// computerWarmTick is the daemon reconciliation interval: a boot probe that
-// raced the launch (a Quit & Reopen binds grants mid-launch, so warm-up's
-// first look can answer ungranted) and a daemon that died later in the
-// session are both healed within one tick. The supervisor heals the ADAPTER
-// on crash; before this loop, nothing healed the DAEMON — a stale boot probe
-// left the lane adapter-up but daemon-less, and every tool call failed with
-// a transport handshake error until the app restarted.
-const computerWarmTick = 5 * time.Second
-
-// warmUp runs the lane's daemon reconciliation loop (spec computer-use
-// "Driver daemon lifecycle"): while the app lives, every tick brings the
-// daemon up when the warm-up gate answers ready but none is running, and
-// otherwise waits — the boot race and a mid-session daemon crash both
-// self-heal. Cosmetic by construction: an idle lane's tick short-circuits
-// on the daemon's liveness before any store read, and a hold is logged
-// never fatal (the spawn provider's hold covers the adapter meanwhile).
-func (l *computerLane) warmUp(_ context.Context) {
-	if !l.enabled {
-		return
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	l.warmMu.Lock()
-	if l.warmStop != nil {
-		l.warmStop()
-	}
-	l.warmStop = cancel
-	l.warmMu.Unlock()
-	defer cancel()
-	ticker := time.NewTicker(computerWarmTick)
-	defer ticker.Stop()
-	for {
-		if !l.closing.Load() {
-			l.reconcile(ctx)
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-		}
-	}
+// composeSandboxRegistry composes the desktop sandbox registry
+// (add-sandbox-seam task 4.2, design D2; add-machine-sandbox tasks
+// 2.4/2.5): the host implementation is the default — it resolves every
+// unpinned agent to the lane's shared daemon instance (the shared socket,
+// the shared lease, nothing injected). No display implementation exists on
+// desktop hosts (CanVirtualDisplay is false by platform). The machine
+// implementation joins where the host can run machines (add-machine-sandbox
+// design D6: desktop MAY, and here it does when available — the registry's
+// default-selection rule keeps the DEFAULT host, so machines are opt-in per
+// agent and composing changes nothing by default). No per-agent pin schema
+// is wired (change 1's documented posture): the lane's env-affordance
+// PinLookup is the only pin source, so the boot default decides for every
+// unpinned agent. The host wrapper is composed once at first sandbox use:
+// the socket path and data directory it resolves are layout constants, so
+// the wrapper stays valid for the process's lifetime even as the lane
+// rebuilds its daemon manager around a changed pin (the resolution's lease
+// handle has no parent-side consumer — the adapter child's own lease is the
+// live arbitration).
+func (l *computerLane) composeSandboxRegistry(_ context.Context) *sandbox.Registry {
+	return sandbox.NewRegistry(sandbox.NewHost(l.currentDaemonManager()), nil, l.pinEnv,
+		l.machineRegistryOptions()...)
 }
 
-// reconcile brings the daemon up exactly when the warm-up gate (spawnConfig,
-// the single gate definition — contract C3) answers ready and no daemon is
-// running. A running daemon short-circuits before any read; a hold falls
-// through silently — the next tick re-checks.
-func (l *computerLane) reconcile(ctx context.Context) {
-	if l.daemonRunning() {
-		return
+// sandboxBinding answers the desktop registration shape (add-sandbox-seam
+// design D5/D6; add-machine-sandbox task 2.5): a machine-pinned agent
+// answers the machine resolution's two-gate shape (the machineBinding
+// helper — the pinned image ships no driver, so computer-use unregisters
+// with no prompt trace), every other agent resolves to the host
+// implementation, so the registered surface is today's full surface over
+// the supervised shared child — byte-identical to the pre-seam desktop. The
+// Resolve consult keeps the registration on the resolution (a resolution
+// failure unregisters with no prompt trace); the resolution's other fields
+// are the supervised spawn's business, not the registration's. The machine
+// branch reads composition constants instead of a Resolve, so registering a
+// machine-pinned agent never boots its machine.
+func (l *computerLane) sandboxBinding(ctx context.Context, agentID string) (agents.ComputerUseBinding, bool) {
+	if l.machinePinned(agentID) {
+		return l.machineBinding(agentID)
 	}
-	if _, err := l.spawnConfig(ctx); err != nil {
-		return // the hold is the gate's answer; the next tick re-checks
+	if _, err := l.sandboxRegistry(ctx).Resolve(ctx, agentID); err != nil {
+		slog.Warn("computer: sandbox resolve failed; unregistering",
+			"agent", agentID, "error", err)
+		return agents.ComputerUseBinding{}, false
 	}
-	if err := l.ensure(ctx); err != nil {
-		slog.Warn("computer: daemon reconcile skipped", "error", err)
-	}
+	return agents.ComputerUseBinding{Shared: true}, true
 }
 
-// daemonRunning reports whether the lane's daemon child is up — a dead
-// generation counts as down (computeruse.Manager.Running reads the process,
-// not the memory of one).
-func (l *computerLane) daemonRunning() bool {
-	l.daemonMu.Lock()
-	defer l.daemonMu.Unlock()
-	return l.daemon != nil && l.daemon.Running()
+// sandboxEnsure is a no-op on the host resolution: the shared daemon's
+// lifecycle is the warm-up loop's, and shared bindings carry no ensure wrap.
+// A machine-pinned agent brings its machine up here instead — the lazy boot
+// rides the first computer-use action like the display sandboxes' does
+// (add-machine-sandbox task 2.5).
+func (l *computerLane) sandboxEnsure(ctx context.Context, agentID string) error {
+	if l.machinePinned(agentID) {
+		return l.machineEnsure(ctx, agentID)
+	}
+	return nil
 }
 
-// stopAtClose tears the daemon down on the app's graceful close (spec
-// computer-use "Driver daemon lifecycle": the daemon never outlives the app
-// — the crash paths are the daemon's own stdin liveness and the
-// parent-liveness watchdog; this is the graceful one). The reconciliation
-// loop stops first and is flagged, so a tick in flight cannot respawn a
-// daemon into the teardown.
-func (l *computerLane) stopAtClose() {
-	l.closing.Store(true)
-	l.warmMu.Lock()
-	cancel := l.warmStop
-	l.warmMu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-	if err := l.stop(context.Background()); err != nil {
-		slog.Warn("close: stop computer driver daemon", "error", err)
-	}
-}
+// sandboxDisplayEnv answers nil on the desktop: the host resolution injects
+// nothing — the shared display needs no DISPLAY entry (task 2.3's
+// byte-identical env contract).
+func (l *computerLane) sandboxDisplayEnv(_ context.Context, _ string) []string { return nil }

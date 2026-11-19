@@ -11,8 +11,9 @@
  * a file deleted from the workspace, no active agent — degrades to a
  * readable failure state, and a rejected call (`ok:false`) shows the
  * backend's readable error. A Save As control (add-artifact-save-as D4)
- * exports the same document through the host's native save dialog on the
- * desktop build; the chosen destination path is only ever surfaced as its
+ * exports the same document through the host's native save dialog where the
+ * host advertises the save-dialog capability (add-host-capabilities); the
+ * chosen destination path is only ever surfaced as its
  * base name in the confirmation toast.
  */
 import { useEffect, useState } from "react";
@@ -21,8 +22,8 @@ import { Download, FileX } from "lucide-react";
 import type { ToolCallMessagePartProps } from "@assistant-ui/react";
 
 import { client, type GeneratedDocumentContent } from "../../../../lib/client";
+import { useCapabilities } from "../../../../lib/capabilities";
 import { PLAIN_DOC_NAME, exportGeneratedDocument } from "../../exportDocument";
-import type { Metadata } from "../../../../../bindings/github.com/oniharnantyo/buddies/internal/services/models";
 
 import { isNumber, isObject, isString, parseJSONResult } from "../parse";
 import { ClampedText } from "../primitives/ClampedText";
@@ -146,36 +147,21 @@ function DocumentBody({
   const agentID = useChatStore((s: ChatStore) => s.activeAgentID);
   const sessionID = useChatStore((s: ChatStore) => s.activeSessionID);
 
-  // The app metadata rides the client's appInfo probe (add-artifact-save-as
-  // D4): nativeDialogs is true only on the desktop build, so the Save As
-  // control exists only there. Fetched once when the body mounts; while
-  // unknown the control renders nothing (no flash-then-hide), and a failed
-  // probe hides it — the safe default.
-  const [nativeDialogs, setNativeDialogs] = useState<boolean | null>(null);
+  // The host's capability set rides the shared context (add-host-
+  // capabilities task 3.3, replacing the old per-mount appInfo probe):
+  // save-dialog exists only where the host advertises it. While the
+  // session's one read is in flight `has` answers false — the control
+  // renders nothing (no flash-then-hide) — and a failed probe gates
+  // everything off, the safe default; both semantics are carried by the
+  // context now.
+  const { has } = useCapabilities();
 
-  useEffect((): void | (() => void) => {
-    let mounted = true;
-
-    client.appInfo
-      .get()
-      .then((metadata: Metadata): void => {
-        if (mounted) setNativeDialogs(metadata.nativeDialogs);
-      })
-      .catch((): void => {
-        if (mounted) setNativeDialogs(false);
-      });
-
-    return (): void => {
-      mounted = false;
-    };
-  }, []);
-
-  // The export gate: desktop build, an active agent's workspace to read
-  // from, and a plain basename — the same PLAIN_DOC_NAME shape the bound
-  // read and the backend's export both refuse otherwise, mirrored here so a
-  // malformed name never reaches the dialog.
+  // The export gate: an advertised save dialog, an active agent's workspace
+  // to read from, and a plain basename — the same PLAIN_DOC_NAME shape the
+  // bound read and the backend's export both refuse otherwise, mirrored
+  // here so a malformed name never reaches the dialog.
   const canExport =
-    nativeDialogs === true && agentID !== null && PLAIN_DOC_NAME.test(filename);
+    has("save-dialog") && agentID !== null && PLAIN_DOC_NAME.test(filename);
 
   // Busy state: while the native dialog is open the call is in flight, so
   // the button disables and re-entry is guarded — a second click cannot

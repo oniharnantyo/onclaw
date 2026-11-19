@@ -54,10 +54,10 @@ func TestTwoAgentsBindTheirOwnProfileDirs(t *testing.T) {
 
 	scoutTools := m.wrapSessionDirTools(mcp.Ref{ServerID: mcp.SystemServerID},
 		[]tool.BaseTool{&stubRawTool{name: "navigate"}}, store.Agent{Slug: "scout"},
-		attentionScope{sessionID: scoutSession})
+		attentionScope{sessionID: scoutSession}, nil)
 	houndTools := m.wrapSessionDirTools(mcp.Ref{ServerID: mcp.SystemServerID},
 		[]tool.BaseTool{&stubRawTool{name: "navigate"}}, store.Agent{Slug: "hound"},
-		attentionScope{sessionID: houndSession})
+		attentionScope{sessionID: houndSession}, nil)
 	require.Len(t, scoutTools, 1)
 	require.Len(t, houndTools, 1)
 

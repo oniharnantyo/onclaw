@@ -493,6 +493,18 @@ type Session struct {
 	// appended to the session.
 	CreatedAt      time.Time
 	LastActivityAt time.Time
+	// ArchivedAt marks the session archived (adopt-single-thread-per-agent
+	// design D1); the zero time reads a live session — at most one live
+	// session per agent exists (schema v25's partial unique index).
+	ArchivedAt time.Time
+	// Preview is the last-message snippet shown under the session's title in
+	// the chat rail. It is derived at query time, never persisted (no
+	// sessions column exists for it): the text of the session's latest
+	// user_message or assistant_message event — whitespace runs and line
+	// breaks collapsed to single spaces, trimmed, and cut to 200 runes with
+	// a trailing ellipsis (chat-session-previews design D2). Reads populate
+	// it; a session whose log holds no such event reads an empty preview.
+	Preview string
 }
 
 // Attachment is one stored upload's registry row (design D5). Key is the

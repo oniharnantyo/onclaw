@@ -53,6 +53,7 @@ func (s *Store) WithTx(ctx context.Context, fn func(store.Store) error) error {
 		groups:      &agentGroupStore{tx},
 		vault:       &vaultItemStore{tx},
 		webhooks:    &webhookStore{tx},
+		devices:     &deviceStore{tx},
 	}
 
 	if err := fn(txStore); err != nil {

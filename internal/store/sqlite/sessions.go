@@ -12,6 +12,26 @@ import (
 
 type sessionsStore struct{ e executor }
 
+// sessionColumns is the read projection shared by every session read; the
+// order mirrors scanSession. archived_at is nullable (NULL = live, design
+// D1) and reads back as the zero time for a live session. The trailing
+// preview column is Session.Preview, derived at read time and never stored
+// (chat-session-previews design D2): the text of the session's latest
+// user_message or assistant_message event with non-empty text, newest seq
+// first. substr bounds the scan (a payload guard); the final whitespace
+// collapse, trim, and rune-safe truncation happen in Go via
+// store.DerivePreview. NULL reads back as an empty preview.
+const sessionColumns = `id, agent_id, title, model, effort, created_at, last_activity_at, archived_at,
+(
+	SELECT substr(json_extract(CAST(e.payload AS TEXT), '$.text'), 1, 400)
+	FROM session_events e
+	WHERE e.session_id = sessions.id
+	  AND e.kind IN ('user_message', 'assistant_message')
+	  AND COALESCE(json_extract(CAST(e.payload AS TEXT), '$.text'), '') != ''
+	ORDER BY e.seq DESC
+	LIMIT 1
+) AS preview`
+
 func (s *sessionsStore) Create(ctx context.Context, session *store.Session) error {
 	if session == nil {
 		return fmt.Errorf("create session: nil session")
@@ -39,6 +59,12 @@ VALUES (?, ?, ?, ?, ?, ?, ?)`,
 		formatTime(session.CreatedAt), formatTime(session.LastActivityAt),
 	)
 	if err != nil {
+		if isUniqueConstraintErr(err) {
+			// The agent already holds a live session (schema v25's partial
+			// unique index): the adopt-single-thread-per-agent design D2
+			// race guard. Callers re-resolve the winner on this sentinel.
+			return fmt.Errorf("create session: %w", store.ErrDuplicate)
+		}
 		return fmt.Errorf("create session: %w", err)
 	}
 	return nil
@@ -46,7 +72,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?)`,
 
 func (s *sessionsStore) ByID(ctx context.Context, id string) (*store.Session, error) {
 	row := s.e.QueryRowContext(ctx, `
-SELECT id, agent_id, title, model, effort, created_at, last_activity_at
+SELECT `+sessionColumns+`
 FROM sessions WHERE id = ?`, id)
 
 	session, err := scanSession(row)
@@ -59,9 +85,49 @@ FROM sessions WHERE id = ?`, id)
 	return session, nil
 }
 
+// LiveByAgent returns the agent's live (non-archived) session — the most
+// recently active one when several exist, per the per-agent listing order;
+// ErrNotFound when the agent has none (adopt-single-thread-per-agent 1.3).
+func (s *sessionsStore) LiveByAgent(ctx context.Context, agentID string) (*store.Session, error) {
+	row := s.e.QueryRowContext(ctx, `
+SELECT `+sessionColumns+`
+FROM sessions
+WHERE agent_id = ? AND archived_at IS NULL
+ORDER BY last_activity_at DESC, created_at DESC, id ASC
+LIMIT 1`, agentID)
+
+	session, err := scanSession(row)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, fmt.Errorf("live session for %s: %w", agentID, store.ErrNotFound)
+		}
+		return nil, readErr("get live session", err)
+	}
+	return session, nil
+}
+
+// Archive marks the session archived at at (zero stamped to now): ErrNotFound
+// when the session is absent or already archived (adopt-single-thread-per-
+// agent design D1).
+func (s *sessionsStore) Archive(ctx context.Context, id string, at time.Time) error {
+	if at.IsZero() {
+		at = nowUTC()
+	}
+	res, err := s.e.ExecContext(ctx, `
+UPDATE sessions SET archived_at = ? WHERE id = ? AND archived_at IS NULL`,
+		formatTime(at), id)
+	if err != nil {
+		return fmt.Errorf("archive session %s: %w", id, err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("archive session %s: %w", id, store.ErrNotFound)
+	}
+	return nil
+}
+
 func (s *sessionsStore) ListByAgent(ctx context.Context, agentID string) ([]store.Session, error) {
 	rows, err := s.e.QueryContext(ctx, `
-SELECT id, agent_id, title, model, effort, created_at, last_activity_at
+SELECT `+sessionColumns+`
 FROM sessions
 WHERE agent_id = ?
 ORDER BY last_activity_at DESC, created_at DESC, id ASC`, agentID)
@@ -86,7 +152,7 @@ ORDER BY last_activity_at DESC, created_at DESC, id ASC`, agentID)
 
 func (s *sessionsStore) List(ctx context.Context) ([]store.Session, error) {
 	rows, err := s.e.QueryContext(ctx, `
-SELECT id, agent_id, title, model, effort, created_at, last_activity_at
+SELECT `+sessionColumns+`
 FROM sessions
 ORDER BY last_activity_at DESC, created_at DESC, id ASC`)
 	if err != nil {
@@ -155,9 +221,13 @@ func (s *sessionsStore) Delete(ctx context.Context, id string) error {
 func scanSession(sc scanner) (*store.Session, error) {
 	var session store.Session
 	var createdAt, lastActivityAt string
+	var archivedAt sql.NullString
+	// The preview column is NULL when the log holds no qualifying message —
+	// an empty preview (chat-session-previews design D2).
+	var preview sql.NullString
 	if err := sc.Scan(&session.ID, &session.AgentID, &session.Title,
 		&session.Model, &session.Effort,
-		&createdAt, &lastActivityAt); err != nil {
+		&createdAt, &lastActivityAt, &archivedAt, &preview); err != nil {
 		return nil, err
 	}
 	var err error
@@ -167,5 +237,15 @@ func scanSession(sc scanner) (*store.Session, error) {
 	if session.LastActivityAt, err = parseTime(lastActivityAt); err != nil {
 		return nil, err
 	}
+	// A NULL archived_at is a live session — the zero time (the
+	// devices.last_seen_at mapping precedent).
+	if archivedAt.Valid {
+		if session.ArchivedAt, err = parseTime(archivedAt.String); err != nil {
+			return nil, err
+		}
+	}
+	// The preview is derived, never stored: collapse whitespace, trim, and
+	// cut to 200 runes (store.DerivePreview).
+	session.Preview = store.DerivePreview(preview.String)
 	return &session, nil
 }

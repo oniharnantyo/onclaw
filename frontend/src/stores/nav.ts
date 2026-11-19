@@ -2,9 +2,11 @@
  * Cross-menu navigation state (shared contract): which menu is active and an
  * optional "open this agent's chat" target set by the agents/settings menus.
  * App.tsx reads `menu` for routing; the chat view consumes `chatTarget` and
- * clears it once handled. The nav rail's collapse preference lives here too,
- * because two distant consumers render from it: the shell sizes the rail,
- * and the collapsed state's expand control is hosted by the chat header.
+ * clears it once handled. The nav rail's hidden preference lives here too,
+ * because two distant consumers render from it: the shell sizes the rail
+ * (icons-only ⇄ hidden, compact-nav-rail design D1/D2), and the hidden
+ * state's expand controls are hosted twice — the shell's island corner and
+ * the chat view's sessions-rail strip (design D3).
  */
 import { create, type StoreApi } from "zustand";
 
@@ -20,14 +22,18 @@ export interface ChatTarget {
 }
 
 // Shell UI preference, not settings-store data (same reasoning as
-// window.json): localStorage under the shell's key, "1"/"0" values.
-const RAIL_PREF_KEY = "buddies.railCollapsed";
+// window.json): localStorage under the shell's key, "1"/"0" values. The
+// retired `buddies.railCollapsed` key stays in storage untouched and unread
+// (compact-nav-rail design D1: the labeled rail it sized is gone, the same
+// inert-key treatment compact-chat-roster D1 gave the roster's width key) —
+// a future surface may revive it.
+const RAIL_PREF_KEY = "buddies.railHidden";
 
 function readRailPref(): boolean {
   try {
     return window.localStorage.getItem(RAIL_PREF_KEY) === "1";
   } catch {
-    // No storage (or no window): default to expanded.
+    // No storage (or no window): default to the icon rail visible.
     return false;
   }
 }
@@ -47,9 +53,10 @@ interface NavState {
    * settings view applies each request exactly once. Null when nothing
    * requested. */
   settingsPaneRequest: SettingsPaneRequest | null;
-  /** Whether the desktop nav rail is collapsed to icons. Initialized from
-   * localStorage so a restored session opens with the stored width. */
-  railCollapsed: boolean;
+  /** Whether the desktop nav rail is hidden entirely (compact-nav-rail
+   * design D1's two states: icons-only ⇄ hidden). Initialized from
+   * localStorage so a restored session opens with the stored state. */
+  railHidden: boolean;
   toggleRail: () => void;
   /** Re-reads the stored preference into the store — the shell calls it on
    * mount so the rendered rail always agrees with storage. */
@@ -89,20 +96,20 @@ export const useNavStore = create<NavState>((set: NavSetState) => ({
       returnMenu: state.menu === "settings" ? state.returnMenu : state.menu,
       settingsPaneRequest: { pane: paneKey, nonce: ++settingsPaneNonce },
     })),
-  railCollapsed: readRailPref(),
+  railHidden: readRailPref(),
   toggleRail: (): void =>
     set((state: NavState): Partial<NavState> => {
-      const railCollapsed = !state.railCollapsed;
+      const railHidden = !state.railHidden;
 
       try {
-        window.localStorage.setItem(RAIL_PREF_KEY, railCollapsed ? "1" : "0");
+        window.localStorage.setItem(RAIL_PREF_KEY, railHidden ? "1" : "0");
       } catch {
         // Storage writes can be denied; the in-session state still flips.
       }
 
-      return { railCollapsed };
+      return { railHidden };
     }),
-  syncRailPref: (): void => set({ railCollapsed: readRailPref() }),
+  syncRailPref: (): void => set({ railHidden: readRailPref() }),
   setSettingsPaneLabel: (label: string): void =>
     set({ settingsPaneLabel: label }),
   // Entering settings records the menu it was entered from; any other

@@ -342,3 +342,55 @@ func TestChatService_SaveGeneratedDocumentAsSessionArtifacts(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []byte(payload), written, "the session copy exports byte-identical")
 }
+
+// TestChatService_GeneratedDocumentContentServesSessionArtifacts pins the
+// download sibling (add-remote-file-transfer design D5): the same resolution
+// order as every other generated-document read (the session's artifacts/
+// first, the legacy homes after) and the wire shape the route serves — an
+// AttachmentContent with the name, the extension-picked mime, the byte size,
+// and the base64 bytes; Key stays empty, an artifact has no capability key.
+func TestChatService_GeneratedDocumentContentServesSessionArtifacts(t *testing.T) {
+	svc, agent, dir := newDocumentReadService(t)
+	const sessionID = "0ae4aa0a3c954cbd9dfaf078ae573eae"
+	payload := "%PDF-1.7 route-bytes"
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "sessions", sessionID, "artifacts"), 0o700))
+	require.NoError(t, osWrite(filepath.Join(dir, "sessions", sessionID, "artifacts", "report.pdf"), payload))
+
+	got, err := svc.GeneratedDocumentContent(context.Background(), agent.ID, sessionID, "report.pdf")
+	require.NoError(t, err)
+	require.Equal(t, "report.pdf", got.Name)
+	require.Equal(t, "application/pdf", got.Mime, "the mime is picked by extension, like WorkspaceFileBinary")
+	require.Equal(t, int64(len(payload)), got.Size)
+	require.Equal(t, []byte(payload), decodeBase64(t, got.Data))
+	require.Empty(t, got.Key, "an artifact has no capability key")
+
+	// The legacy home serves when the session's has no such file, with the
+	// non-PDF mime.
+	legacy := "plain text artifact"
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "artifacts"), 0o700))
+	require.NoError(t, osWrite(filepath.Join(dir, "artifacts", "notes.txt"), legacy))
+	got, err = svc.GeneratedDocumentContent(context.Background(), agent.ID, sessionID, "notes.txt")
+	require.NoError(t, err)
+	require.Equal(t, "application/octet-stream", got.Mime, "only .pdf is distinguished")
+	require.Equal(t, []byte(legacy), decodeBase64(t, got.Data))
+}
+
+// TestChatService_GeneratedDocumentContentRefusesBadNamesAndMissing pins the
+// download route's refusals: the same plain-basename and session-id jails as
+// the other generated-document reads, and store.ErrNotFound for a
+// well-formed name with no file behind it.
+func TestChatService_GeneratedDocumentContentRefusesBadNamesAndMissing(t *testing.T) {
+	svc, agent, _ := newDocumentReadService(t)
+
+	for _, bad := range []string{"../x", "..\\x", "sub/x.pdf", "/abs.pdf", ".", "", ".."} {
+		_, err := svc.GeneratedDocumentContent(context.Background(), agent.ID, "", bad)
+		require.ErrorContains(t, err, "refused", "name %q must be refused before the filesystem", bad)
+	}
+	for _, bad := range []string{"../../evil", "short", "0AE4AA0A3C954CBD9DFAF078AE573EAE"} {
+		_, err := svc.GeneratedDocumentContent(context.Background(), agent.ID, bad, "report.pdf")
+		require.ErrorContains(t, err, "refused session id", "session id %q must refuse", bad)
+	}
+
+	_, err := svc.GeneratedDocumentContent(context.Background(), agent.ID, "", "missing.pdf")
+	require.ErrorIs(t, err, store.ErrNotFound, "a well-formed missing name is not found")
+}

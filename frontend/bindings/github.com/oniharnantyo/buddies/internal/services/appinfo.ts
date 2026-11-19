@@ -15,6 +15,19 @@ import { Call as $Call, CancellablePromise as $CancellablePromise } from "@wails
 import * as $models from "./models.js";
 
 /**
+ * Capabilities returns the host's capability set as a sorted list of
+ * versioned capability strings (add-host-capabilities), so clients can gate
+ * host-absent actions and unknown strings are ignored. The set is derived
+ * once at construction — from the build tag, operating system, usable-display
+ * presence, and the injected machine and streaming-support verdicts — and
+ * never re-derived: every call returns the identical list in the same order
+ * for the life of the process.
+ */
+export function Capabilities(): $CancellablePromise<string[] | null> {
+    return $Call.ByID(1489279723);
+}
+
+/**
  * Get returns the application's name, version, and host capabilities.
  */
 export function Get(): $CancellablePromise<$models.Metadata> {

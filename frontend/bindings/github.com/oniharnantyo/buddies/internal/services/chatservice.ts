@@ -39,6 +39,20 @@ export function AllSessions(): $CancellablePromise<store$0.Session[] | null> {
 }
 
 /**
+ * ArchiveSession archives the agent's live thread — the desktop's /new
+ * (adopt-single-thread-per-agent design D4/D5): nothing is deleted, the
+ * thread's row is marked archived so the agent's next send mints a fresh
+ * one, and the best-effort tidy flush's outcome rides the result's note. A
+ * thread with a turn in flight is refused — agents.ErrArchiveBusy, or
+ * agents.ErrArchiveApprovalPending wrapping the parked approval's command —
+ * with the archived state left intact (the delete guard's precedent, two
+ * messages).
+ */
+export function ArchiveSession(agentID: string): $CancellablePromise<$models.ChatArchiveResult> {
+    return $Call.ByID(2233905641, agentID);
+}
+
+/**
  * AttachmentContent resolves one capability key to its metadata and content.
  * An unknown key is refused; the on-disk path is never exposed.
  */
@@ -49,11 +63,26 @@ export function AttachmentContent(key: string): $CancellablePromise<$models.Atta
 /**
  * BeginBrowserTakeover approves the session's pending browser takeover
  * request (design D8): the parent signals the child to relaunch that
- * profile's browser headed and focused, and the session is held for the
- * user. A stale id fails with agents.ErrInputNotPending.
+ * profile's browser headed and focused — or, on a display-less host
+ * advertising `takeover-remote`, to stream the held session (the result then
+ * carries the stream session id, add-remote-takeover-viewer) — and the
+ * session is held for the user. A stale id fails with
+ * agents.ErrInputNotPending.
  */
-export function BeginBrowserTakeover(sessionID: string, interruptID: string): $CancellablePromise<void> {
+export function BeginBrowserTakeover(sessionID: string, interruptID: string): $CancellablePromise<$models.BeginTakeoverResult> {
     return $Call.ByID(3425220137, sessionID, interruptID);
+}
+
+/**
+ * BeginBrowserTakeoverViaClient approves the session's pending browser
+ * takeover request through the connected client (add-client-takeover): the
+ * parent signals the child to hold the session without the headed relaunch,
+ * the person completes the sign-in in the shell's local window, and the
+ * harvested jar returns through the client takeover delivery route. A stale
+ * id fails with agents.ErrInputNotPending.
+ */
+export function BeginBrowserTakeoverViaClient(sessionID: string, interruptID: string): $CancellablePromise<void> {
+    return $Call.ByID(3688036728, sessionID, interruptID);
 }
 
 /**
@@ -98,6 +127,21 @@ export function CancelInput(sessionID: string, interruptID: string): $Cancellabl
 }
 
 /**
+ * CompactSession compacts the session on the user's explicit /compact
+ * (add-manual-compaction design D1): the runtime resolves the session's
+ * effective model, summarizes the history up to the last turn edge, and
+ * persists the checkpoint — the transcript shows the compaction marker as
+ * for an automatic compaction. A session with a turn in flight is refused —
+ * agents.ErrCompactBusy, or agents.ErrCompactApprovalPending wrapping the
+ * parked approval's command — with the log and the checkpoint left intact
+ * (the archive guard's precedent, two messages); a session with nothing
+ * compactable returns Compacted false with a note.
+ */
+export function CompactSession(sessionID: string): $CancellablePromise<$models.ChatCompactResult> {
+    return $Call.ByID(1883665700, sessionID);
+}
+
+/**
  * ComputerScreenshot reads one screenshot a computer-use observation captured
  * into the calling session's workspace (add-computer-use, spec chat-tool-cards
  * "Computer screenshot bound read"): name must be the exact basename the
@@ -122,9 +166,13 @@ export function ContextUsage(sessionID: string): $CancellablePromise<agents$0.Co
 }
 
 /**
- * CreateSession registers a new, untitled session for the agent;
- * store.ErrNotFound when the agent does not exist. The runtime titles the
- * session from its first message.
+ * CreateSession resolves the agent's live thread for the desktop's
+ * fresh-chat surface (adopt-single-thread-per-agent design D3 — the same
+ * inbound seam every entry surface shares): the existing thread returns
+ * as-is, so a telegram message or a scheduled fire that minted first wins
+ * the race and the desktop joins its conversation; a brand-new agent mints
+ * untitled. store.ErrNotFound when the agent does not exist. The runtime
+ * titles the session from its first message.
  */
 export function CreateSession(agentID: string): $CancellablePromise<store$0.Session> {
     return $Call.ByID(171308801, agentID);
@@ -160,12 +208,37 @@ export function GeneratedDocument(agentID: string, sessionID: string, name: stri
 }
 
 /**
+ * GeneratedDocumentContent is the generated-document download sibling
+ * (add-remote-file-transfer design D5): the public file route serves a
+ * create_document product's bytes on hosts without a native save dialog —
+ * the Save As degradation path. It resolves the document through exactly the
+ * same order saveGeneratedDocumentAs' reads use (readGeneratedDocument: the
+ * session's sessions/<id>/artifacts/ first, the legacy homes after), with the
+ * same refusals BEFORE any filesystem access (a plain basename, a
+ * non-conforming sessionID). The mime is picked by extension, the same rule
+ * WorkspaceFileBinary applies: only .pdf is distinguished. Key stays empty —
+ * an artifact has no capability key; the name is its only address.
+ */
+export function GeneratedDocumentContent(agentID: string, sessionID: string, name: string): $CancellablePromise<$models.AttachmentContent> {
+    return $Call.ByID(4026662290, agentID, sessionID, name);
+}
+
+/**
  * ListWorkspace lists one directory of the agent's workspace (design D8),
  * jailed like WorkspaceFile. relPath "" or "/" lists the workspace root; the
  * result is never nil.
  */
 export function ListWorkspace(agentID: string, relPath: string): $CancellablePromise<$models.WorkspaceEntry[] | null> {
     return $Call.ByID(1296129900, agentID, relPath);
+}
+
+/**
+ * ParkedSessions reports the sessions whose in-flight turn is parked on a
+ * pending approval (adopt-single-thread-per-agent) — the roster's app-wide
+ * waiting source, beside RunningSessions' busy set. The result is never nil.
+ */
+export function ParkedSessions(): $CancellablePromise<string[] | null> {
+    return $Call.ByID(2671061799);
 }
 
 /**

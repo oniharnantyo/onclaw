@@ -15,14 +15,17 @@ require (
 	github.com/cloudwego/eino-ext/components/model/gemini v0.1.34
 	github.com/cloudwego/eino-ext/components/model/openai v0.1.13
 	github.com/cloudwego/eino-ext/components/tool/mcp v0.0.9
+	github.com/coder/websocket v1.8.14
 	github.com/dop251/goja v0.0.0-20260906210903-70ad66ec7ce4
 	github.com/eino-contrib/jsonschema v1.0.3
 	github.com/google/uuid v1.6.0
+	github.com/joho/godotenv v1.5.1
 	github.com/kenny-not-dead/gopptx v0.7.0
 	github.com/mark3labs/mcp-go v0.43.0
 	github.com/mmonterroca/docxgo/v2 v2.14.0
 	github.com/pdfcpu/pdfcpu v0.16.4
 	github.com/robfig/cron/v3 v3.0.1
+	github.com/smol-machines/smol/sdk/go v1.35.0
 	github.com/stretchr/testify v1.11.1
 	github.com/urfave/cli/v3 v3.11.0
 	github.com/wailsapp/wails/v3 v3.1.0
@@ -69,7 +72,6 @@ require (
 	github.com/clipperhouse/uax29/v2 v2.7.0 // indirect
 	github.com/cloudwego/base64x v0.1.6 // indirect
 	github.com/cloudwego/eino-ext/libs/acl/openai v0.1.18-0.20260923024851-c21d73d93527 // indirect
-	github.com/coder/websocket v1.8.14 // indirect
 	github.com/danieljoos/wincred v1.2.3 // indirect
 	github.com/davecgh/go-spew v1.1.1 // indirect
 	github.com/dlclark/regexp2 v1.11.5 // indirect

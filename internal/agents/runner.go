@@ -383,8 +383,17 @@ func (m *manager) runTurn(ctx context.Context, rt *runningTurn, sess sessions.Se
 			// safety-pattern match interrupts the run for a human decision;
 			// the decision ledger lives in the checkpoint store under the
 			// approval/ prefix.
-			fsCap.Shell = backend.NewJailedShell(surface.agentDir,
-				backend.WithApprovalGate(checkpointLedger{checkpoints: m.store.Checkpoints()}))
+			shellOpts := []backend.ShellOption{
+				backend.WithApprovalGate(checkpointLedger{checkpoints: m.store.Checkpoints()}),
+			}
+			// The agent's sandbox display env rides the shell too
+			// (add-sandbox-seam task 2.3): agent-launched programs run
+			// against the agent's own screen on a display-sandbox resolution;
+			// host-sandbox agents get the unchanged scrubbed env.
+			if env := m.displayEnv(ctx, agent.ID); len(env) > 0 {
+				shellOpts = append(shellOpts, backend.WithDisplayEnv(env))
+			}
+			fsCap.Shell = backend.NewJailedShell(surface.agentDir, shellOpts...)
 		}
 		if skillsCap != nil && m.skillsDir != "" {
 			fsCap.ExtraRoots = []string{m.skillsDir}
@@ -442,6 +451,7 @@ func (m *manager) runTurn(ctx context.Context, rt *runningTurn, sess sessions.Se
 		record:      record,
 		profileDir:  profileDir,
 		profileName: profileName,
+		cdp:         m.browserCDPResolver(agent.ID),
 	})
 	if err != nil {
 		return failTurn(err)
@@ -477,7 +487,11 @@ func (m *manager) runTurn(ctx context.Context, rt *runningTurn, sess sessions.Se
 			Skills:           skillsCap,
 			Hooks:            hookCap,
 			Checkpoints:      backend.WithApprovalGate(checkpointLedger{checkpoints: m.store.Checkpoints()}),
-			Registry:         tasks,
+			// The delegated child inherits the calling agent's sandbox
+			// display env (add-sandbox-seam task 2.3): its agent-launched
+			// programs run against the caller's own screen.
+			ShellOptions: displayShellOptions(m.displayEnv(ctx, agent.ID)),
+			Registry:     tasks,
 		})
 		if err != nil {
 			return failTurn(err)

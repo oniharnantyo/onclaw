@@ -722,3 +722,82 @@ func TestManager_RunningSessions_ParkedTurnStaysListed(t *testing.T) {
 	require.Empty(t, f.mgr.RunningSessions(t.Context()))
 	require.Equal(t, []string{sess.ID + "|true", sess.ID + "|false"}, rec.snapshot())
 }
+
+// unparkCall is one WithSessionUnparked callback's captured arguments: the
+// session and the app-wide parked set read at fire time — the shape the
+// host's turns:changed emit recomputes.
+type unparkCall struct {
+	sessionID string
+	parked    []string
+}
+
+// unparkCollector records WithSessionUnparked callbacks. Safe for the
+// resolve goroutine's writes and the test goroutine's reads.
+type unparkCollector struct {
+	mu  sync.Mutex
+	got []unparkCall
+}
+
+func (c *unparkCollector) record(sessionID string, parked []string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.got = append(c.got, unparkCall{sessionID: sessionID, parked: parked})
+}
+
+func (c *unparkCollector) all() []unparkCall {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]unparkCall(nil), c.got...)
+}
+
+// TestManager_ParkedSessions_TracksApprovalPark pins the roster's app-wide
+// waiting source (adopt-single-thread-per-agent): ParkedSessions lists
+// exactly the approval-parked session — the archive guard's turnBlocker
+// view — and the live resolution fires WithSessionUnparked exactly once,
+// with the set read at fire time already clear of the session. The turn's
+// terminal is no unpark: its busy=false transition announces the state.
+func TestManager_ParkedSessions_TracksApprovalPark(t *testing.T) {
+	unpark := &unparkCollector{}
+	var f *fixture
+	f = approvalFixture(t, t.TempDir(), func(input []*schema.Message) fakeReply {
+		sawTool := false
+		for _, msg := range input {
+			if msg.Role == schema.Tool && msg.ToolCallID == "call-1" {
+				sawTool = true
+			}
+		}
+		if !sawTool {
+			return dangerousCall("call-1", "doomed.txt")
+		}
+		return fakeReply{text: "handled", promptTokens: 10, completionTokens: 2}
+	}, WithSessionUnparked(func(sessionID string) {
+		unpark.record(sessionID, f.mgr.ParkedSessions(t.Context()))
+	}))
+	sess, err := f.mgr.CreateSession(t.Context(), f.agent.ID)
+	require.NoError(t, err)
+
+	// Nothing parked before the turn.
+	require.NotNil(t, f.mgr.ParkedSessions(t.Context()))
+	require.Empty(t, f.mgr.ParkedSessions(t.Context()))
+
+	turn, pending := parkOnApproval(t, f, sess)
+
+	// Parked: the session is listed — and still in the busy set.
+	require.Equal(t, []string{sess.ID}, f.mgr.ParkedSessions(t.Context()))
+	require.Equal(t, []string{sess.ID}, f.mgr.RunningSessions(t.Context()))
+
+	// The live resolve is the unpark: one callback, the session's id, and
+	// the fire-time set already without it.
+	require.NoError(t, f.mgr.ResolveApproval(t.Context(), sess.ID, pending.Approval.InterruptID, false))
+	got := unpark.all()
+	require.Len(t, got, 1)
+	require.Equal(t, sess.ID, got[0].sessionID)
+	require.Empty(t, got[0].parked)
+	require.Empty(t, f.mgr.ParkedSessions(t.Context()))
+
+	// The resumed turn still runs to its terminal, which retires the busy
+	// set and fires no second unpark.
+	require.NoError(t, turn.Wait())
+	require.Empty(t, f.mgr.RunningSessions(t.Context()))
+	require.Len(t, unpark.all(), 1)
+}

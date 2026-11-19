@@ -50,8 +50,6 @@ export function seedStore(
     activeTurnID: null,
     finishedTurnIDs: new Set<string>(),
     queue: [],
-    sidebarCollapsed: false,
-    panelTabs: [],
     ...overrides,
   });
 }

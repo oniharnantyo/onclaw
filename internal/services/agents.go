@@ -28,6 +28,13 @@ var (
 	ErrGenerationInFlight = errors.New("prompt generation already in flight")
 )
 
+// errMachineCapabilityOff rejects the agent-machine deletion binding of a
+// runtime built without machine support (AgentsService.machineDelete nil —
+// the host cannot run machines or composes without the computer-use lane's
+// machine tier): there is no machine surface to delete through, the same
+// posture the workspace-skill bindings take on an empty skillsDir.
+var errMachineCapabilityOff = errors.New("machine sandbox is not configured")
+
 // interruptedGenerationReason is the canonical PromptsError the startup
 // sweep stamps on rows orphaned by a crash mid-generation (spec text).
 const interruptedGenerationReason = "prompt generation interrupted — retry"
@@ -114,6 +121,24 @@ type AgentsService struct {
 	// (add-agent-groups tasks 4.3); nil — a runtime built without the groups
 	// service — skips the cleanup.
 	groups GroupCleaner
+	// sandboxRelease tears the deleted agent's sandbox instance down after
+	// the row delete (add-sandbox-seam spec sandbox "Agent deletion tears
+	// down its display"): the computer lane's registry Release stops the
+	// agent's per-agent driver daemon and display and removes its runtime
+	// directory. nil — a runtime composed without the computer-use lane —
+	// skips the teardown.
+	sandboxRelease func(ctx context.Context, agentID string) error
+	// machineDelete destroys the agent's machine AND its disk on the
+	// confirmed path (add-machine-sandbox task 2.3, spec machine-sandbox
+	// "Machine lifecycle bounds": deleting an agent SHALL offer machine
+	// deletion as part of agent deletion): the computer lane's machine
+	// implementation DeleteMachine. It is the explicit, user-confirmed step
+	// (the frontend calls it only after the delete dialog's machine option
+	// is ticked) — never part of Delete, whose default keeps the machine
+	// disk (logins survive a deliberate deletion). nil — a runtime without
+	// machine support — makes DeleteAgentMachine reject with
+	// errMachineCapabilityOff.
+	machineDelete func(ctx context.Context, agentID string) error
 }
 
 // NewAgentsService returns the agent management service over s, generating
@@ -122,10 +147,15 @@ type AgentsService struct {
 // whose agent scopes Delete cleans up; nil skips that cleanup. skillsDir is
 // the global skills library directory; empty means the runtime has no
 // skills capability and the workspace-skill promote/delete bindings reject.
-// The optional groupCleanup wires the agent-deletion group cleanup
-// (add-agent-groups tasks 4.3); omitted, Delete skips it.
-func NewAgentsService(s store.Store, prompts PromptGenerator, ws *workspaces.Manager, k *knowledge.Store, skillsDir string, groupCleanup ...GroupCleaner) *AgentsService {
-	svc := &AgentsService{store: s, prompts: prompts, workspaces: ws, knowledge: k, skillsDir: skillsDir}
+// sandboxRelease wires the agent-deletion sandbox teardown (add-sandbox-seam
+// spec sandbox "Agent deletion tears down its display"); nil skips it.
+// machineDelete wires the confirmed agent-machine deletion
+// (add-machine-sandbox task 2.3); nil means no machine support and the
+// DeleteAgentMachine binding rejects. The optional groupCleanup wires the
+// agent-deletion group cleanup (add-agent-groups tasks 4.3); omitted, Delete
+// skips it.
+func NewAgentsService(s store.Store, prompts PromptGenerator, ws *workspaces.Manager, k *knowledge.Store, skillsDir string, sandboxRelease func(ctx context.Context, agentID string) error, machineDelete func(ctx context.Context, agentID string) error, groupCleanup ...GroupCleaner) *AgentsService {
+	svc := &AgentsService{store: s, prompts: prompts, workspaces: ws, knowledge: k, skillsDir: skillsDir, sandboxRelease: sandboxRelease, machineDelete: machineDelete}
 	for _, c := range groupCleanup {
 		if c != nil {
 			svc.groups = c
@@ -279,10 +309,13 @@ func (s *AgentsService) Update(ctx context.Context, agent store.Agent) (store.Ag
 // group's lead column references the agent row, so deleting first would
 // orphan the reference) and a cleanup failure aborts the delete. The agent's
 // session history is preserved (spec: deleting an agent keeps its sessions),
-// the workspace directory is removed best-effort after the row delete, and
-// the agent's knowledge scope follows it (the FK cascade removed its
-// document rows; the files go best-effort — a removal failure is logged and
-// never fails the delete, design D11 / add-knowledge-corpus D9).
+// the workspace directory is removed best-effort after the row delete, the
+// agent's knowledge scope follows it (the FK cascade removed its document
+// rows; the files go best-effort — a removal failure is logged and never
+// fails the delete, design D11 / add-knowledge-corpus D9), and the agent's
+// sandbox instance is released the same best-effort way (add-sandbox-seam
+// spec sandbox "Agent deletion tears down its display"): the row is already
+// gone, so a teardown failure is logged and never fails the delete.
 func (s *AgentsService) Delete(ctx context.Context, id string) error {
 	stored, err := s.store.Agents().ByID(ctx, id)
 	if err != nil {
@@ -295,6 +328,14 @@ func (s *AgentsService) Delete(ctx context.Context, id string) error {
 	}
 	if err := s.store.Agents().Delete(ctx, id); err != nil {
 		return fmt.Errorf("delete agent: %w", err)
+	}
+	// The sandbox instance is keyed by agent id, not slug (add-sandbox-seam),
+	// so its teardown runs ahead of the slug early-return below — a
+	// pre-backfill row without a workspace can still hold a resolution.
+	if s.sandboxRelease != nil {
+		if err := s.sandboxRelease(ctx, id); err != nil {
+			slog.Warn("delete agent: sandbox release failed", "agentID", id, "error", err)
+		}
 	}
 	if stored.Slug == "" {
 		// Nothing to clean up: the row never had a workspace (pre-backfill).
@@ -309,6 +350,29 @@ func (s *AgentsService) Delete(ctx context.Context, id string) error {
 		if err := s.knowledge.RemoveAgentScope(ctx, stored.Slug); err != nil {
 			slog.Warn("delete agent: knowledge scope removal failed", "slug", stored.Slug, "error", err)
 		}
+	}
+	return nil
+}
+
+// DeleteAgentMachine destroys the agent's machine AND its disk — the
+// explicit confirmed-deletion step of agent deletion (add-machine-sandbox
+// task 2.3, spec machine-sandbox "Machine lifecycle bounds": deleting an
+// agent SHALL offer machine deletion as part of agent deletion). The caller
+// has already confirmed with the user: the frontend invokes this only when
+// the delete dialog's machine option is ticked, BEFORE the agent delete, and
+// aborts the whole flow when it fails — so unlike the delete-time teardowns
+// (sandbox release, workspace, knowledge) this is NOT best-effort: the
+// failure comes back to be surfaced. A machine this process never booted is
+// still destroyed by name; deleting a machine that does not exist is a
+// no-op. Delete itself never calls this — its default keeps the machine disk
+// (logins survive), the released instance merely stops. A runtime without
+// machine support (machineDelete nil) rejects with errMachineCapabilityOff.
+func (s *AgentsService) DeleteAgentMachine(ctx context.Context, agentID string) error {
+	if s.machineDelete == nil {
+		return fmt.Errorf("delete agent machine: %w", errMachineCapabilityOff)
+	}
+	if err := s.machineDelete(ctx, agentID); err != nil {
+		return fmt.Errorf("delete agent machine: %w", err)
 	}
 	return nil
 }

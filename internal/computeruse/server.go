@@ -48,10 +48,14 @@ type ServerConfig struct {
 	Ready bool
 }
 
-// computerTools carries the spawn-time snapshot and the driver proxy the
-// handlers run against.
+// computerTools carries the spawn-time snapshot, the instance's dispatch
+// lease, and the driver proxy the handlers run against. One server serves
+// one sandbox instance, so its lease is that instance's whole arbitration
+// (dispatch.go); cross-instance contention is structurally impossible.
 type computerTools struct {
 	cfg ServerConfig
+	// lease is the instance's dispatch lease every tool call holds.
+	lease *Lease
 
 	// mu guards the lazy driver proxy and the capture latch.
 	mu     sync.Mutex
@@ -67,7 +71,7 @@ type computerTools struct {
 // surface (design D4's table plus kill_app — coordination contract C4) when
 // the snapshot says ready, and zero tools otherwise.
 func NewMCPServer(cfg ServerConfig, version string) *server.MCPServer {
-	t := &computerTools{cfg: cfg}
+	t := &computerTools{cfg: cfg, lease: NewLease()}
 	s := server.NewMCPServer(ServerName, version)
 	if !cfg.Ready {
 		return s
@@ -133,16 +137,16 @@ var driverToolName = map[string]string{
 	"kill_app":        "kill_app",
 }
 
-// serve runs one tool call under the process-wide dispatch lease (design
+// serve runs one tool call under the instance's dispatch lease (design
 // D3): every tool — read-only included — holds the lease for its full
 // driver call, because observation must not race an in-flight action's
 // settle window. Contention answers the fixed busy refusal verbatim.
 func (t *computerTools) serve(h server.ToolHandlerFunc) server.ToolHandlerFunc {
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		if err := acquireDispatch(); err != nil {
+		if err := t.lease.Acquire(); err != nil {
 			return errResult(err), nil
 		}
-		defer releaseDispatch()
+		defer t.lease.Release()
 		return h(ctx, req)
 	}
 }

@@ -4,8 +4,11 @@
  * — default Global), and an optional description. The client-side gates run
  * BEFORE the call so an unsupported kind or oversize file rejects with the
  * reason without a round trip; backend rejections (duplicate name in the
- * scope) land in the same inline error and the dialog stays open. Nothing
- * is listed as uploaded unless the call resolved.
+ * scope) land in the same inline error and the dialog stays open. The
+ * upload rides the transport-agnostic file transfer (add-remote-file-
+ * transfer design D4): the chunked route when the host advertises
+ * `files-v1`, the base64 binding call otherwise. Nothing is listed as
+ * uploaded unless the call resolved.
  */
 import { useRef, useState } from "react";
 import type { ChangeEvent, ReactElement } from "react";
@@ -17,7 +20,39 @@ import { Input } from "../../../components/ui/Input";
 import { ModalShell } from "../../../components/ModalShell";
 import { Select } from "../../../components/ui/Select";
 import { client, type KnowledgeDocument } from "../../../lib/client";
+import { fileTransport, uploadFile } from "../../../lib/files";
 import { errorMessage, fileToBase64, gateRejection } from "../helpers";
+
+/** File → raw bytes for the chunked upload (the chat-attachments
+ * FileReader read shape; local because ../helpers carries only the base64
+ * read the binding path rides). */
+function fileToBytes(file: File): Promise<ArrayBuffer> {
+  return new Promise(
+    (
+      resolve: (value: ArrayBuffer) => void,
+      reject: (cause: Error) => void
+    ): void => {
+      const reader = new FileReader();
+
+      reader.onload = (): void => {
+        // SAFETY: readAsArrayBuffer always resolves an ArrayBuffer (never a
+        // string); anything else means the read produced nothing.
+        const result = reader.result;
+
+        if (typeof result !== "object" || result === null) {
+          reject(new Error("Could not read the file"));
+
+          return;
+        }
+
+        resolve(result);
+      };
+
+      reader.onerror = (): void => reject(new Error("Could not read the file"));
+      reader.readAsArrayBuffer(file);
+    }
+  );
+}
 
 export interface UploadModalProps {
   /** The agents the scope picker offers. */
@@ -70,17 +105,37 @@ export function UploadModal({
     setBusy(true);
     setError(null);
 
-    void fileToBase64(file)
-      .then((base64: string): Promise<KnowledgeDocument> =>
-        client.knowledge.upload(
-          file.name,
-          file.type,
-          base64,
-          scopeAgentId === "" ? "global" : "agent",
-          scopeAgentId,
-          description
-        )
-      )
+    // The chunked route when the host advertises files-v1 (design D4), the
+    // base64 binding call otherwise — the same document lands in the corpus
+    // either way, and nothing here consumes the result's shape.
+    const upload =
+      fileTransport() === "chunked"
+        ? fileToBytes(file).then((bytes: ArrayBuffer): Promise<unknown> =>
+            uploadFile(
+              {
+                name: file.name,
+                mime: file.type,
+                size: file.size,
+                scope: scopeAgentId === "" ? "global" : "agent",
+                agentID: scopeAgentId,
+                description,
+              },
+              bytes
+            )
+          )
+        : fileToBase64(file).then(
+            (base64: string): Promise<KnowledgeDocument> =>
+              client.knowledge.upload(
+                file.name,
+                file.type,
+                base64,
+                scopeAgentId === "" ? "global" : "agent",
+                scopeAgentId,
+                description
+              )
+          );
+
+    void upload
       .then((): void => {
         onUploaded();
         onClose();

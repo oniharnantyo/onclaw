@@ -56,6 +56,22 @@ func (s *Service) handleCommand(ctx context.Context, at inlet, cmd command, me *
 
 	switch cmd.name {
 	case "new":
+		// Archive the effective agent's live thread (adopt-single-thread-
+		// per-agent design D4/D5): guarded, tidy-flushed, nothing deleted.
+		agentID, err := s.resolveAgent(ctx, chat)
+		if err != nil {
+			s.noticeAsync(at.chatID, "Could not start a new session: "+err.Error())
+			return
+		}
+		if _, err := s.rt.ArchiveSession(ctx, agentID); err != nil {
+			// The guards (a turn in flight; a parked approval naming its
+			// command) leave everything intact — a refusal mutates nothing,
+			// and the reason rides the message.
+			s.noticeAsync(at.chatID, "Could not start a new session: "+err.Error())
+			return
+		}
+		// The fresh start un-pins the archived thread: /status and /stop
+		// read the empty state until the next message mints the new thread.
 		if err := s.clearSessionBinding(ctx, chat); err != nil {
 			s.noticeAsync(at.chatID, "Could not start a new session: "+err.Error())
 			return

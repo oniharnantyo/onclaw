@@ -17,12 +17,23 @@ type Service interface {
 	// Session returns the session with the given ID; store.ErrNotFound when
 	// absent.
 	Session(ctx context.Context, id string) (Session, error)
-	// SessionsByAgent returns the agent's sessions, most recent activity
-	// first. The result is never nil.
+	// SessionsByAgent returns the agent's live (non-archived) sessions, most
+	// recent activity first (adopt-single-thread-per-agent task 1.3: the
+	// chat surface sees live threads only). Archived rows stay reachable
+	// through AllSessions. The result is never nil.
 	SessionsByAgent(ctx context.Context, agentID string) ([]Session, error)
-	// AllSessions returns every agent's sessions, most recent activity first
-	// (add-grouped-session-rail design D1). The result is never nil.
+	// AllSessions returns every agent's sessions — archived rows included —
+	// most recent activity first (add-grouped-session-rail design D1). The
+	// result is never nil.
 	AllSessions(ctx context.Context) ([]Session, error)
+	// LiveSession returns the agent's live (non-archived) session — the most
+	// recently active one when several exist — or (zero, false, nil) when
+	// the agent has none (adopt-single-thread-per-agent task 1.3).
+	LiveSession(ctx context.Context, agentID string) (Session, bool, error)
+	// Archive marks the session archived (adopt-single-thread-per-agent
+	// design D1); the store stamps the archived-at instant. store.ErrNotFound
+	// when the session is absent or already archived.
+	Archive(ctx context.Context, id string) error
 	// SetTitle rewrites the session's title; store.ErrNotFound when absent.
 	SetTitle(ctx context.Context, id, title string) error
 	// SetOverrides rewrites the session's model and reasoning-effort

@@ -56,6 +56,31 @@ func TestDecodeStoredConfig(t *testing.T) {
 		require.Equal(t, 120, cfg.IdleTimeoutSeconds)
 		require.Equal(t, 30, cfg.ActionTimeoutSeconds)
 	})
+
+	t.Run("the client resolution flag defaults off and never stores", func(t *testing.T) {
+		cfg, err := DecodeStoredConfig("")
+		require.NoError(t, err)
+		require.False(t, cfg.TakeoverViaClient,
+			"the client resolution is spawn-flag driven (add-client-takeover), never a default")
+		// A stored key named like the flag is ignored — the decode shape has no
+		// such field, exactly like TakeoverAvailable above.
+		cfg, err = DecodeStoredConfig(`{"takeoverViaClient":true}`)
+		require.NoError(t, err)
+		require.False(t, cfg.TakeoverViaClient)
+	})
+
+	t.Run("the streamed-selection flag defaults off and never stores", func(t *testing.T) {
+		cfg, err := DecodeStoredConfig("")
+		require.NoError(t, err)
+		require.False(t, cfg.StreamSelected,
+			"the streamed selection is spawn-flag driven (add-remote-takeover-viewer), "+
+				"never a default — the headed path stays byte-identical on unaware spawns")
+		// A stored key named like the flag is ignored — the decode shape has no
+		// such field, exactly like TakeoverAvailable above.
+		cfg, err = DecodeStoredConfig(`{"streamSelected":true}`)
+		require.NoError(t, err)
+		require.False(t, cfg.StreamSelected)
+	})
 }
 
 func TestEnvAllowPrivate(t *testing.T) {

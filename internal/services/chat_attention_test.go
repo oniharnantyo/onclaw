@@ -153,12 +153,35 @@ func TestChatService_ResolveInput_StaleInterruptPropagates(t *testing.T) {
 func TestChatService_BeginBrowserTakeover_Delegates(t *testing.T) {
 	svc, turns := newAttentionChatService(t, fake.New(), stagePendingSecret(fake.New()))
 
-	require.NoError(t, svc.BeginBrowserTakeover(context.Background(), "s1", "int-1"))
+	res, err := svc.BeginBrowserTakeover(context.Background(), "s1", "int-1")
+	require.NoError(t, err)
+	require.Empty(t, res.StreamSessionID, "the fake's default begin carries no stream session id")
 	require.Equal(t, []string{"s1|int-1"}, turns.begunTakeovers)
 
 	turns.beginTakeoverErr = agents.ErrInputNotPending
-	err := svc.BeginBrowserTakeover(context.Background(), "s1", "int-1")
+	_, err = svc.BeginBrowserTakeover(context.Background(), "s1", "int-1")
 	require.ErrorIs(t, err, agents.ErrInputNotPending)
+}
+
+// TestChatService_BeginBrowserTakeover_CarriesStreamSessionID pins the
+// streamed takeover's result propagation (add-remote-takeover-viewer): the
+// runtime's begin result stream session id crosses the service boundary
+// untouched — the field the takeover card's canvas mode rides — while the
+// headed/client paths (an empty runtime id) surface an empty id.
+func TestChatService_BeginBrowserTakeover_CarriesStreamSessionID(t *testing.T) {
+	svc, turns := newAttentionChatService(t, fake.New(), stagePendingSecret(fake.New()))
+
+	turns.beginTakeoverStreamID = "ts-1"
+	res, err := svc.BeginBrowserTakeover(context.Background(), "s1", "int-1")
+	require.NoError(t, err)
+	require.Equal(t, "ts-1", res.StreamSessionID,
+		"the runtime's stream session id reaches the service's result")
+
+	// The headed/client path: an empty id, still a successful begin.
+	turns.beginTakeoverStreamID = ""
+	res, err = svc.BeginBrowserTakeover(context.Background(), "s1", "int-1")
+	require.NoError(t, err)
+	require.Empty(t, res.StreamSessionID)
 }
 
 // TestChatService_ResolveTakeover_Delegates proves the takeover resolution

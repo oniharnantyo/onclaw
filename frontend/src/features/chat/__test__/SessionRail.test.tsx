@@ -1,40 +1,47 @@
 /**
- * Sessions rail tests (add-grouped-session-rail, tasks 4.1–4.5, design
- * D4/D5): the all-agent accordion — groups start collapsed with avatar,
- * name, session count, and a per-agent new-session control, except the
- * active agent's group, which is expanded; the header's flat new-session
- * button is gone. A collapsed row's "+" creates a session for ITS agent
- * without requiring it to be active, expanding a group changes nothing but
- * the expansion, a context move (activeAgentID) moves the expansion, the
- * group running dot rides the app-wide running set (never-opened sessions
- * included), load-more batches 5 → +8 → retire per group (round 10: the
- * initial window grew from four to five and the open list grows to its
- * content — no reserved scroll region), and the search
- * spans every agent — matching groups expand and list every match, clearing
- * restores the collapse grammar without ever moving the active session.
+ * Sessions rail tests — the named-row roster (adopt-single-thread-per-agent
+ * tasks 5.1–5.3, design D7): one SideRow per agent inside the content island
+ * with the agent's avatar, name, and a presence sub derived from the store's
+ * single turn-phase selector — the app-wide running and approval-parked sets
+ * joined with the agent's live thread row — so a turn in flight reads
+ * "working…" beside the pulsing running dot, a turn parked on a pending
+ * approval reads "waiting…" beside the still warn dot (ANY agent's, not just
+ * the open thread), and idle rows are quiet. Activating a row moves the
+ * whole conversation context to that agent's live thread (selectAgent, the
+ * real store action) and the active row keeps the accent tint.
+ *
+ * Every row carries its inline controls as SIBLINGS of the row button (no
+ * nested-button HTML): the new-chat control (the archive flow, design
+ * D4/D5) calls store.newChat(agentID) active or not — a busy agent's click
+ * refuses through the store's error slot, announced as a danger toast with
+ * the thread untouched — and the details affordance (add-buddy-panel, task
+ * 1.1) opens the agent's buddy tab through the panel store's open, scoped
+ * to that agent, the row's own activation untouched.
+ *
+ * The permanent search input filters the roster rows by agent name as the
+ * user types; clearing restores the full roster with the active row
+ * highlighted — a pure client-side filter that never moves the active
+ * thread (no selectAgent, no history reload) and reads a narrow "No
+ * matching agents" line on zero hits. The column is drag-resizable by its
+ * right edge with keyboard resize (fix-ui-audit-findings 3.3): the width
+ * persists under buddies.sessionRailWidth and clamps to sane bounds.
+ * Group rows keep their existing grammar (add-agent-groups design D9) under
+ * their own Groups header — title-or-name row text, busy dot, openGroup —
+ * and when the nav rail is hidden (compact-nav-rail design D3) this column
+ * hosts the rail's expand control above the Sessions label. The retired
+ * compact-chat-roster affordances stay gone: no collapse/hidden two-state,
+ * no right-click context menu, no popover search.
+ *
  * The lib client is mocked wholesale like ChatView's suite (now including
- * the store's new allSessions / runningSessions / onTurnsChanged surface);
- * the store is seeded directly — real store actions are driven where the
- * flow owns them (cross-agent session clicks, create, delete), and the
- * new-session action is replaced with a spy where the rail's own contract
- * (passing the group's agent id) is what's under test. Row handles are the
- * kit SideRow's data-od-id seam (task 2.4: assertions target the
- * testid/od-id seam and the token grammar, not daisyUI class strings).
- * The refine-chat-surface-identity coverage rides the same grammar (tasks
- * 1.4 + 7.1/7.2): each row's relative-time meta line is read against a
- * reference-clock fixture (no fake timers), the group header reports
- * aria-expanded, the active row carries aria-current, the delete and
- * group-+ targets are 24px hit areas around their glyphs, the reveal binds
- * grid-template-rows 0fr↔1fr on the motion tokens with the chevron in
- * step, a collapsed group's rows stay mounted but frozen (inert +
- * aria-hidden — the close animates with real content height), and the
- * resize drag drops the width transition for 1:1 pointer tracking and
- * re-arms on release.
+ * the store's archiveSession surface); the store is seeded directly — real
+ * store actions are driven where the flow owns them (row activation, the
+ * archive flow's refusal and success), and newChat/selectAgent/openGroup
+ * are replaced with spies where the rail's own contract (passing the row's
+ * agent or group id) is what's under test.
  */
 import { mockedSurface } from "./mockedSurface";
 import { act } from "react";
 import { fireEvent, screen, waitFor } from "@testing-library/dom";
-import userEvent from "@testing-library/user-event";
 import {
   afterEach,
   beforeEach,
@@ -44,16 +51,20 @@ import {
   vi,
 } from "vite-plus/test";
 
+import { Kind } from "../../../../bindings/github.com/oniharnantyo/buddies/internal/sessions/models";
 import type {
   Agent,
   Session,
 } from "../../../../bindings/github.com/oniharnantyo/buddies/internal/store/models";
 import type { Client } from "../../../lib/client";
-import { getToasts, type Toast } from "../../../lib/toasts";
+import { dismissToast, getToasts, type Toast } from "../../../lib/toasts";
 import { useNavStore } from "../../../stores/nav";
+import { usePanelStore } from "../../panel/store";
+import { applyEvent } from "../entries";
 import { SessionRail } from "../components/SessionRail";
 import { useChatStore } from "../store";
-import { renderUI } from "./test-utils";
+import type { Entry } from "../types";
+import { renderUI, type RenderResult } from "./test-utils";
 
 const agents: Agent[] = [
   {
@@ -126,10 +137,6 @@ const agents: Agent[] = [
 
 let sessions: Session[];
 
-function minutesAgo(minutes: number): string {
-  return new Date(Date.now() - minutes * 60_000).toISOString();
-}
-
 function makeSession(
   id: string,
   agentID: string,
@@ -144,7 +151,34 @@ function makeSession(
     Effort: "",
     CreatedAt: minutesAgo(recency),
     LastActivityAt: minutesAgo(recency),
+    // The zero time reads a live session (design D1) — every fixture here is
+    // a live thread.
+    ArchivedAt: "0001-01-01T00:00:00Z",
+    Preview: "",
   };
+}
+
+function minutesAgo(minutes: number): string {
+  return new Date(Date.now() - minutes * 60_000).toISOString();
+}
+
+/**
+ * The open transcript's pending-approval state, minted through the same
+ * reducer the live path uses: folding an approval_required event is the only
+ * way kind "approval" entries come into being (task 4.5, design D4).
+ */
+function pendingApproval(turnID: string): Entry[] {
+  return applyEvent([], {
+    kind: Kind.KindApprovalRequired,
+    occurred_at: "2026-01-01T00:00:00Z",
+    id: `appr-${turnID}`,
+    turn_id: turnID,
+    approval: {
+      interrupt_id: "int-1",
+      command: "rm -rf /tmp/x",
+      checkpoint_id: "adk_turn-1",
+    },
+  });
 }
 
 // jsdom has no matchMedia; the reduced-motion stub follows the pattern from
@@ -187,11 +221,13 @@ type MockedClient = Client & {
   };
   chat: {
     sessions: MockFn;
-    // add-grouped-session-rail (task 3.1): the store's all-sessions model —
-    // every agent's rows plus the app-wide running set the rail consumes.
+    // The one-thread-per-agent surface: the live-only listing the store's
+    // selectAgent resolves, the app-wide running set the roster's presence
+    // reads, and the archive binding the new-chat control drives.
     allSessions: MockFn;
     runningSessions: MockFn;
     createSession: MockFn;
+    archiveSession: MockFn;
     send: MockFn;
     subscribe: MockFn;
     transcript: MockFn;
@@ -199,7 +235,6 @@ type MockedClient = Client & {
     turnState: MockFn;
     unsubscribe: MockFn;
     contextUsage: MockFn;
-    deleteSession: MockFn;
   };
   settings: {
     providers: MockFn;
@@ -222,13 +257,16 @@ function makeClient(): MockedClient {
       delete: vi.fn(),
     },
     chat: {
-      // Until the store's all-sessions model lands, selectAgent still reads
-      // the per-agent listing; both mocks hand out the same seeded rows, so
-      // the real store actions run identically under either shape.
       sessions: vi.fn(async () => sessions),
       allSessions: vi.fn(async () => sessions),
       runningSessions: vi.fn(async (): Promise<string[]> => []),
       createSession: vi.fn(),
+      archiveSession: vi.fn(
+        async (): Promise<{ flushed: boolean; note: string }> => ({
+          flushed: true,
+          note: "",
+        })
+      ),
       send: vi.fn(async () => "turn-1"),
       subscribe: vi.fn(async () => unsubscribe),
       transcript: vi.fn(async () => []),
@@ -236,7 +274,6 @@ function makeClient(): MockedClient {
       turnState: vi.fn(async () => ({ busy: false, turn_id: "" })),
       unsubscribe: vi.fn(async () => undefined),
       contextUsage: vi.fn(async () => ({ used: 0, limit: 1 })),
-      deleteSession: vi.fn(async () => undefined),
     },
     settings: {
       providers: vi.fn(async () => []),
@@ -264,42 +301,21 @@ import { client } from "../../../lib/client";
 // is exactly this mock object.
 const mockedClient = client as MockedClient;
 
-async function renderIsland(): Promise<void> {
-  await renderUI(<SessionRail />);
+async function renderIsland(): Promise<RenderResult> {
+  return renderUI(<SessionRail />);
 }
 
-/** SideRow's test seam (design D3): each row carries data-od-id. */
-function row(id: string): HTMLElement | null {
-  return screen
-    .getByTestId("chat-session-rail")
-    .querySelector(`[data-od-id="chat-session-${id}"]`);
+/** A roster row: the wrapper div carrying the row's testid. */
+function agentRow(id: string): HTMLElement {
+  return screen.getByTestId(`agent-row-${id}`);
 }
 
-function group(id: string): HTMLElement {
-  return screen.getByTestId(`agent-group-${id}`);
-}
-
-/** The collapsed-content freeze contract (refine-chat-surface-identity,
- * ui-conventions): a collapsed group's rows stay mounted so the
- * grid-template-rows 1fr→0fr close animates with real content height, but
- * the content wrapper carries aria-hidden + inert — neither announced nor
- * keyboard-focusable (display:none would kill the transition). */
-function expectCollapsedRows(id: string): void {
-  const wrap = screen.getByTestId(`group-sessions-${id}`);
-
-  expect(wrap.getAttribute("aria-hidden")).toBe("true");
-  expect(wrap.hasAttribute("inert")).toBe(true);
-}
-
-/** Activates a group row (the SideRow button — the wrapper's first button,
- * ahead of the per-agent "+"): expansion without a context move. */
-function expandGroup(id: string): HTMLElement {
-  const button = group(id).querySelector("button");
-
-  // SAFETY: the group row renders its SideRow button by contract.
-  fireEvent.click(button!);
-
-  return button!;
+/** The row's SideRow activation button (the od-id seam ChatView drives). */
+function rowButton(id: string): HTMLButtonElement {
+  // SAFETY: the row renders one SideRow with this od-id by contract.
+  return document.querySelector(
+    `[data-od-id="chat-agent-${id}"]`
+  ) as HTMLButtonElement;
 }
 
 /** SideRow's active fill: a 15% accent tint over the surface. */
@@ -309,816 +325,423 @@ function seedStore(): void {
   useChatStore.setState({
     agents,
     activeAgentID: "a1",
+    // One live thread per agent (adopt-single-thread-per-agent): the
+    // listing holds at most one row per agent.
     sessions,
-    activeSessionID: "sB",
+    activeSessionID: "sA",
+    entries: [],
+    error: null,
     busy: false,
     runningSessions: new Set<string>(),
+    parkedSessions: new Set<string>(),
   });
 }
 
-// The store is module-level, so the new-chat spy one test installs must
-// not leak into the next: the pristine actions are captured once and
-// restored before every test.
-const realNewSession = useChatStore.getState().newSession;
-
+// The store is module-level, so the new-chat/selectAgent spies some tests
+// install must not leak into the next: the pristine actions are captured
+// once and restored before every test.
 const realNewChat = useChatStore.getState().newChat;
+
+const realSelectAgent = useChatStore.getState().selectAgent;
 
 beforeEach(() => {
   vi.clearAllMocks();
+  // Leftover toasts would leak into the announcement assertions (the
+  // 3.2s auto-dismiss rides real timers).
+  getToasts().forEach((t: Toast): void => dismissToast(t.id));
+  // The panel kit's store outlives a test like the chat store does: a
+  // details click's tab must not leak into the next render.
+  usePanelStore.setState({
+    tabs: [],
+    activeID: null,
+    collapsed: false,
+    scopeKey: null,
+  });
   useChatStore.setState({
     agents: [],
     activeAgentID: null,
     sessions: [],
     activeSessionID: null,
+    entries: [],
+    error: null,
     busy: false,
     runningSessions: new Set<string>(),
-    newSession: realNewSession,
+    parkedSessions: new Set<string>(),
     newChat: realNewChat,
+    selectAgent: realSelectAgent,
   });
-  // Two agents with sessions and one without (design D5: session-less
-  // agents still render a collapsed row); a1 is active with sB open.
+  // The nav store is module-level too, and its shell preferences persist
+  // across tests: every test starts from the defaults (nav rail visible).
+  useNavStore.setState({ railHidden: false });
+  window.localStorage.removeItem("buddies.railHidden");
+  // One live thread per agent; a1 is active with its thread open.
   sessions = [
-    makeSession("sB", "a1", "Weekly notes", 2),
-    makeSession("sC", "a2", "Mule briefing", 10),
-    makeSession("sD", "a3", "Iris review", 20),
-    makeSession("sA", "a1", "Retro planning", 50),
+    makeSession("sA", "a1", "Scout thread", 2),
+    makeSession("sC", "a2", "Mule thread", 10),
+    makeSession("sD", "a3", "Iris thread", 20),
   ];
   seedStore();
 });
 
-describe("SessionRail", () => {
-  it("renders the rail header, search pill, and one row per agent", async () => {
+describe("SessionRail roster (named rows, adopt-single-thread-per-agent design D7)", () => {
+  it("renders one named row per agent with avatar, name, and inline controls", async () => {
     await renderIsland();
-    expect(screen.getByTestId("chat-session-rail")).toBeTruthy();
-    expect(screen.getByText("Sessions")).toBeTruthy();
+    const rail = screen.getByTestId("chat-session-rail");
+
+    expect(rail).toBeTruthy();
+    // The island column's own border separates it from the conversation;
+    // the width rides the CSS custom property the resize handle drives.
+    expect(rail.className).toContain("w-[var(--rail-width)]");
+    expect(rail.className).toContain("border-e");
+    // One row per agent; the name is visible row text (SideRow's label).
+    expect(agentRow("a1").textContent).toContain("Scout");
+    expect(agentRow("a2").textContent).toContain("Mule");
+    expect(agentRow("a3").textContent).toContain("Iris");
+    // The od-id seam ChatView's suite activates through survives.
+    expect(rowButton("a2")).toBeTruthy();
+    // SideRow's title falls back to the label (onclaw-v2 parity).
+    expect(rowButton("a1").title).toBe("Scout");
+    expect(rowButton("a2").title).toBe("Mule");
+    expect(rowButton("a3").title).toBe("Iris");
+    // Idle rows are quiet: no presence sub at rest.
+    expect(screen.queryByTestId("agent-presence-a1")).toBeNull();
+    expect(screen.queryByTestId("agent-presence-a2")).toBeNull();
+    expect(screen.queryByTestId("agent-presence-a3")).toBeNull();
+    // The trailing inline controls (siblings of the row button): new chat
+    // and details, named for the row's agent.
+    expect(
+      screen.getByTestId("agent-new-chat-a2").getAttribute("aria-label")
+    ).toBe("New chat with Mule");
+    expect(
+      screen.getByTestId("roster-details-a2").getAttribute("aria-label")
+    ).toBe("Details for Mule");
+  });
+
+  it("keeps the retired compact-grammar affordances gone and the named-row chrome back", async () => {
+    await renderIsland();
+
+    // No session entries under any row (the od-id seam the old session
+    // rows carried) and no per-agent accordion scaffolding.
+    expect(document.querySelector('[data-od-id="chat-session-sA"]')).toBeNull();
+    expect(screen.queryByTestId("agent-group-a1")).toBeNull();
+    expect(screen.queryByTestId("group-count-a1")).toBeNull();
+    expect(screen.queryByTestId("group-sessions-a1")).toBeNull();
+
+    // No progressive list and no per-entry delete.
+    expect(screen.queryByTestId("group-load-more-a1")).toBeNull();
+    expect(screen.queryByText("Load more sessions")).toBeNull();
+    expect(screen.queryByTestId("session-delete-sA")).toBeNull();
+    expect(screen.queryByTestId("confirm-delete-session")).toBeNull();
+
+    // The named-row chrome is back: the always-on search input (search is
+    // NOT a popover here), the drag-resize handle, the inline per-row
+    // Plus/Info buttons, and the Sessions/Groups label rows.
     expect(screen.getByTestId("session-search")).toBeTruthy();
-    expect(group("a1")).toBeTruthy();
-    expect(group("a2")).toBeTruthy();
-    // The flat header "+" is gone (task 4.2): each group row carries the
-    // per-agent control instead.
-    expect(screen.queryByTestId("btn-new-session")).toBeNull();
-    expect(screen.getByTestId("group-new-session-a1")).toBeTruthy();
-    expect(screen.getByTestId("group-new-session-a2")).toBeTruthy();
-  });
+    expect(screen.getByTestId("session-rail-resize")).toBeTruthy();
+    expect(screen.getByTestId("roster-details-a2")).toBeTruthy();
+    expect(screen.getByTestId("agent-new-chat-a2")).toBeTruthy();
+    expect(screen.getByText("Sessions")).toBeTruthy();
+    expect(screen.getByText("Groups")).toBeTruthy();
 
-  it("keeps the per-agent + always visible in the group row's corner", async () => {
-    await renderIsland();
-    const plus = screen.getByTestId("group-new-session-a2");
-    // No hover gating: the primary action is discoverable at rest.
-    expect(plus.className).not.toContain("opacity-0");
-    expect(plus.className).not.toContain("group-hover:opacity-100");
-    // The row reserves the corner for it with trailing padding, and the
-    // dot/count/chevron metadata sits beside it without a cross-fade.
-    expect(group("a2").className).toContain("[&>button:first-child]:pe-9");
+    // No accordion scaffolding survives either: not a single aria-expanded
+    // inside the list (one live thread per agent — nothing expands), and
+    // the compact grammar's retired affordances appear nowhere in this
+    // suite (search is the permanent input above; the rows carry their
+    // inline controls, not a right-click menu).
     expect(
-      screen.getByTestId("group-count-a2").parentElement?.className
-    ).not.toContain("group-hover:opacity-0");
+      screen.getByTestId("session-list").querySelectorAll("[aria-expanded]")
+        .length
+    ).toBe(0);
   });
 
-  it("wraps the delete and group-+ glyphs in 24px hit areas", async () => {
+  it("keeps the active agent's row tinted with aria-current, the rest plain", async () => {
     await renderIsland();
-    // Design D6: where the glyph is smaller, the clickable target extends
-    // beyond it — 24px hit areas around the 12px/16px glyphs.
-    const del = screen.getByTestId("session-delete-sA");
-    expect(del.className).toContain("h-6 w-6");
-    expect(del.className).not.toContain("h-5");
-    expect(del.querySelector("svg")?.getAttribute("class")).toContain("size-3");
+    const active = rowButton("a1");
 
-    const plus = screen.getByTestId("group-new-session-a1");
-    expect(plus.className).toContain("h-6 w-6");
-    expect(plus.querySelector("svg")?.getAttribute("class")).toContain(
-      "size-4"
+    // The row keeps the accent tint fill and the semantic state.
+    expect(active.className).toContain(ACTIVE_TINT);
+    expect(active.getAttribute("aria-current")).toBe("true");
+
+    const idle = rowButton("a2");
+    expect(idle.className).not.toContain(ACTIVE_TINT);
+    expect(rowButton("a3").getAttribute("aria-current")).toBeNull();
+  });
+
+  it("activating a row calls selectAgent with the row's agent", async () => {
+    const selectAgent = vi.fn(
+      async (_agentID: string): Promise<void> => undefined
     );
-  });
 
-  it("starts collapsed except the active agent's group", async () => {
+    useChatStore.setState({ selectAgent });
     await renderIsland();
-    // The active agent's sessions list under its expanded group…
-    expect(row("sA")).toBeTruthy();
-    expect(row("sB")).toBeTruthy();
-    // …while the other agents' groups render collapsed rows — mounted but
-    // frozen (neither focusable nor announced).
-    expectCollapsedRows("a2");
-    expectCollapsedRows("a3");
-    // Rows show the agent's name and session count.
-    expect(group("a2").textContent).toContain("Mule");
-    expect(screen.getByTestId("group-count-a2").textContent).toBe("1");
-    expect(screen.getByTestId("group-count-a3").textContent).toBe("1");
-    expect(screen.getByTestId("group-count-a1").textContent).toBe("2");
-    // Group order (design D5): the active agent first, then agents with
-    // sessions by their most recent activity (a2 at 10m beats a3 at 20m).
-    expect(
-      group("a1").compareDocumentPosition(group("a2")) &
-        Node.DOCUMENT_POSITION_FOLLOWING
-    ).toBeTruthy();
-    expect(
-      group("a2").compareDocumentPosition(group("a3")) &
-        Node.DOCUMENT_POSITION_FOLLOWING
-    ).toBeTruthy();
+
+    await act(async () => {
+      fireEvent.click(rowButton("a2"));
+    });
+
+    // The row's agent id rides the call, active or not (a1 is active).
+    expect(selectAgent).toHaveBeenCalledWith("a2");
   });
 
-  it("renders a session-less agent as a normal collapsed row after the rest", async () => {
+  it("activating a row moves the whole conversation context and the tint", async () => {
+    await renderIsland();
+
+    await act(async () => {
+      fireEvent.click(rowButton("a2"));
+    });
+
+    // The live-thread resolution ran through the real selectAgent.
+    await waitFor(() =>
+      expect(useChatStore.getState().activeAgentID).toBe("a2")
+    );
+    expect(useChatStore.getState().activeSessionID).toBe("sC");
+    await waitFor(() =>
+      expect(mockedClient.chat.transcriptPage).toHaveBeenCalledWith("sC", 0, 60)
+    );
+    // The active tint moved with the context.
+    await waitFor(() =>
+      expect(rowButton("a2").getAttribute("aria-current")).toBe("true")
+    );
+    expect(rowButton("a1").getAttribute("aria-current")).toBeNull();
+    expect(rowButton("a2").className).toContain(ACTIVE_TINT);
+    expect(rowButton("a1").className).not.toContain(ACTIVE_TINT);
+  });
+
+  it("reads presence at a glance: working…, waiting…, quiet idle (delta scenario)", async () => {
+    // The delta scenario (chat-view spec, "Roster reads presence at a
+    // glance"): one agent's turn streams, a second's is paused on an
+    // approval, a third is idle — the roster shows working, waiting, quiet,
+    // in one glance. The parked agent was never opened here: the app-wide
+    // parked set (backend-fed) is the waiting authority for background rows.
     useChatStore.setState({
-      sessions: sessions.filter((s: Session): boolean => s.AgentID !== "a3"),
+      runningSessions: new Set(["sA", "sC"]),
+      parkedSessions: new Set(["sC"]),
     });
     await renderIsland();
-    expect(group("a3")).toBeTruthy();
-    expect(screen.getByTestId("group-count-a3").textContent).toBe("0");
-    expect(screen.getByTestId("group-new-session-a3")).toBeTruthy();
-    // Session-less agents sort last (design D5).
-    expect(
-      group("a2").compareDocumentPosition(group("a3")) &
-        Node.DOCUMENT_POSITION_FOLLOWING
-    ).toBeTruthy();
+
+    // Streaming: the running dot pulses beside the working word — the word
+    // is visible row text now, not a tooltip, and the dot rides the row's
+    // trailing corner (SideRow's right slot), not the word's line.
+    const working = screen.getByTestId("agent-presence-a1");
+    expect(working.textContent).toContain("working…");
+    expect(agentRow("a1").querySelector(".od-live")).toBeTruthy();
+
+    // Background parked: the waiting state — the still warn dot, waiting
+    // word — exactly like the open thread's own pause reads.
+    const waiting = screen.getByTestId("agent-presence-a2");
+    expect(waiting.textContent).toContain("waiting…");
+    expect(agentRow("a2").querySelector(".od-live")).toBeNull();
+
+    // Idle: quiet.
+    expect(screen.queryByTestId("agent-presence-a3")).toBeNull();
   });
 
-  it("opens a fresh chat for a NON-active agent from its collapsed row's + (minting nothing)", async () => {
+  it("shows the waiting state when the open thread is parked on a pending approval", async () => {
+    useChatStore.setState({
+      busy: true,
+      runningSessions: new Set(["sA", "sC"]),
+      entries: pendingApproval("turn-1"),
+    });
+    await renderIsland();
+
+    // The active agent's thread is paused on the user: the waiting state —
+    // the warn dot sits still (no pulse), the word says waiting.
+    const waiting = screen.getByTestId("agent-presence-a1");
+    expect(waiting.textContent).toContain("waiting…");
+    expect(agentRow("a1").querySelector(".od-live")).toBeNull();
+
+    // A second agent's turn keeps streaming: working.
+    const working = screen.getByTestId("agent-presence-a2");
+    expect(working.textContent).toContain("working…");
+    expect(agentRow("a2").querySelector(".od-live")).toBeTruthy();
+  });
+
+  it("keeps the word but drops the pulse under reduced motion", async () => {
+    stubMatchMedia(true);
+    useChatStore.setState({ runningSessions: new Set(["sC"]) });
+    await renderIsland();
+
+    const presence = screen.getByTestId("agent-presence-a2");
+    expect(presence.textContent).toContain("working…");
+    expect(agentRow("a2").querySelector(".od-live")).toBeNull();
+  });
+
+  it("renders the quiet line when the store has no agents", async () => {
+    useChatStore.setState({ agents: [], activeAgentID: null });
+    await renderIsland();
+    expect(screen.getByText("No agents yet")).toBeTruthy();
+  });
+});
+
+describe("SessionRail two-line previews (chat-session-previews design D1/D3)", () => {
+  it("renders an idle agent's derived Preview as the second line under the name", async () => {
+    useChatStore.setState({
+      sessions: [
+        sessions[0],
+        { ...sessions[1], Preview: "here is the plan" },
+        sessions[2],
+      ],
+    });
+    await renderIsland();
+
+    // The snippet is the row's second line: visible text under the name,
+    // joined from the live session row's derived Preview.
+    expect(agentRow("a2").textContent).toContain("Mule");
+    expect(agentRow("a2").textContent).toContain("here is the plan");
+    // SideRow's variant appends the plain-string snippet to the fallback
+    // tooltip; the quiet single-line rows keep the bare label.
+    expect(rowButton("a2").title).toBe("Mule here is the plan");
+    expect(rowButton("a1").title).toBe("Scout");
+    // Idle: no presence node and no trailing dot.
+    expect(screen.queryByTestId("agent-presence-a2")).toBeNull();
+    expect(agentRow("a2").querySelector(".bg-warn, .bg-success")).toBeNull();
+  });
+
+  it("replaces the snippet with the presence word while the agent works", async () => {
+    useChatStore.setState({
+      runningSessions: new Set(["sA"]),
+      sessions: [{ ...sessions[0], Preview: "draft reply" }, sessions[1]],
+    });
+    await renderIsland();
+
+    // Working outranks the snippet: the word takes the secondary line and
+    // the preview text does not surface anywhere in the row.
+    const presence = screen.getByTestId("agent-presence-a1");
+
+    expect(presence.textContent).toContain("working…");
+    expect(agentRow("a1").textContent).not.toContain("draft reply");
+  });
+
+  it("rides the dot on the row's trailing corner while working or waiting, and drops it when idle", async () => {
+    // Working: the running dot is the row button's right slot — the
+    // button's last element child (the trailing corner), outside the
+    // presence word's line.
+    useChatStore.setState({ runningSessions: new Set(["sA"]) });
+    await renderIsland();
+
+    const runningDot = rowButton("a1").querySelector(".od-live");
+
+    expect(runningDot).toBeTruthy();
+    expect(rowButton("a1").lastElementChild).toBe(runningDot?.parentElement);
+
+    // Waiting (turn parked on a pending approval): the still warn dot in
+    // the same slot, no pulse.
+    useChatStore.setState({
+      runningSessions: new Set(["sC"]),
+      parkedSessions: new Set(["sC"]),
+    });
+    await renderIsland();
+
+    const warnDot = rowButton("a2").querySelector(".bg-warn");
+
+    expect(warnDot).toBeTruthy();
+    expect(rowButton("a2").lastElementChild).toBe(warnDot?.parentElement);
+
+    // Idle: no trailing node at all — the label column ends the row.
+    expect(rowButton("a3").querySelector(".bg-warn, .bg-success")).toBeNull();
+    expect(rowButton("a3").querySelector('[role="status"]')).toBeNull();
+  });
+
+  it("keeps session-less agents and empty-preview threads quiet", async () => {
+    // a2 has no live thread row at all; a3's row carries an empty (and a
+    // whitespace-only) preview — no snippet line for either (spec: rows
+    // without messages stay quiet).
+    useChatStore.setState({
+      sessions: [sessions[0], { ...sessions[2], Preview: "" }],
+    });
+    await renderIsland();
+
+    expect(screen.queryByTestId("agent-presence-a2")).toBeNull();
+    expect(rowButton("a2").querySelector(".text-muted")).toBeNull();
+    expect(screen.queryByTestId("agent-presence-a3")).toBeNull();
+    expect(rowButton("a3").querySelector(".text-muted")).toBeNull();
+    expect(agentRow("a3").textContent).toContain("Iris");
+  });
+
+  it("stays quiet when the agent's only thread row is archived", async () => {
+    // Between new-chat's archive and the next send the agent has no live
+    // thread: the archived row's stamped ArchivedAt keeps its snippet out
+    // of the roster (spec: rows without messages stay quiet) — while a
+    // live row still previews.
+    useChatStore.setState({
+      sessions: [
+        { ...sessions[0], Preview: "live snippet" },
+        {
+          ...sessions[1],
+          ArchivedAt: "2026-11-19T10:00:00Z",
+          Preview: "stale snippet",
+        },
+        sessions[2],
+      ],
+    });
+    await renderIsland();
+
+    expect(agentRow("a2").textContent).not.toContain("stale snippet");
+    expect(rowButton("a2").querySelector(".text-muted")).toBeNull();
+    expect(agentRow("a1").textContent).toContain("live snippet");
+  });
+});
+
+describe("SessionRail new chat (the archive flow, design D4/D5)", () => {
+  it("New chat archives a NON-active agent's live thread from the row", async () => {
     const newChat = vi.fn(async (): Promise<void> => undefined);
 
     useChatStore.setState({ newChat });
     await renderIsland();
 
     await act(async () => {
-      fireEvent.click(screen.getByTestId("group-new-session-a2"));
+      fireEvent.click(screen.getByTestId("agent-new-chat-a2"));
     });
 
-    // The group's agent id rides the call, active or not (design D6).
+    // The agent's id rides the call, active or not (adopt-single-thread-
+    // per-agent design D6).
     expect(newChat).toHaveBeenCalledWith("a2");
-    // The click is the control's alone: no context move, no expansion.
+    // The control is the row's alone: no context move.
     expect(useChatStore.getState().activeAgentID).toBe("a1");
-    expect(useChatStore.getState().activeSessionID).toBe("sB");
-    // Nothing minted: createSession stays untouched — the + no longer
-    // leaves an Untitled row behind.
+    expect(useChatStore.getState().activeSessionID).toBe("sA");
+    // Nothing minted: the control archives, it never creates a session.
     expect(mockedClient.chat.createSession).not.toHaveBeenCalled();
-    // a2's group stays collapsed — its rows frozen, not listed.
-    expectCollapsedRows("a2");
   });
 
-  it("opens a fresh composer for the active agent's expanded row's + without minting a session", async () => {
+  it("an idle agent's New chat archives and lands on the session-less empty state", async () => {
+    // The active agent's own control: archive succeeds, the landing refetch
+    // sees no live thread, and the fresh-chat empty state takes over (the
+    // send path mints the fresh thread on the first send).
+    mockedClient.chat.allSessions.mockResolvedValueOnce([]);
     await renderIsland();
+
     await act(async () => {
-      fireEvent.click(screen.getByTestId("group-new-session-a1"));
+      fireEvent.click(screen.getByTestId("agent-new-chat-a1"));
     });
 
-    // The + mints nothing — no Untitled row appears; the view clears to the
-    // empty fresh-chat state and the send path creates the session on send.
-    expect(mockedClient.chat.createSession).not.toHaveBeenCalled();
+    await waitFor(() =>
+      expect(mockedClient.chat.archiveSession).toHaveBeenCalledWith("a1")
+    );
     await waitFor(() =>
       expect(useChatStore.getState().activeSessionID).toBeNull()
     );
     expect(useChatStore.getState().entries).toEqual([]);
+    expect(mockedClient.chat.createSession).not.toHaveBeenCalled();
+    // A clean archive needs no announcement.
+    expect(useChatStore.getState().error).toBeNull();
+    expect(getToasts()).toHaveLength(0);
   });
 
-  it("shows the group running dot for a never-opened session of a collapsed agent", async () => {
-    // The turn runs in a session that was never opened here: the app-wide
-    // running set (backend-fed, design D2) lights the collapsed group row.
-    useChatStore.setState({ busy: false, runningSessions: new Set(["sD"]) });
-    await renderIsland();
-    expect(screen.getByTestId("group-running-a3")).toBeTruthy();
-    // Agents without in-flight turns carry no dot.
-    expect(screen.queryByTestId("group-running-a1")).toBeNull();
-    expect(screen.queryByTestId("group-running-a2")).toBeNull();
-  });
-
-  it("expands a collapsed group without touching the conversation", async () => {
-    await renderIsland();
-
-    await act(async () => {
-      expandGroup("a2");
-    });
-
-    // a2's sessions are listed now…
-    expect(row("sC")).toBeTruthy();
-    // …the previously expanded group collapsed (its rows remain mounted
-    // but frozen)…
-    expectCollapsedRows("a1");
-    // …and nothing else moved (spec: expanding a group changes nothing else).
-    expect(useChatStore.getState().activeAgentID).toBe("a1");
-    expect(useChatStore.getState().activeSessionID).toBe("sB");
-  });
-
-  it("reports the accordion state as aria-expanded on the group header", async () => {
-    await renderIsland();
-
-    // The active agent's group starts open, the rest closed (design D4) —
-    // semantic state on the header button, not just the chevron (design D6).
-    const a1 = group("a1").querySelector("button");
-    const a2 = group("a2").querySelector("button");
-
-    // SAFETY: each group row renders its SideRow button by contract.
-    expect(a1?.getAttribute("aria-expanded")).toBe("true");
-    expect(a2?.getAttribute("aria-expanded")).toBe("false");
-
-    await act(async () => {
-      expandGroup("a2");
-    });
-
-    expect(a2?.getAttribute("aria-expanded")).toBe("true");
-    expect(a1?.getAttribute("aria-expanded")).toBe("false");
-  });
-
-  it("collapses the expanded group when its header is clicked again (round 11)", async () => {
-    await renderIsland();
-
-    // The active agent's group starts expanded (design D4).
-    expect(row("sA")).toBeTruthy();
-
-    await act(async () => {
-      expandGroup("a1");
-    });
-
-    // Clicking the expanded header collapses it: rows freeze (but stay
-    // mounted for the close transition), aria-expanded flips to false.
-    expectCollapsedRows("a1");
-    expect(
-      group("a1").querySelector("button")?.getAttribute("aria-expanded")
-    ).toBe("false");
-
-    // Clicking again re-expands — a plain toggle; the conversation never
-    // moved.
-    await act(async () => {
-      expandGroup("a1");
-    });
-    expect(row("sA")).toBeTruthy();
-    expect(useChatStore.getState().activeAgentID).toBe("a1");
-    expect(useChatStore.getState().activeSessionID).toBe("sB");
-  });
-
-  it("binds the group's reveal to the grid-rows accordion transition", async () => {
-    await renderIsland();
-
-    // Design D8 (round 10 revision): the reveal rides grid-template-rows
-    // 0fr ↔ content-sized, with the height transition on the CLOSE only —
-    // an open track is content-sized in an auto-height grid, and a
-    // transitioning 1fr resolved against zero free space in Chrome and
-    // clipped the rows away.
-    const open = group("a1").nextElementSibling;
-    expect(open?.className).toContain("grid");
-    expect(open?.className).not.toContain("transition-[grid-template-rows]");
-    expect(open?.getAttribute("style")?.replace(/\s+/g, "")).toContain(
-      "grid-template-rows:1fr"
-    );
-
-    // A collapsed group holds the same binding at 0fr and carries the
-    // height transition for its close.
-    const closed = group("a3").nextElementSibling;
-    expect(closed?.className).toContain("transition-[grid-template-rows]");
-    expect(closed?.className).toContain("duration-[var(--motion-base)]");
-    expect(closed?.className).toContain("ease-[var(--ease-standard)]");
-    expect(closed?.getAttribute("style")?.replace(/\s+/g, "")).toContain(
-      "grid-template-rows:0fr"
-    );
-
-    // The header chevron rotates on the same tokens, in step with the
-    // reveal: the open group carries no rotation, the collapsed one points
-    // right again. It is the only svg in the dot/count/chevron metadata
-    // span.
-    const chevron = screen
-      .getByTestId("group-count-a1")
-      .parentElement?.querySelector("svg");
-
-    expect(chevron?.getAttribute("class")).toContain(
-      "duration-[var(--motion-base)]"
-    );
-    expect(chevron?.getAttribute("class")).toContain(
-      "ease-[var(--ease-standard)]"
-    );
-    expect(chevron?.getAttribute("class")).not.toContain("-rotate-90");
-
-    const collapsedChevron = screen
-      .getByTestId("group-count-a3")
-      .parentElement?.querySelector("svg");
-
-    expect(collapsedChevron?.getAttribute("class")).toContain("-rotate-90");
-  });
-
-  it("keeps a collapsed group's rows mounted but frozen until it expands", async () => {
-    await renderIsland();
-
-    // The rows remain in the DOM while the group sits in its 0fr track…
-    expect(row("sC")).toBeTruthy();
-    expectCollapsedRows("a2");
-
-    // …and expanding that group unfreezes exactly it: the track opens to
-    // 1fr and the rows become focusable and announced again.
-    await act(async () => {
-      expandGroup("a2");
-    });
-
-    const track = group("a2").nextElementSibling;
-    expect(track?.getAttribute("style")?.replace(/\s+/g, "")).toContain(
-      "grid-template-rows:1fr"
-    );
-
-    const wrap = screen.getByTestId("group-sessions-a2");
-    expect(wrap.getAttribute("aria-hidden")).toBeNull();
-    expect(wrap.hasAttribute("inert")).toBe(false);
-  });
-
-  it("moves the expansion when the context moves to another agent", async () => {
-    await renderIsland();
-
-    // A context move (here: the store's own state after a selectAgent —
-    // same path a session click or create-and-open rides, design D4).
-    await act(async () => {
-      useChatStore.setState({ activeAgentID: "a2", activeSessionID: "sC" });
-    });
-
-    expect(row("sC")).toBeTruthy();
-    expectCollapsedRows("a1");
-  });
-
-  it("switches the whole context on a cross-agent session click", async () => {
-    await renderIsland();
-
-    await act(async () => {
-      expandGroup("a2");
-    });
-    await act(async () => {
-      fireEvent.click(row("sC")!);
-    });
-
-    await waitFor(() =>
-      expect(useChatStore.getState().activeAgentID).toBe("a2")
-    );
-    expect(useChatStore.getState().activeSessionID).toBe("sC");
-  });
-
-  it("highlights the active session with the SideRow accent tint", async () => {
-    await renderIsland();
-    expect(row("sB")?.className).toContain(ACTIVE_TINT);
-
-    const inactive = row("sA");
-    expect(inactive?.className).not.toContain(ACTIVE_TINT);
-  });
-
-  it("marks the active session row with aria-current and leaves the rest unset", async () => {
-    await renderIsland();
-    // Semantic state beside the tint (design D6): assistive tech reads the
-    // current row without relying on the color-mix fill.
-    expect(row("sB")?.getAttribute("aria-current")).toBe("true");
-    expect(row("sA")?.getAttribute("aria-current")).toBeNull();
-  });
-
-  it("renders compact 26px rows with the relative-time meta line", async () => {
-    await renderIsland();
-    // The critique wave restored the meta line: dozens of indistinguishable
-    // title-only rows lost their recency ordering.
-    expect(row("sA")?.textContent).toContain("50m");
-    expect(row("sB")?.textContent).toContain("2m");
-    // The compact grammar shrinks the kit SideRow's 30px button from the
-    // row wrapper.
-    expect(row("sA")?.parentElement?.className).toContain(
-      "[&>button]:h-[26px]"
-    );
-  });
-
-  it("renders each row's meta line across the relativeTime tiers", async () => {
-    // Fixtures hang off one reading of the clock captured at test start —
-    // the rail renders relativeTime against the live now, so the reference
-    // pins the expectations without fake timers.
-    const reference = Date.now();
-
-    const ago = (ms: number): string => new Date(reference - ms).toISOString();
-
-    const month = 30 * 24 * 60 * 60_000;
-    const oldest = new Date(reference - month);
-    useChatStore.setState({
-      sessions: [
-        makeSession("tMin", "a1", "Minutes", 0),
-        makeSession("tHour", "a1", "Hours", 0),
-        makeSession("tDay", "a1", "Days", 0),
-        makeSession("tDate", "a1", "Calendar", 0),
-      ].map((s: Session, i: number): Session => ({
-        ...s,
-        LastActivityAt: ago(
-          [2 * 60_000, 3 * 60 * 60_000, 2 * 24 * 60 * 60_000, month][i]
-        ),
-      })),
-    });
-    await renderIsland();
-
-    expect(screen.getByTestId("session-meta-tMin").textContent).toBe("2m");
-    expect(screen.getByTestId("session-meta-tHour").textContent).toBe("3h");
-    expect(screen.getByTestId("session-meta-tDay").textContent).toBe("2d");
-    // A week or more old: a short calendar date takes over.
-    expect(screen.getByTestId("session-meta-tDate").textContent).toBe(
-      new Intl.DateTimeFormat(undefined, {
-        day: "numeric",
-        month: "short",
-      }).format(oldest)
-    );
-  });
-
-  it("fades the relative time out of the trailing slot as the delete glyph fades in (round 11)", async () => {
-    await renderIsland();
-
-    // The time and the delete button trade the same corner on hover/focus
-    // instead of stacking: the time cross-fades out exactly when the delete
-    // cross-fades in (same transition, same selectors).
-    const meta = screen.getByTestId("session-meta-sA");
-    expect(meta.className).toContain("transition-opacity");
-    expect(meta.className).toContain("group-hover:opacity-0");
-    expect(meta.className).toContain("group-focus-within:opacity-0");
-
-    const del = screen.getByTestId("session-delete-sA");
-    expect(del.className).toContain("opacity-0");
-    expect(del.className).toContain("group-hover:opacity-100");
-    expect(del.className).toContain("group-focus-within:opacity-100");
-  });
-
-  it("runs the inline spinner before a pulsing title while motion is allowed", async () => {
-    stubMatchMedia(false);
-    useChatStore.setState({ busy: true, runningSessions: new Set(["sB"]) });
-    await renderIsland();
-
-    const spinner = row("sB")?.querySelector(
-      '[data-testid="session-running-sB"]'
-    );
-
-    const label = row("sB")?.querySelector(".truncate");
-    expect(spinner).toBeTruthy();
-    expect(label).toBeTruthy();
-    // The spinner rides the row button's icon slot — before the title.
-    expect(
-      label!.compareDocumentPosition(spinner!) &
-        Node.DOCUMENT_POSITION_PRECEDING
-    ).toBeTruthy();
-    expect(spinner?.className).toContain("animate-spin");
-    expect(row("sB")?.parentElement?.className).toContain(
-      "[&_.truncate]:animate-pulse"
-    );
-  });
-
-  it("keeps the running indicator but renders it static under reduced motion", async () => {
-    stubMatchMedia(true);
-    useChatStore.setState({
-      busy: true,
-      runningSessions: new Set(["sB", "sD"]),
-    });
-    await renderIsland();
-
-    const spinner = row("sB")?.querySelector(
-      '[data-testid="session-running-sB"]'
-    );
-
-    expect(spinner).toBeTruthy();
-    expect(spinner?.className).not.toContain("animate-spin");
-    expect(row("sB")?.parentElement?.className).not.toContain(
-      "[&_.truncate]:animate-pulse"
-    );
-    // The group dot renders but its live pulse drops with the setting.
-    expect(screen.getByTestId("group-running-a3")).toBeTruthy();
-    expect(
-      screen.getByTestId("group-running-a3").querySelector(".od-live")
-    ).toBeNull();
-  });
-
-  it("drops the running indicators when the turn reaches a terminal outcome", async () => {
-    useChatStore.setState({
-      busy: true,
-      runningSessions: new Set(["sB", "sD"]),
-    });
-    await renderIsland();
-    expect(
-      row("sB")?.querySelector('[data-testid="session-running-sB"]')
-    ).toBeTruthy();
-    expect(screen.getByTestId("group-running-a3")).toBeTruthy();
-
-    await act(async () => {
-      useChatStore.setState({ runningSessions: new Set<string>() });
-    });
-    expect(
-      row("sB")?.querySelector('[data-testid="session-running-sB"]')
-    ).toBeNull();
-    expect(screen.queryByTestId("group-running-a3")).toBeNull();
-  });
-
-  it("shows the store-empty text when no agent has any session", async () => {
-    useChatStore.setState({ sessions: [], activeSessionID: null });
-    await renderIsland();
-    expect(screen.getByText("No sessions yet")).toBeTruthy();
-  });
-
-  it("leaves navigation to the shell rail: no agent entries remain", async () => {
-    await renderIsland();
-    expect(screen.queryByText("Agents")).toBeNull();
-    expect(screen.queryByTestId("chat-agent-a1")).toBeNull();
-  });
-
-  // When the nav rail is collapsed its 80px shell is reserved for the
-  // macOS traffic lights, and the shell's island-corner button would
-  // collide with this label — so chat hosts the expand control here, in a
-  // row above the SESSIONS label; clicking it flips the nav store (and
-  // persists) and the row disappears with the rail expanded again.
-  it("hosts the rail expand control above the label while the nav rail is collapsed", async () => {
-    useNavStore.setState({ railCollapsed: true });
-    await renderIsland();
-    const button = screen.getByTestId("btn-toggle-rail");
-
-    expect(button.getAttribute("aria-label")).toBe("Expand navigation");
-    // The control precedes the SESSIONS label in the column (above it).
-    const label = screen.getByText("Sessions");
-    expect(
-      label.compareDocumentPosition(button) & Node.DOCUMENT_POSITION_PRECEDING
-    ).toBeTruthy();
-
-    await act(async () => {
-      fireEvent.click(button);
-    });
-    expect(useNavStore.getState().railCollapsed).toBe(false);
-    expect(window.localStorage.getItem("buddies.railCollapsed")).toBe("0");
-    expect(screen.queryByTestId("btn-toggle-rail")).toBeNull();
-  });
-
-  it("renders no expand control while the nav rail is expanded", async () => {
-    await renderIsland();
-    expect(screen.queryByTestId("btn-toggle-rail")).toBeNull();
-  });
-});
-
-describe("SessionRail search (spec: Session search filter)", () => {
-  // SAFETY: the search pill renders an input by contract.
-  async function typeSearch(text: string): Promise<HTMLInputElement> {
-    // SAFETY: the search pill renders an input by contract.
-    const search = screen.getByTestId("session-search") as HTMLInputElement;
-    const user = userEvent.setup();
-
-    await user.clear(search);
-
-    if (text) await user.type(search, text);
-
-    return search;
-  }
-
-  it("expands exactly the matching groups and lists every match", async () => {
-    await renderIsland();
-    // "ing" matches a1's "Retro planning" and a2's "Mule briefing" — but
-    // not a1's "Weekly notes" nor a3's "Iris review".
-    await typeSearch("ing");
-
-    // Both matching groups expand and list only their matches…
-    expect(row("sA")).toBeTruthy();
-    expect(row("sB")).toBeNull();
-    expect(row("sC")).toBeTruthy();
-    // …while the group without a match stays a collapsed row (frozen).
-    expectCollapsedRows("a3");
-    expect(group("a3")).toBeTruthy();
-  });
-
-  it("lists matches at natural height with the column scrolling as one", async () => {
-    await renderIsland();
-    await typeSearch("ing");
-
-    // A search expands every matching group — none pins a private scroll
-    // region; the column scrolls as a whole.
-    const scroll = screen.getByTestId("group-sessions-a1");
-    expect(scroll.className).toContain("shrink-0");
-    expect(scroll.className).not.toContain("overflow-y-auto");
-  });
-
-  it("lists every match regardless of the load-more state", async () => {
-    const batch: Session[] = [];
-
-    for (let i = 0; i < 6; i += 1) {
-      batch.push(
-        makeSession(`x${i + 1}`, "a1", `Batched plan ${i + 1}`, 60 + i)
-      );
-    }
-
-    useChatStore.setState({ sessions: [...sessions, ...batch] });
-    await renderIsland();
-
-    // Unfiltered, a1's group caps at the five most recent.
-    expect(row("x1")).toBeTruthy();
-    expect(row("x6")).toBeNull();
-
-    await typeSearch("batched");
-
-    // All six matches are listed in the group (design D4: the cap lifts).
-    for (const id of ["x1", "x2", "x3", "x4", "x5", "x6"]) {
-      expect(row(id)).toBeTruthy();
-    }
-
-    expect(screen.queryByTestId("group-load-more-a1")).toBeNull();
-  });
-
-  it("hides the no-match text only while nothing matches anywhere", async () => {
-    await renderIsland();
-
-    await typeSearch("zzz");
-    expect(screen.getByText("No matching sessions")).toBeTruthy();
-
-    await typeSearch("mule");
-    expect(screen.queryByText("No matching sessions")).toBeNull();
-  });
-
-  it("restores the collapse grammar on clear without moving the active session", async () => {
-    await renderIsland();
-    const search = await typeSearch("ing");
-    expectCollapsedRows("a3");
-
-    await userEvent.setup().clear(search);
-
-    // The active agent's group is expanded again, the rest collapsed
-    // (frozen, still out of the announced tree)…
-    expect(row("sB")).toBeTruthy();
-    expectCollapsedRows("a2");
-    expectCollapsedRows("a3");
-    // …with the previously active session still selected.
-    expect(useChatStore.getState().activeSessionID).toBe("sB");
-    expect(row("sB")?.className).toContain(ACTIVE_TINT);
-  });
-});
-
-describe("SessionRail load more (design D4)", () => {
-  function seed(n: number, activeID: string): void {
-    const list: Session[] = [];
-
-    for (let i = 0; i < n; i += 1) {
-      // s1 is newest (the store's order).
-      list.push(makeSession(`s${i + 1}`, "a1", `S${i + 1}`, i + 1));
-    }
-
-    useChatStore.setState({
-      sessions: [
-        ...list,
-        ...sessions.filter((s: Session): boolean => s.AgentID !== "a1"),
-      ],
-      activeSessionID: activeID,
-    });
-  }
-
-  it("caps the expanded group at the five most recent sessions", async () => {
-    seed(7, "s2");
-    await renderIsland();
-
-    for (const id of ["s1", "s2", "s3", "s4", "s5"]) {
-      expect(row(id)).toBeTruthy();
-    }
-
-    expect(row("s6")).toBeNull();
-    expect(row("s7")).toBeNull();
-    expect(screen.getByTestId("group-load-more-a1")).toBeTruthy();
-  });
-
-  it("keeps the active session visible when it is older than the cap", async () => {
-    seed(8, "s8");
-    await renderIsland();
-
-    // The five most recent plus the active (oldest) one.
-    for (const id of ["s1", "s2", "s3", "s4", "s5", "s8"]) {
-      expect(row(id)).toBeTruthy();
-    }
-
-    expect(row("s6")).toBeNull();
-    expect(row("s7")).toBeNull();
-  });
-
-  it("appends the next batch of eight per activation and retires on exhaustion", async () => {
-    seed(16, "s1");
-    await renderIsland();
-
-    await act(async () => {
-      fireEvent.click(screen.getByTestId("group-load-more-a1"));
-    });
-
-    // 5 + 8: s1–s13 listed, s14–s16 still behind the control.
-    for (const id of ["s1", "s13"]) {
-      expect(row(id)).toBeTruthy();
-    }
-
-    expect(row("s14")).toBeNull();
-    expect(screen.getByTestId("group-load-more-a1")).toBeTruthy();
-
-    await act(async () => {
-      fireEvent.click(screen.getByTestId("group-load-more-a1"));
-    });
-
-    // Everything is listed; the control retires.
-    expect(row("s16")).toBeTruthy();
-    expect(screen.queryByTestId("group-load-more-a1")).toBeNull();
-  });
-
-  it("hides the control while a search lists every match", async () => {
-    seed(6, "s2");
-    await renderIsland();
-    expect(screen.getByTestId("group-load-more-a1")).toBeTruthy();
-
-    // SAFETY: the search pill renders an input by contract.
-    const search = screen.getByTestId("session-search") as HTMLInputElement;
-    await userEvent.setup().type(search, "S");
-
-    for (const id of ["s1", "s6"]) {
-      expect(row(id)).toBeTruthy();
-    }
-
-    expect(screen.queryByTestId("group-load-more-a1")).toBeNull();
-
-    // Clearing restores the cap with the counts reset (design D4).
-    await userEvent.setup().clear(search);
-    expect(row("s5")).toBeTruthy();
-    expect(row("s6")).toBeNull();
-  });
-
-  it("tracks each agent's window independently", async () => {
-    seed(6, "s1");
-    await renderIsland();
-
-    // The five most recent are the initial window; the sixth hides.
-    expect(row("s5")).toBeTruthy();
-    expect(row("s6")).toBeNull();
-
-    await act(async () => {
-      fireEvent.click(screen.getByTestId("group-load-more-a1"));
-    });
-    expect(row("s6")).toBeTruthy();
-
-    // a2's own single-session group is unaffected by a1's window.
-    await act(async () => {
-      expandGroup("a2");
-    });
-    expect(row("sC")).toBeTruthy();
-    expectCollapsedRows("a1");
-
-    // Re-expanding a1 keeps its revealed window (design D4: counts survive).
-    await act(async () => {
-      expandGroup("a1");
-    });
-    expect(row("s5")).toBeTruthy();
-  });
-
-  it("grows the open group's list to its content — no reserved scroll region (round 10)", async () => {
-    seed(14, "s1");
-    await renderIsland();
-    await act(async () => {
-      fireEvent.click(screen.getByTestId("group-load-more-a1"));
-    });
-
-    // The open list renders at natural height (the column scrolls as one):
-    // no flex-1 stretch, no inner scroll region — the old pinned grammar
-    // reserved the column's leftover height and read as a dead gap.
-    const list = screen.getByTestId("group-sessions-a1");
-    expect(list.className).toContain("shrink-0");
-    expect(list.className).not.toContain("flex-1");
-    expect(list.className).not.toContain("overflow-y-auto");
-
-    // The revealed rows and the load-more control ride the same list.
-    expect(list.querySelector('[data-od-id="chat-session-s1"]')).toBeTruthy();
-    expect(
-      list.querySelector('[data-testid="group-load-more-a1"]')
-    ).toBeTruthy();
-  });
-});
-
-describe("SessionRail delete (task 6.5)", () => {
-  it("deletes only after explicit confirmation; the entry disappears", async () => {
-    await renderIsland();
-    await act(async () => {
-      fireEvent.click(screen.getByTestId("session-delete-sA"));
-    });
-    // The dialog guards the delete: nothing has happened yet.
-    expect(screen.getByTestId("confirm-delete-session")).toBeTruthy();
-    expect(mockedClient.chat.deleteSession).not.toHaveBeenCalled();
-
-    await act(async () => {
-      fireEvent.click(screen.getByTestId("btn-confirm-delete-session"));
-    });
-    await waitFor(() =>
-      expect(mockedClient.chat.deleteSession).toHaveBeenCalledWith("sA")
-    );
-    await waitFor(() => expect(row("sA")).toBeNull());
-    // The agent's other sessions are untouched.
-    expect(row("sB")).toBeTruthy();
-    // And so are the other agents' groups.
-    expect(screen.getByTestId("group-count-a1").textContent).toBe("1");
-  });
-
-  it("cancelling the confirmation is a no-op", async () => {
-    await renderIsland();
-    await act(async () => {
-      fireEvent.click(screen.getByTestId("session-delete-sA"));
-    });
-    await act(async () => {
-      fireEvent.click(screen.getByTestId("btn-cancel-delete-session"));
-    });
-
-    expect(mockedClient.chat.deleteSession).not.toHaveBeenCalled();
-    expect(screen.queryByTestId("confirm-delete-session")).toBeNull();
-    expect(row("sA")).toBeTruthy();
-  });
-
-  it("a refused delete (turn in flight) toasts the refusal and keeps the row", async () => {
-    mockedClient.chat.deleteSession.mockRejectedValueOnce(
-      new Error("session has a turn in flight")
+  it("a busy agent's New chat refuses with the reason and the thread stays untouched", async () => {
+    // The exact wrapped chain the ChatService rejects with
+    // (internal/services/chat.go wrapping the agents.ErrArchiveBusy
+    // sentinel) — the real newChat flow runs.
+    mockedClient.chat.archiveSession.mockRejectedValueOnce(
+      new Error(
+        "archive session for agent a2: archive session: the live thread has a turn in flight"
+      )
     );
     await renderIsland();
+
     await act(async () => {
-      fireEvent.click(screen.getByTestId("session-delete-sA"));
+      fireEvent.click(screen.getByTestId("agent-new-chat-a2"));
     });
-    await act(async () => {
-      fireEvent.click(screen.getByTestId("btn-confirm-delete-session"));
-    });
+
     await waitFor(() =>
       expect(
         getToasts().some(
@@ -1127,181 +750,363 @@ describe("SessionRail delete (task 6.5)", () => {
         )
       ).toBe(true)
     );
-    // The refusal leaves the entry in place.
-    expect(row("sA")).toBeTruthy();
+    // NOTHING moved: a1's thread stays open exactly as viewed, and a2's
+    // thread keeps its row.
+    expect(useChatStore.getState().activeSessionID).toBe("sA");
+    expect(useChatStore.getState().sessions).toBe(sessions);
+    expect(mockedClient.chat.createSession).not.toHaveBeenCalled();
   });
 });
 
-describe("SessionRail resize", () => {
-  // jsdom's localStorage would leak state between tests; every test here
-  // stubs it against a Map instead (same fake as RightBar.test.tsx).
-  function stubLocalStorage(initial: Record<string, string> = {}): void {
-    const map = new Map(Object.entries(initial));
-
-    vi.stubGlobal("localStorage", {
-      getItem: (key: string): string | null => map.get(key) ?? null,
-      setItem: (key: string, value: string): void => {
-        map.set(key, String(value));
-      },
-      removeItem: (key: string): void => {
-        map.delete(key);
-      },
-    });
-  }
-
-  it("starts at the persisted width and falls back when it is unreadable", async () => {
-    stubLocalStorage({ "buddies.sessionRailWidth": "320" });
-
-    const { unmount } = await renderUI(<SessionRail />);
-
-    expect(
-      screen
-        .getByTestId("chat-session-rail")
-        .getAttribute("style")
-        ?.replace(/\s+/g, "")
-    ).toContain("--rail-width:320px");
-
-    await unmount();
-
-    stubLocalStorage({ "buddies.sessionRailWidth": "not-a-number" });
-
-    const second = await renderUI(<SessionRail />);
-
-    expect(
-      second
-        .getByTestId("chat-session-rail")
-        .getAttribute("style")
-        ?.replace(/\s+/g, "")
-    ).toContain("--rail-width:224px");
-
-    await second.unmount();
-  });
-
-  it("persists the dragged width under buddies.sessionRailWidth", async () => {
-    stubLocalStorage();
-    const { unmount } = await renderUI(<SessionRail />);
+describe("SessionRail details (add-buddy-panel, task 1.1)", () => {
+  it("Details opens the buddy tab scoped to that agent", async () => {
+    await renderIsland();
 
     await act(async () => {
-      fireEvent.pointerDown(screen.getByTestId("session-rail-resize"));
-      // jsdom rects are all zero, so the rail's left edge sits at x=0 and
-      // the width follows the pointer; 300 stays inside the clamp.
-      window.dispatchEvent(new MouseEvent("pointermove", { clientX: 300 }));
-      window.dispatchEvent(new MouseEvent("pointerup"));
+      fireEvent.click(screen.getByTestId("roster-details-a2"));
     });
 
-    expect(localStorage.getItem("buddies.sessionRailWidth")).toBe("300");
+    // The panel store holds the agent's buddy tab: the identity pins
+    // the agent id (a re-activation raises, another agent's stacks), the
+    // data carries it, and the kind stamps the session scope the context
+    // sweep reads.
+    const { tabs, activeID } = usePanelStore.getState();
 
-    await unmount();
+    expect(tabs).toHaveLength(1);
+    expect(tabs[0]?.kind).toBe("buddy");
+    expect(tabs[0]?.identity).toBe("buddy:a2");
+    expect(tabs[0]?.data).toEqual({ agentID: "a2" });
+    expect(tabs[0]?.scope).toBe("session");
+    expect(activeID).toBe(tabs[0]?.id ?? null);
+
+    // The control is the row's alone — no context move happened.
+    expect(useChatStore.getState().activeAgentID).toBe("a1");
+    expect(useChatStore.getState().activeSessionID).toBe("sA");
+  });
+});
+
+describe("SessionRail roster search (the permanent input)", () => {
+  it("typing filters the roster rows by name", async () => {
+    await renderIsland();
+
+    // The input is PERMANENT column chrome inside the rail (not a floating
+    // popover): the historical session-search seam.
+    // SAFETY: the column renders exactly one input carrying the testid.
+    const input = screen
+      .getByTestId("chat-session-rail")
+      .querySelector('[data-testid="session-search"]') as HTMLInputElement;
+
+    expect(input.getAttribute("placeholder")).toBe("Search agents");
+
+    // "u" is a substring of Scout and Mule, not of Iris: two match, one
+    // does not (spec "Filter roster by agent name").
+    await act(async () => {
+      fireEvent.change(input, { target: { value: "u" } });
+    });
+    expect(agentRow("a1")).toBeTruthy();
+    expect(agentRow("a2")).toBeTruthy();
+    expect(screen.queryByTestId("agent-row-a3")).toBeNull();
   });
 
-  it("clamps a drag that would squeeze the rail below its minimum", async () => {
-    stubLocalStorage();
-    const { unmount } = await renderUI(<SessionRail />);
+  it("keeps the active row's highlight when it matches and hides it when it does not", async () => {
+    await renderIsland();
+
+    // SAFETY: the column renders one search input carrying the testid by
+    // contract.
+    const input = screen.getByTestId("session-search") as HTMLInputElement;
 
     await act(async () => {
-      fireEvent.pointerDown(screen.getByTestId("session-rail-resize"));
-      window.dispatchEvent(new MouseEvent("pointermove", { clientX: 40 }));
-      window.dispatchEvent(new MouseEvent("pointerup"));
+      fireEvent.change(input, { target: { value: "u" } });
     });
 
-    expect(localStorage.getItem("buddies.sessionRailWidth")).toBe("176");
+    // a1 is active and matches: the tint fill and aria-current stay
+    // (spec: the active agent's row keeps its highlight).
+    const active = rowButton("a1");
+    expect(active.className).toContain(ACTIVE_TINT);
+    expect(active.getAttribute("aria-current")).toBe("true");
 
-    await unmount();
-    vi.unstubAllGlobals();
+    await act(async () => {
+      fireEvent.change(input, { target: { value: "ir" } });
+    });
+
+    // Now only Iris matches: the ACTIVE agent hides like any non-matching
+    // row — the filter narrows the roster, it does not protect rows.
+    expect(screen.queryByTestId("agent-row-a1")).toBeNull();
+    expect(agentRow("a3")).toBeTruthy();
   });
 
-  it("animates width on the motion grammar but drops the transition while dragging", async () => {
-    stubLocalStorage();
-    const { unmount } = await renderUI(<SessionRail />);
-    const rail = screen.getByTestId("chat-session-rail");
+  it("clearing the filter restores the full roster with the active highlight", async () => {
+    await renderIsland();
 
-    // Design D8: the column's inline width animates on the shared grammar…
-    expect(rail.className).toContain("transition-[width]");
-    expect(rail.className).toContain("duration-[var(--motion-base)]");
-    expect(rail.className).toContain("ease-[var(--ease-standard)]");
+    // SAFETY: the column renders one search input carrying the testid by
+    // contract.
+    const input = screen.getByTestId("session-search") as HTMLInputElement;
 
     await act(async () => {
-      fireEvent.pointerDown(screen.getByTestId("session-rail-resize"));
+      fireEvent.change(input, { target: { value: "u" } });
     });
-    // …but a live drag must track the pointer 1:1, so the transition drops.
-    expect(rail.className).toContain("transition-none");
-    expect(rail.className).not.toContain("transition-[width]");
+    expect(screen.queryByTestId("agent-row-a3")).toBeNull();
 
     await act(async () => {
-      window.dispatchEvent(new MouseEvent("pointerup"));
+      fireEvent.change(input, { target: { value: "" } });
     });
-    // Released — the transition re-arms.
-    expect(rail.className).not.toContain("transition-none");
-    expect(rail.className).toContain("transition-[width]");
 
-    await unmount();
-    vi.unstubAllGlobals();
+    // The full roster is back and the active agent is still highlighted
+    // (spec "Clearing the filter"), the open thread untouched throughout.
+    expect(agentRow("a1")).toBeTruthy();
+    expect(agentRow("a2")).toBeTruthy();
+    expect(agentRow("a3")).toBeTruthy();
+    expect(rowButton("a1").className).toContain(ACTIVE_TINT);
+    expect(rowButton("a1").getAttribute("aria-current")).toBe("true");
+    expect(useChatStore.getState().activeAgentID).toBe("a1");
+    expect(useChatStore.getState().activeSessionID).toBe("sA");
   });
 
-  it("offers the handle only while the rail itself is visible (md+)", async () => {
-    stubLocalStorage();
+  it("filtering never moves the conversation context or touches the store", async () => {
+    const selectAgent = vi.fn(
+      async (_agentID: string): Promise<void> => undefined
+    );
+
+    useChatStore.setState({ selectAgent });
+    await renderIsland();
+
+    // SAFETY: the column renders one search input carrying the testid by
+    // contract.
+    const input = screen.getByTestId("session-search") as HTMLInputElement;
+
+    await act(async () => {
+      fireEvent.change(input, { target: { value: "u" } });
+    });
+
+    // Pure client-side narrowing (spec: Filtering SHALL NOT change which
+    // thread is active or reload history): no selectAgent call, no history
+    // reload, the active thread and the store's list untouched.
+    expect(selectAgent).not.toHaveBeenCalled();
+    expect(mockedClient.chat.transcriptPage).not.toHaveBeenCalled();
+    expect(useChatStore.getState().activeAgentID).toBe("a1");
+    expect(useChatStore.getState().activeSessionID).toBe("sA");
+    expect(useChatStore.getState().sessions).toBe(sessions);
+  });
+
+  it("reads the narrow empty line when the filter matches nothing", async () => {
+    await renderIsland();
+
+    // SAFETY: the column renders one search input carrying the testid by
+    // contract.
+    const input = screen.getByTestId("session-search") as HTMLInputElement;
+
+    await act(async () => {
+      fireEvent.change(input, { target: { value: "zzz" } });
+    });
+
+    // Zero hits: the filtered empty line, every row hidden.
+    expect(screen.getByText("No matching agents")).toBeTruthy();
+    expect(screen.queryByTestId("agent-row-a1")).toBeNull();
+    expect(screen.queryByTestId("agent-row-a2")).toBeNull();
+    expect(screen.queryByTestId("agent-row-a3")).toBeNull();
+  });
+});
+
+describe("SessionRail resize (fix-ui-audit-findings 3.3, design D7c)", () => {
+  beforeEach(() => {
+    window.localStorage.removeItem("buddies.sessionRailWidth");
+  });
+
+  it("carries the drag-resize handle reporting the rail's width", async () => {
     await renderIsland();
 
     const handle = screen.getByTestId("session-rail-resize");
+    const rail = screen.getByTestId("chat-session-rail");
 
-    expect(handle.className).toContain("hidden");
-    expect(handle.className).toContain("md:block");
-
-    vi.unstubAllGlobals();
+    // A vertical separator exposing the width for assistive tech.
+    expect(handle.getAttribute("role")).toBe("separator");
+    expect(handle.getAttribute("aria-orientation")).toBe("vertical");
+    expect(handle.getAttribute("aria-label")).toBe("Resize sessions list");
+    expect(handle.getAttribute("aria-valuemin")).toBe("176");
+    expect(handle.getAttribute("aria-valuemax")).toBe("400");
+    // The default width rides both the ARIA state and the CSS custom
+    // property the width class consumes.
+    expect(handle.getAttribute("aria-valuenow")).toBe("224");
+    expect(rail.style.getPropertyValue("--rail-width")).toBe("224px");
   });
 
-  it("resizes by the 4px step with the arrow keys, clamps with Home/End, and persists like a drag", async () => {
-    stubLocalStorage({ "buddies.sessionRailWidth": "300" });
+  it("keyboard resize steps the width, clamps it, and persists it", async () => {
+    await renderIsland();
 
-    const { unmount } = await renderUI(<SessionRail />);
-    const handle = screen.getByTestId("session-rail-resize");
+    // SAFETY: the rail renders one resize handle carrying the testid by
+    // contract.
+    const handle = screen.getByTestId("session-rail-resize") as HTMLElement;
+    const rail = screen.getByTestId("chat-session-rail");
 
-    // The handle is a focusable separator reporting the rail's width.
-    expect(handle.getAttribute("role")).toBe("separator");
-    expect(handle.getAttribute("tabindex")).toBe("0");
-    expect(handle.getAttribute("aria-valuenow")).toBe("300");
-
+    // The handle rides the rail's right edge: ArrowRight grows it…
     await act(async () => {
       fireEvent.keyDown(handle, { key: "ArrowRight" });
     });
-    expect(handle.getAttribute("aria-valuenow")).toBe("304");
-    expect(localStorage.getItem("buddies.sessionRailWidth")).toBe("304");
+    expect(handle.getAttribute("aria-valuenow")).toBe("228");
+    expect(rail.style.getPropertyValue("--rail-width")).toBe("228px");
+    // …and every set persists (the same write a drag release takes).
+    expect(window.localStorage.getItem("buddies.sessionRailWidth")).toBe("228");
 
+    // ArrowLeft shrinks.
     await act(async () => {
       fireEvent.keyDown(handle, { key: "ArrowLeft" });
     });
-    expect(localStorage.getItem("buddies.sessionRailWidth")).toBe("300");
+    expect(handle.getAttribute("aria-valuenow")).toBe("224");
 
-    // Home/End jump to the clamps.
+    // Home jumps to the lower clamp, which then holds.
     await act(async () => {
       fireEvent.keyDown(handle, { key: "Home" });
     });
     expect(handle.getAttribute("aria-valuenow")).toBe("176");
-    expect(localStorage.getItem("buddies.sessionRailWidth")).toBe("176");
+    await act(async () => {
+      fireEvent.keyDown(handle, { key: "ArrowLeft" });
+    });
+    expect(handle.getAttribute("aria-valuenow")).toBe("176");
 
+    // End jumps to the upper clamp.
     await act(async () => {
       fireEvent.keyDown(handle, { key: "End" });
     });
     expect(handle.getAttribute("aria-valuenow")).toBe("400");
-    expect(localStorage.getItem("buddies.sessionRailWidth")).toBe("400");
-
-    await unmount();
-    vi.unstubAllGlobals();
+    expect(window.localStorage.getItem("buddies.sessionRailWidth")).toBe("400");
   });
 });
 
-describe("SessionRail group headers", () => {
-  it("points every group header's aria-controls at its rendered content region", async () => {
+describe("SessionRail groups (add-agent-groups design D9)", () => {
+  // The group rows' open action is a spy: the real openGroup fetches
+  // through a client surface this suite does not mock.
+  const openGroup = vi.fn(async (_groupID: string): Promise<void> => undefined);
+
+  beforeEach(() => {
+    // SAFETY: the seed writes exactly the surface the rail reads; the cast
+    // relabels the partial record for setState's Partial parameter.
+    useChatStore.setState({
+      openGroup,
+    } as Partial<ReturnType<typeof useChatStore.getState>>);
+  });
+
+  it("renders named group rows beside the agent rows with the busy dot", async () => {
+    useChatStore.setState({
+      groups: [
+        {
+          ID: "g1",
+          Name: "research",
+          Title: "Research",
+          Instructions: "",
+          LeadAgentID: null,
+          Archived: false,
+          Revision: 1,
+          CreatedAt: "2026-01-01T00:00:00Z",
+          UpdatedAt: "2026-01-01T00:00:00Z",
+        },
+      ],
+      busyGroups: new Set<string>(["g1"]),
+    });
     await renderIsland();
 
-    for (const id of ["a1", "a2", "a3"]) {
-      const header = group(id).querySelector("[aria-controls]");
-      const target = header?.getAttribute("aria-controls");
+    // The Groups label row sits above the rows (the "+" rides its action
+    // slot) and the named rows render under it.
+    expect(screen.getByText("Groups")).toBeTruthy();
+    expect(screen.getByTestId("group-list")).toBeTruthy();
 
-      expect(target).toBe(`chat-agent-group-content-${id}`);
-      // Every aria-controls value resolves to a rendered id.
-      expect(document.getElementById(target as string)).toBeTruthy();
-      expect(screen.getByTestId(`group-sessions-${id}`).id).toBe(target);
-    }
+    // SAFETY: the group renders one SideRow with the od-id seam by contract.
+    const row = document.querySelector<HTMLElement>(
+      '[data-od-id="chat-group-g1"]'
+    );
+
+    expect(row).not.toBeNull();
+    // The group's title-or-name voice is visible row text.
+    expect(row!.textContent).toContain("Research");
+    // The busy dot rides the row's sub while a member turn is in flight,
+    // pulsing like the agents' running dot.
+    const busy = screen.getByTestId("group-busy-g1");
+    expect(busy.querySelector(".od-live")).toBeTruthy();
+
+    // Activating the row swaps the whole conversation surface through
+    // openGroup.
+    await act(async () => {
+      // SAFETY: the null assertion above establishes the row, so the click
+      // target is the element node the selector matched.
+      fireEvent.click(row as HTMLElement);
+    });
+    expect(openGroup).toHaveBeenCalledWith("g1");
+  });
+
+  it("keeps the Groups label and create-group + reachable with zero groups", async () => {
+    useChatStore.setState({ groups: [], busyGroups: new Set<string>() });
+    await renderIsland();
+
+    // The label (and its +) stays with zero groups — the pinned spec
+    // scenario — while no rows render.
+    expect(screen.queryByTestId("group-list")).toBeNull();
+    expect(screen.getByText("Groups")).toBeTruthy();
+    expect(screen.getByTestId("btn-new-group")).toBeTruthy();
+    expect(screen.getByTestId("btn-new-group").getAttribute("aria-label")).toBe(
+      "New group"
+    );
+  });
+
+  it("hides the whole section with zero agents", async () => {
+    useChatStore.setState({ agents: [], activeAgentID: null, groups: [] });
+    await renderIsland();
+
+    expect(screen.queryByText("Groups")).toBeNull();
+    expect(screen.queryByTestId("group-list")).toBeNull();
+    expect(screen.queryByTestId("btn-new-group")).toBeNull();
+  });
+});
+
+describe("SessionRail rail chrome (preserved column behaviors)", () => {
+  // While the nav rail is hidden (compact-nav-rail design D3) its expand
+  // control rides this column's top — a row ABOVE the Sessions label (the
+  // shell's island-corner button defers to this host on chat, so exactly
+  // one control renders); clicking it flips the nav store (and persists)
+  // and the control disappears with the rail restored.
+  it("hosts the rail expand control above the Sessions label while the nav rail is hidden", async () => {
+    useNavStore.setState({ railHidden: true });
+    await renderIsland();
+    const button = screen.getByTestId("btn-toggle-rail");
+
+    expect(button.getAttribute("aria-label")).toBe("Expand navigation");
+    // The kit IconButton's 32px box.
+    expect(button.className).toContain("size-8");
+
+    // Above the label: the host row leads the column, and the Sessions
+    // label follows it in document order.
+    const rail = screen.getByTestId("chat-session-rail");
+    // SAFETY: the IconButton is a bare button — its parent is the host row
+    // div by contract.
+    const host = button.parentElement as HTMLElement;
+
+    expect(rail.firstElementChild).toBe(host);
+    const label = screen.getByText("Sessions");
+
+    expect(
+      host.compareDocumentPosition(label) & Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy();
+
+    await act(async () => {
+      fireEvent.click(button);
+    });
+    expect(useNavStore.getState().railHidden).toBe(false);
+    expect(window.localStorage.getItem("buddies.railHidden")).toBe("0");
+    expect(screen.queryByTestId("btn-toggle-rail")).toBeNull();
+  });
+
+  it("renders no expand control while the nav rail is visible", async () => {
+    await renderIsland();
+    expect(screen.queryByTestId("btn-toggle-rail")).toBeNull();
+  });
+
+  it("carries the titlebar band and clears it at lg+ (unchanged composition)", async () => {
+    await renderIsland();
+    const rail = screen.getByTestId("chat-session-rail");
+
+    // App.test.tsx pins the rail as a titlebar-drag carrier; the column
+    // keeps the carrier and the below-md/lg-pt rules verbatim.
+    expect(rail.className).toContain("titlebar-drag");
+    expect(rail.className).toContain("hidden");
+    expect(rail.className).toContain("md:flex");
+    expect(rail.className).toContain("lg:pt-2");
   });
 });

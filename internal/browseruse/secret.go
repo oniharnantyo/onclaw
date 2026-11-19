@@ -177,7 +177,7 @@ func (b *browserTools) handleRequestSecret(ctx context.Context, req mcp.CallTool
 	// taking the registry's mutex). stdio serializes parent calls, so no
 	// concurrent prepare can slip through the window.
 	var armedID string
-	res, err := b.withSessionInternal(ctx, prof.Key, func(actx context.Context, s *profileSession) (any, error) {
+	res, err := b.withSessionInternal(ctx, prof, func(actx context.Context, s *profileSession) (any, error) {
 		if s.held {
 			return secretUnavailable(reasonSessionHeld), nil
 		}

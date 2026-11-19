@@ -331,6 +331,8 @@ type fakeRuntime struct {
 	pendingApprovals map[string]bool // key "session:interrupt"
 	submitErr        map[string]error
 	createErr        error
+	archiveErr       error       // injected ArchiveSession failure (the approval refusal)
+	archived         []string    // agent ids whose live thread archived, in call order
 	turnEnded        chan string // notified per ended turn (buffered)
 }
 
@@ -346,12 +348,55 @@ func newFakeRuntime(sess sessions.Service) *fakeRuntime {
 	}
 }
 
-func (f *fakeRuntime) CreateSession(ctx context.Context, agentID string) (sessions.Session, error) {
+// SessionForInbound mirrors the manager's live-thread seam
+// (adopt-single-thread-per-agent design D3): the agent's live session
+// returns as-is; a missing one mints through createLocked (recorded like
+// the CreateSession it replaces, so sessionCount and firstSession keep
+// reading the minted threads).
+func (f *fakeRuntime) SessionForInbound(ctx context.Context, agentID string) (sessions.Session, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.createErr != nil {
 		return sessions.Session{}, f.createErr
 	}
+	if sess, ok, err := f.sess.LiveSession(ctx, agentID); err != nil {
+		return sessions.Session{}, err
+	} else if ok {
+		return sess, nil
+	}
+	return f.createLocked(ctx, agentID)
+}
+
+// ArchiveSession mirrors the manager's guard (adopt-single-thread-per-agent
+// design D4): a turn in flight on the live thread refuses; an idle thread
+// archives through the session service. The approval-pending refusal is
+// injected through archiveErr (arming a real park is the approval flow's
+// business).
+func (f *fakeRuntime) ArchiveSession(ctx context.Context, agentID string) (agents.ArchiveResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.archiveErr != nil {
+		return agents.ArchiveResult{}, f.archiveErr
+	}
+	sess, ok, err := f.sess.LiveSession(ctx, agentID)
+	if err != nil {
+		return agents.ArchiveResult{}, err
+	}
+	if !ok {
+		return agents.ArchiveResult{Note: "nothing to archive"}, nil
+	}
+	if f.busy[sess.ID] {
+		return agents.ArchiveResult{}, agents.ErrArchiveBusy
+	}
+	if err := f.sess.Archive(ctx, sess.ID); err != nil {
+		return agents.ArchiveResult{}, err
+	}
+	f.archived = append(f.archived, agentID)
+	return agents.ArchiveResult{Note: "archived"}, nil
+}
+
+// createLocked mints and records one session; the caller holds f.mu.
+func (f *fakeRuntime) createLocked(ctx context.Context, agentID string) (sessions.Session, error) {
 	f.sessSeq++
 	sess, err := f.sess.CreateSession(ctx, agentID, "")
 	if err != nil {

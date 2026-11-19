@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -79,6 +80,10 @@ func TestSessions_DeleteRemovesRowAndEvents(t *testing.T) {
 	gone := &store.Session{AgentID: "agent-1"}
 	require.NoError(t, s.Sessions().Create(ctx, gone))
 	seedEvents(t, s, gone.ID, 3)
+
+	// The one-live-thread invariant (schema v25): archiving the first session
+	// frees the agent for the survivor this test deletes around.
+	require.NoError(t, s.Sessions().Archive(ctx, gone.ID, time.Time{}))
 
 	kept := &store.Session{AgentID: "agent-1"}
 	require.NoError(t, s.Sessions().Create(ctx, kept))

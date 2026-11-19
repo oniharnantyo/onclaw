@@ -2,9 +2,11 @@ package telegram
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
+	"github.com/oniharnantyo/buddies/internal/agents"
 	"github.com/stretchr/testify/require"
 )
 
@@ -68,6 +70,55 @@ func TestStopWithoutSession(t *testing.T) {
 	eventually(t, "the notice", func() bool { return len(fx.bot.callsOf("sendMessage")) == 1 })
 	require.Empty(t, fx.rt.cancels)
 	require.Contains(t, fx.bot.callsOf("sendMessage")[0].Text, "Nothing is running.")
+}
+
+// TestNewRefusesWhileTurnRunning pins the archive guard's busy refusal
+// (adopt-single-thread-per-agent design D4): /new mid-turn reports the
+// refusal with its reason, mutates nothing, and the running turn continues.
+func TestNewRefusesWhileTurnRunning(t *testing.T) {
+	fx := newFixture(t)
+
+	dispatchOne(t, fx, dmUpdate(1, 42, "long running"))
+	eventually(t, "the turn", func() bool { return len(fx.rt.submittedReqs()) == 1 })
+	sess := fx.rt.firstSession()
+
+	fx.svc.handleMessage(context.Background(), dmUpdate(2, 42, "/new").Message)
+
+	eventually(t, "the refusal", func() bool {
+		for _, c := range fx.bot.callsOf("sendMessage") {
+			if strings.Contains(c.Text, "Could not start a new session") &&
+				strings.Contains(c.Text, "turn in flight") {
+				return true
+			}
+		}
+		return false
+	})
+	require.Empty(t, fx.rt.archived, "a refusal archives nothing")
+	chat, err := fx.st.Channels().GetChannelChat(context.Background(), 42)
+	require.NoError(t, err)
+	require.Equal(t, sess, chat.SessionID, "the binding stays intact")
+	require.Len(t, fx.rt.submittedReqs(), 1, "the running turn is untouched")
+}
+
+// TestNewRefusesWhileApprovalPending pins the distinct "waiting on you"
+// refusal (design D4): the message names the parked approval's command.
+func TestNewRefusesWhileApprovalPending(t *testing.T) {
+	fx := newFixture(t)
+	fx.rt.archiveErr = fmt.Errorf("%w: awaiting approval of %q",
+		agents.ErrArchiveApprovalPending, "rm -rf /tmp/scratch")
+
+	fx.svc.handleMessage(context.Background(), dmUpdate(1, 42, "/new").Message)
+
+	eventually(t, "the refusal naming the approval", func() bool {
+		for _, c := range fx.bot.callsOf("sendMessage") {
+			if strings.Contains(c.Text, "Could not start a new session") &&
+				strings.Contains(c.Text, "rm -rf /tmp/scratch") {
+				return true
+			}
+		}
+		return false
+	})
+	require.Empty(t, fx.rt.archived, "a refusal archives nothing")
 }
 
 // TestStatusCommand pins /status: agent, pin, model, busy — no turn starts.

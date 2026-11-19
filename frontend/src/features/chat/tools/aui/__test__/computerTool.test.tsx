@@ -62,6 +62,12 @@ function makeClient(): MockedClient {
         })
       ),
     },
+    // The takeover availability store registers its gateway-presence
+    // subscription at import time (add-client-takeover task 4.1) whenever
+    // this suite pulls in the tool registry's takeover card.
+    events: {
+      onClientPresence: vi.fn((): (() => void) => () => undefined),
+    },
   });
 }
 
@@ -189,7 +195,6 @@ beforeEach(async () => {
       activeSessionID: "s1",
       entries: [],
       busy: false,
-      panelTabs: [],
     });
   });
 });
@@ -512,9 +517,7 @@ describe("computer-use trajectory card (add-computer-use task 6.2)", () => {
     expect(screen.getAllByTestId("computer-trajectory")).toHaveLength(1);
     expect(screen.getAllByTestId("computer-step")).toHaveLength(1);
     expect(screen.queryByTestId("computer-backdrop-empty")).toBeNull();
-    expect(
-      document.querySelector('[data-slot="computer-use"]')
-    ).toBeNull();
+    expect(document.querySelector('[data-slot="computer-use"]')).toBeNull();
   });
 
   it("mounts standalone for an isolated call outside any run", async () => {
@@ -535,9 +538,7 @@ describe("computer-use trajectory card (add-computer-use task 6.2)", () => {
       "hello world"
     );
     // No observation in this run either — the desktop frame stays off.
-    expect(
-      document.querySelector('[data-slot="computer-use"]')
-    ).toBeNull();
+    expect(document.querySelector('[data-slot="computer-use"]')).toBeNull();
 
     await unmount();
   });

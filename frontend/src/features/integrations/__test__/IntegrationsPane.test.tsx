@@ -644,12 +644,11 @@ describe("IntegrationsPane", () => {
 
     // SAFETY: the testid names the kit Input, a native <input>.
     expect(
-      (edit.getByTestId("integrations-client-secret") as HTMLInputElement)
-        .value
+      (edit.getByTestId("integrations-client-secret") as HTMLInputElement).value
     ).toBe("");
-    expect(edit.getByTestId("integrations-client-secret-hint").textContent).toBe(
-      "configured (···cd34)"
-    );
+    expect(
+      edit.getByTestId("integrations-client-secret-hint").textContent
+    ).toBe("configured (···cd34)");
   });
 
   it("disables the family submit as 'Everything connected' once all products exist", async () => {

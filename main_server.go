@@ -53,6 +53,10 @@ func init() {
 	application.RegisterEvent[services.GroupEvent]("group:<id>:event")
 	application.RegisterEvent[services.NotificationOpenEvent](services.EventNotificationOpen)
 	application.RegisterEvent[services.WebhooksChangedEvent](services.EventWebhooksChanged)
+	application.RegisterEvent[services.ConnectLinkEvent](services.EventServersConnect)
+	application.RegisterEvent[services.ClientBridgeAnnounceEvent](services.EventClientBridgeAnnounce)
+	application.RegisterEvent[services.ClientBridgeResultEvent](services.EventClientBridgeResult)
+	application.RegisterEvent[services.ClientPresenceEvent](services.EventClientPresence)
 }
 
 // serverNotifier is the headless host's no-op notifier
@@ -75,10 +79,14 @@ func main() {
 	emitter := cli.NewWailsEmitter()
 
 	// Both the default action (bare `buddies-server`, e.g. in Docker) and
-	// `buddies serve` run the same host; options come from env and the
-	// post-"--" flags.
+	// `buddies serve` run the same host; options come from the dotenv file,
+	// env, and the post-"--" flags.
 	runner := func(ctx context.Context, app *cli.App) error {
-		return cli.RunServerHost(ctx, app, emitter, application.AssetFileServerFS(assets), cli.ParseServerOptions(),
+		opts, err := cli.ParseServerOptions()
+		if err != nil {
+			return err
+		}
+		return cli.RunServerHost(ctx, app, emitter, application.AssetFileServerFS(assets), opts,
 			// The shared frontend imports the window-theme binding, so the
 			// server-tag binding generation must discover the type; bound
 			// here it is inert (no native window handle is ever set).

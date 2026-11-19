@@ -233,7 +233,7 @@ func TestAgentsService_WorkspaceSkills_UnknownAgent(t *testing.T) {
 func TestAgentsService_WorkspaceSkills_CapabilityOff(t *testing.T) {
 	f := newAgentsFixture(t)
 	agent := f.seedAgent(t, "scout", store.PromptsStatusReady)
-	svc := NewAgentsService(f.st, f.gen, f.ws, f.know, "")
+	svc := NewAgentsService(f.st, f.gen, f.ws, f.know, "", nil, nil)
 
 	err := svc.PromoteWorkspaceSkill(context.Background(), agent.ID, "deploy-runbook")
 	require.ErrorContains(t, err, "skills capability is not configured")

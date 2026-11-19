@@ -196,15 +196,16 @@ func (s *Service) submitTurn(ctx context.Context, chatID int64, sessionID, agent
 		return false, true
 	}
 	if errors.Is(err, store.ErrNotFound) {
-		// The pinned session was deleted out from under the chat: clear
-		// the binding, re-create, retry once.
-		slog.Info("telegram: pinned session vanished; re-creating", "chat", chatID, "session", sessionID)
+		// The resolved thread vanished between resolve and submit (deleted
+		// out from under the chat): re-resolve — the inbound seam mints
+		// fresh when nothing live remains, and ensureSession re-pins the
+		// binding — and retry once.
+		slog.Info("telegram: live thread vanished; re-resolving", "chat", chatID, "session", sessionID)
 		if chat, chatErr := s.ensureChatRow(ctx, item.inlet); chatErr == nil {
-			_ = s.clearSessionBinding(ctx, chat)
 			if sessionID, agentID, chatErr = s.ensureSession(ctx, chat); chatErr == nil {
 				return s.submitTurn(ctx, chatID, sessionID, agentID, item)
 			}
-			s.noticeAsync(chatID, "Could not re-create the session: "+chatErr.Error())
+			s.noticeAsync(chatID, "Could not re-resolve the session: "+chatErr.Error())
 			return false, false
 		}
 	}
@@ -361,41 +362,39 @@ func (s *Service) ensureChatRow(ctx context.Context, at inlet) (*store.ChannelCh
 	return row, nil
 }
 
-// ensureSession returns the chat's persistent session id and its agent
-// (design D5): the pinned binding when present, otherwise a fresh titled
-// session — "<chat title> — Telegram" — whose binding is persisted
-// (restart-safe).
+// ensureSession returns the chat's live thread and its agent
+// (adopt-single-thread-per-agent design D6): the chat binds to its
+// effective agent's one live thread — pinned agent when set, else the
+// gateway default — through the runtime's inbound seam, the same routing
+// every entry surface shares, so the chat and the desktop share one
+// conversation. A first contact (or a post-archive next message) mints
+// untitled and the chat titles it "<chat title> — Telegram"; an existing
+// thread keeps its title. The binding persists restart-safe for /stop and
+// /status.
 func (s *Service) ensureSession(ctx context.Context, chat *store.ChannelChat) (sessionID, agentID string, err error) {
-	if chat.SessionID != "" {
-		sess, sessErr := s.sess.Session(ctx, chat.SessionID)
-		if sessErr == nil {
-			return sess.ID, sess.AgentID, nil
-		}
-		if !errors.Is(sessErr, store.ErrNotFound) {
-			return "", "", sessErr
-		}
-		// The binding dangles (the session was deleted); fall through and
-		// re-create below.
-	}
-
 	agentID, err = s.resolveAgent(ctx, chat)
 	if err != nil {
 		return "", "", err
 	}
-	sess, err := s.rt.CreateSession(ctx, agentID)
+	sess, err := s.rt.SessionForInbound(ctx, agentID)
 	if err != nil {
-		return "", "", fmt.Errorf("create session: %w", err)
+		return "", "", fmt.Errorf("resolve live thread: %w", err)
 	}
-	// The title is cosmetic (the rail reads it): a failure does not fail
-	// the turn.
-	if err := s.sess.SetTitle(ctx, sess.ID, chat.Title+" — Telegram"); err != nil {
-		slog.Warn("telegram: session title failed", "session", sess.ID, "error", err)
+	if sess.Title == "" {
+		// A fresh mint's title is cosmetic (the rail reads it): a failure
+		// does not fail the turn.
+		if err := s.sess.SetTitle(ctx, sess.ID, chat.Title+" — Telegram"); err != nil {
+			slog.Warn("telegram: session title failed", "session", sess.ID, "error", err)
+		}
 	}
 
-	persisted := *chat
-	persisted.SessionID = sess.ID
-	if err := s.chans.SaveChannelChat(ctx, persisted); err != nil {
-		return "", "", fmt.Errorf("pin session binding: %w", err)
+	if chat.SessionID != sess.ID {
+		persisted := *chat
+		persisted.SessionID = sess.ID
+		if err := s.chans.SaveChannelChat(ctx, persisted); err != nil {
+			return "", "", fmt.Errorf("pin session binding: %w", err)
+		}
+		*chat = persisted
 	}
 	return sess.ID, agentID, nil
 }

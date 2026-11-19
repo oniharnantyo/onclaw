@@ -255,3 +255,29 @@ func TestSave_RefusesBadSessionIDs(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, entries, "refused session ids create nothing")
 }
+
+// TestLimitForMime pins the exported lane-cap lookup (add-remote-file-
+// transfer design D3): the chunked upload route reserves a declared size
+// against exactly the cap the save path enforces, per lane — and every mime
+// in no lane (the empty mime included) takes the catch-all file lane.
+func TestLimitForMime(t *testing.T) {
+	cases := []struct {
+		name string
+		mime string
+		want int64
+	}{
+		{"image lane", "image/png", MaxImageBytes},
+		{"pdf lane", "application/pdf", MaxPDFBytes},
+		{"video lane", "video/mp4", MaxVideoBytes},
+		{"text lane", "text/plain", MaxTextBytes},
+		{"office lane", MimeDOCX, MaxOfficeBytes},
+		{"office lane xlsx", MimeXLSX, MaxOfficeBytes},
+		{"office lane pptx", MimePPTX, MaxOfficeBytes},
+		{"file lane", "application/octet-stream", MaxFileBytes},
+		{"file lane for unknown mime", "application/x-weird", MaxFileBytes},
+		{"file lane for empty mime", "", MaxFileBytes},
+	}
+	for _, tc := range cases {
+		require.Equal(t, tc.want, LimitForMime(tc.mime), "%s must cap at its lane limit", tc.name)
+	}
+}

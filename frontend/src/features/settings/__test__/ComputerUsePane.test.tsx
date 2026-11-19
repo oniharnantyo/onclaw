@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { act } from "react";
 import userEvent from "@testing-library/user-event";
 import type {
   ComputerConfigView,
@@ -6,6 +7,7 @@ import type {
   ComputerStatus,
 } from "../../../../bindings/github.com/oniharnantyo/buddies/internal/services/models";
 import type { Client } from "../../../lib/client";
+import { CapabilitiesProvider } from "../../../lib/capabilities";
 
 import ComputerUsePane from "../components/ComputerUsePane";
 import type { SettingsPaneConfig } from "../types";
@@ -18,6 +20,43 @@ const pane: SettingsPaneConfig = {
   icon: "eye",
   description: "The built-in Computer Use MCP server.",
 };
+
+/**
+ * The client the capability provider injects: one member, the capability
+ * read answering the scenario's advertised set (add-host-capabilities
+ * design D5 — the pane reads the set through the context, so the tests
+ * mount the provider above it with a mock client).
+ */
+function capabilitiesClient(caps: string[]): Client {
+  // SAFETY: the pane and the provider touch only the members mocked here —
+  // the appInfo capability read the provider routes through.
+  return {
+    appInfo: {
+      capabilities: async (): Promise<string[]> => caps,
+    },
+  } as Client;
+}
+
+/**
+ * Renders the pane under a capability provider advertising `caps`. Desktop
+ * and display-capable server scenarios pass a set containing `computer-use`
+ * (optionally with `sandbox-displays`); capability-absent scenarios pass [].
+ */
+async function renderPane(
+  caps: string[] = ["computer-use"]
+): Promise<ReturnType<typeof renderUI>> {
+  const result = await renderUI(
+    <CapabilitiesProvider client={capabilitiesClient(caps)}>
+      <ComputerUsePane pane={pane} />
+    </CapabilitiesProvider>
+  );
+
+  // The provider's capability read settles after mount; flush it inside act
+  // so the pane re-renders with the advertised set before assertions.
+  await act(async () => {});
+
+  return result;
+}
 
 /** The persisted toggle the mocked round trip reads and writes. */
 let computerSettings: ComputerConfigView = { enabled: false };
@@ -144,9 +183,7 @@ describe("ComputerUsePane", () => {
       driver: { state: "ready" },
     });
 
-    const { findByTestId, getByTestId, queryAllByText } = await renderUI(
-      <ComputerUsePane pane={pane} />
-    );
+    const { findByTestId, getByTestId, queryAllByText } = await renderPane();
 
     await findByTestId("computeruse-pane");
 
@@ -194,9 +231,7 @@ describe("ComputerUsePane", () => {
   it("enabling saves first, then raises the OS prompts host-side (add-computer-use design D6)", async () => {
     const user = userEvent.setup();
 
-    const { getByTestId, findByTestId } = await renderUI(
-      <ComputerUsePane pane={pane} />
-    );
+    const { getByTestId, findByTestId } = await renderPane();
 
     await findByTestId("computeruse-pane");
 
@@ -221,9 +256,7 @@ describe("ComputerUsePane", () => {
     statusRead = makeStatus({ enabled: true, status: "ready" });
     const user = userEvent.setup();
 
-    const { getByTestId, findByTestId } = await renderUI(
-      <ComputerUsePane pane={pane} />
-    );
+    const { getByTestId, findByTestId } = await renderPane();
 
     await findByTestId("computeruse-pane");
 
@@ -267,9 +300,7 @@ describe("ComputerUsePane", () => {
     });
     const user = userEvent.setup();
 
-    const { getByTestId, findByTestId } = await renderUI(
-      <ComputerUsePane pane={pane} />
-    );
+    const { getByTestId, findByTestId } = await renderPane();
 
     expect(getByTestId("computer-status").getAttribute("data-status")).toBe(
       "awaiting-permissions"
@@ -297,9 +328,7 @@ describe("ComputerUsePane", () => {
     computerSettings = { enabled: true };
     statusRead = makeStatus({ enabled: true, status: "ready" });
 
-    const { getByTestId, findByTestId, queryAllByText } = await renderUI(
-      <ComputerUsePane pane={pane} />
-    );
+    const { getByTestId, findByTestId, queryAllByText } = await renderPane();
 
     await findByTestId("computeruse-pane");
 
@@ -334,9 +363,7 @@ describe("ComputerUsePane", () => {
       },
     });
 
-    const { findByTestId, getByTestId, queryByTestId } = await renderUI(
-      <ComputerUsePane pane={pane} />
-    );
+    const { findByTestId, getByTestId, queryByTestId } = await renderPane();
 
     await findByTestId("computeruse-pane");
 
@@ -356,7 +383,7 @@ describe("ComputerUsePane", () => {
     expect(queryByTestId("computer-permissions")).toBeNull();
   });
 
-  it("server mode presents the capability as unavailable with no working toggle (design D9)", async () => {
+  it("a host that does not advertise computer-use presents the capability as unavailable with no working toggle (add-sandbox-seam two-gate rule)", async () => {
     statusRead = makeStatus({
       available: false,
       enabled: false,
@@ -366,9 +393,8 @@ describe("ComputerUsePane", () => {
       supervision: "",
     });
 
-    const { getByTestId, findByTestId, queryByTestId } = await renderUI(
-      <ComputerUsePane pane={pane} />
-    );
+    // The host advertises nothing — the unavailable presentation stands.
+    const { getByTestId, findByTestId, queryByTestId } = await renderPane([]);
 
     await findByTestId("computeruse-pane");
 
@@ -390,6 +416,71 @@ describe("ComputerUsePane", () => {
     );
   });
 
+  it("an advertised computer-use capability presents the lane as available on a display-capable server (add-sandbox-seam)", async () => {
+    // Server shape: no OS permission ceremony, no desktop-only rows — the
+    // backend probes an empty permission list on such hosts.
+    statusRead = makeStatus({
+      enabled: false,
+      status: "off",
+      permissions: [],
+      supervision: "connected",
+    });
+
+    const { getByTestId, findByTestId, queryByTestId } = await renderPane([
+      "computer-use",
+    ]);
+
+    await findByTestId("computeruse-pane");
+
+    // No unavailable card, full lane renders — including the toggle.
+    expect(queryByTestId("computer-unavailable")).toBeNull();
+    expect(getByTestId("computer-toggle")).toBeTruthy();
+    expect(getByTestId("computer-enable")).toBeTruthy();
+    // No permission card on a server host, and no desktop-only Linux note.
+    expect(queryByTestId("computer-permissions")).toBeNull();
+    expect(queryByTestId("computer-linux-note")).toBeNull();
+    expect(queryByTestId("computer-sandbox-note")).toBeNull();
+  });
+
+  it("the computer-use capability gate wins over the status aggregate: unadvertised hides the available lane", async () => {
+    // The status read claims available, but the host does not advertise the
+    // capability — the two-gate rule keeps the controls hidden.
+    statusRead = makeStatus({ available: true, status: "off" });
+
+    const { getByTestId, findByTestId, queryByTestId } = await renderPane([]);
+
+    await findByTestId("computeruse-pane");
+
+    expect(getByTestId("computer-unavailable")).toBeTruthy();
+    expect(queryByTestId("computer-toggle")).toBeNull();
+    expect(queryByTestId("computer-enable")).toBeNull();
+  });
+
+  it("an advertised sandbox-displays capability renders the virtual-display helper note", async () => {
+    statusRead = makeStatus({ enabled: true, status: "ready" });
+
+    const { getByTestId, findByTestId } = await renderPane([
+      "computer-use",
+      "sandbox-displays",
+    ]);
+
+    await findByTestId("computeruse-pane");
+
+    expect(getByTestId("computer-sandbox-note").textContent).toContain(
+      "own virtual display"
+    );
+  });
+
+  it("without sandbox-displays the virtual-display helper note does not render", async () => {
+    statusRead = makeStatus({ enabled: true, status: "ready" });
+
+    const { findByTestId, queryByTestId } = await renderPane(["computer-use"]);
+
+    await findByTestId("computeruse-pane");
+
+    expect(queryByTestId("computer-sandbox-note")).toBeNull();
+  });
+
   it("Manage opens the permission's deep link into System Settings", async () => {
     statusRead = makeStatus({
       enabled: true,
@@ -397,9 +488,7 @@ describe("ComputerUsePane", () => {
       permissions: ungrantedPermissions(),
     });
 
-    const { getByTestId, findByTestId } = await renderUI(
-      <ComputerUsePane pane={pane} />
-    );
+    const { getByTestId, findByTestId } = await renderPane();
 
     await findByTestId("computeruse-pane");
 

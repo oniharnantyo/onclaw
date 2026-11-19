@@ -50,26 +50,58 @@ var driverEnv = []string{
 	"CUA_DRIVER_PARENT_LIVENESS_STDIN=1",
 }
 
-// Manager owns the driver daemon child for the app process: Start (idempotent),
-// Restart (the grant-change hook — permission answers are cached per process,
-// so the daemon must restart after a grant flips), and Stop. The zero value
-// is not usable; build one with NewManager.
+// Manager owns one sandbox instance's driver daemon child (add-sandbox-seam
+// design D4: the manager is a per-instance constructor, not a process
+// singleton): Start (idempotent), Restart (the grant-change hook —
+// permission answers are cached per process, so the daemon must restart
+// after a grant flips), and Stop. The zero value is not usable; build one
+// with NewManager.
 type Manager struct {
-	mu          sync.Mutex
+	mu sync.Mutex
+	// lease is the instance's dispatch lease — the arbitration handle the
+	// sandbox resolution carries (dispatch.go).
+	lease       *Lease
 	binPath     string
 	computerDir string
-	proc        *daemonProc
+	// socketPath is the instance's private socket: the historical
+	// <computerDir>/cua-driver.sock for the shared-host lane, a per-agent
+	// path under the agent's runtime dir for display instances.
+	socketPath string
+	// displayEnv is appended to the daemon's environment (the per-agent
+	// DISPLAY=... on display sandboxes; empty on the shared host).
+	displayEnv []string
+	proc       *daemonProc
 }
 
-// NewManager builds the daemon manager for the verified pinned binary and
-// the computer-use data directory (the socket's parent).
-func NewManager(binPath, computerDir string) *Manager {
-	return &Manager{binPath: binPath, computerDir: computerDir}
+// NewManager builds the daemon manager for one sandbox instance: the
+// verified pinned binary, the instance's computer-use data directory (the
+// fallback screenshots root), the instance's socket path, and the display
+// environment entries the daemon child runs with (the per-agent DISPLAY=...
+// on display sandboxes). An empty socketPath falls back to the historical
+// <computerDir>/cua-driver.sock location.
+func NewManager(binPath, computerDir, socketPath string, displayEnv []string) *Manager {
+	if socketPath == "" {
+		socketPath = filepath.Join(computerDir, SocketFileName)
+	}
+	return &Manager{
+		lease:       NewLease(),
+		binPath:     binPath,
+		computerDir: computerDir,
+		socketPath:  socketPath,
+		displayEnv:  displayEnv,
+	}
 }
 
 // SocketPath reports the daemon's socket path (the adapter's --socket value).
 func (m *Manager) SocketPath() string {
-	return filepath.Join(m.computerDir, SocketFileName)
+	return m.socketPath
+}
+
+// Lease returns the instance's dispatch lease — the arbitration handle the
+// sandbox resolution carries (dispatch.go: contention within the instance
+// answers the fixed busy refusal; across instances leases never contend).
+func (m *Manager) Lease() *Lease {
+	return m.lease
 }
 
 // Running reports whether a daemon child is currently up — a generation
@@ -106,10 +138,14 @@ func (m *Manager) Start(ctx context.Context) error {
 	if err := os.MkdirAll(m.computerDir, 0o700); err != nil {
 		return fmt.Errorf("computer: create computer dir: %w", err)
 	}
-	socketPath := m.SocketPath()
+	// The socket lives in its instance's own directory (the per-agent
+	// runtime dir on display sandboxes); make sure that parent exists.
+	if err := os.MkdirAll(filepath.Dir(m.socketPath), 0o700); err != nil {
+		return fmt.Errorf("computer: create socket dir: %w", err)
+	}
 	// A dead daemon leaves its socket file behind; a fresh spawn must not
 	// inherit it (the driver binds exclusively).
-	if err := os.Remove(socketPath); err != nil && !os.IsNotExist(err) {
+	if err := os.Remove(m.socketPath); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("computer: clear stale socket: %w", err)
 	}
 
@@ -120,8 +156,14 @@ func (m *Manager) Start(ctx context.Context) error {
 		return fmt.Errorf("computer: create liveness pipe: %w", err)
 	}
 
-	cmd := exec.Command(m.binPath, "serve", "--embedded", "--socket", socketPath)
-	cmd.Env = driverEnv
+	cmd := exec.Command(m.binPath, "serve", "--embedded", "--socket", m.socketPath)
+	// The daemon env is the exact five-row contract plus the instance's
+	// display entries (the per-agent DISPLAY on display sandboxes); the
+	// copy keeps the package-level contract slice untouched.
+	env := make([]string, 0, len(driverEnv)+len(m.displayEnv))
+	env = append(env, driverEnv...)
+	env = append(env, m.displayEnv...)
+	cmd.Env = env
 	cmd.Stdin = stdinR
 	// The daemon's logs route to the app's stderr, which supervision surfaces
 	// as failure excerpts — never into any MCP transport.
@@ -135,7 +177,7 @@ func (m *Manager) Start(ctx context.Context) error {
 		return fmt.Errorf("computer: start driver daemon: %w", err)
 	}
 	proc := newDaemonProc(cmd, group, stdinW)
-	if err := waitSocket(ctx, socketPath); err != nil {
+	if err := waitSocket(ctx, m.socketPath); err != nil {
 		_ = proc.teardown()
 		return fmt.Errorf("computer: driver daemon socket: %w", err)
 	}

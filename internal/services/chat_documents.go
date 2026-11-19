@@ -136,6 +136,43 @@ func (s *ChatService) SaveGeneratedDocumentAs(ctx context.Context, agentID, sess
 	return dest, nil
 }
 
+// GeneratedDocumentContent is the generated-document download sibling
+// (add-remote-file-transfer design D5): the public file route serves a
+// create_document product's bytes on hosts without a native save dialog —
+// the Save As degradation path. It resolves the document through exactly the
+// same order saveGeneratedDocumentAs' reads use (readGeneratedDocument: the
+// session's sessions/<id>/artifacts/ first, the legacy homes after), with the
+// same refusals BEFORE any filesystem access (a plain basename, a
+// non-conforming sessionID). The mime is picked by extension, the same rule
+// WorkspaceFileBinary applies: only .pdf is distinguished. Key stays empty —
+// an artifact has no capability key; the name is its only address.
+func (s *ChatService) GeneratedDocumentContent(ctx context.Context, agentID, sessionID, name string) (AttachmentContent, error) {
+	if refuseGeneratedDocumentName(name) {
+		return AttachmentContent{}, fmt.Errorf("generated document: refused name %q", name)
+	}
+	agent, err := s.workspaceAgent(ctx, agentID)
+	if err != nil {
+		return AttachmentContent{}, fmt.Errorf("generated document: %w", err)
+	}
+	content, err := s.readGeneratedDocument(agent.Slug, sessionID, name)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return AttachmentContent{}, fmt.Errorf("generated document %s: %w", name, store.ErrNotFound)
+		}
+		return AttachmentContent{}, fmt.Errorf("generated document %s: %w", name, err)
+	}
+	mime := "application/octet-stream"
+	if strings.EqualFold(filepath.Ext(name), ".pdf") {
+		mime = "application/pdf"
+	}
+	return AttachmentContent{
+		Name: name,
+		Mime: mime,
+		Size: int64(len(content)),
+		Data: base64.StdEncoding.EncodeToString([]byte(content)),
+	}, nil
+}
+
 // readGeneratedDocument resolves one generated document's bytes through the
 // jailed workspace reader, newest home first: the calling session's
 // sessions/<id>/artifacts/ (only when sessionID is a minted session id — a

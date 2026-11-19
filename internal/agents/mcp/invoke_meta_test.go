@@ -68,7 +68,7 @@ func newInvokeManager(t *testing.T, cli *recordingClient) (*MCPManager, Ref) {
 	)
 	t.Cleanup(m.Close)
 	m.mu.Lock()
-	m.entries[key{SystemServerID}] = &cacheEntry{
+	m.entries[key{serverID: SystemServerID}] = &cacheEntry{
 		conn:   &connection{client: cli},
 		status: StatusConnected,
 	}
@@ -128,7 +128,7 @@ func TestManagerInvokeSurfacesErrors(t *testing.T) {
 	t.Run("no ready connection", func(t *testing.T) {
 		m, ref := newInvokeManager(t, &recordingClient{})
 		m.mu.Lock()
-		m.entries[key{SystemServerID}] = &cacheEntry{err: errors.New("starting")}
+		m.entries[key{serverID: SystemServerID}] = &cacheEntry{err: errors.New("starting")}
 		m.mu.Unlock()
 		_, err := m.Invoke(context.Background(), ref, "screenshot", `{}`, nil)
 		require.ErrorContains(t, err, "not ready")

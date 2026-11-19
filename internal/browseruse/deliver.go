@@ -75,7 +75,11 @@ func (b *browserTools) handleDeliverSecret(ctx context.Context, req mcp.CallTool
 		return errResult(errors.New(inertRefusal)), nil
 	}
 
-	res, err := b.withSessionInternal(ctx, entry.Profile, func(actx context.Context, s *profileSession) (any, error) {
+	// The entry carries the sessions key the prepare call resolved under;
+	// machine-backed sessions key by their CDP URL, so the rebuild restores
+	// the attach path (add-machine-sandbox task 2.4) — an unbound key rides
+	// the named-profile path unchanged.
+	res, err := b.withSessionInternal(ctx, resolutionForSessionKey(entry.Profile), func(actx context.Context, s *profileSession) (any, error) {
 		return s.deliverSecret(actx, entry.Secret, args.RequestID, args.Value, args.Identifier)
 	})
 	return renderResult(res, err)

@@ -117,9 +117,7 @@ describe("components/ui/ThemeCycleButton", () => {
     stubLocalStorage({ [THEME_STORAGE_KEY]: "light" });
     await storePreference("light");
 
-    const { getByTestId, unmount } = await renderUI(
-      <ThemeCycleButton variant="icon" />
-    );
+    const { getByTestId, unmount } = await renderUI(<ThemeCycleButton />);
 
     const btn = getByTestId("theme-cycle");
 
@@ -167,9 +165,7 @@ describe("components/ui/ThemeCycleButton", () => {
     stubLocalStorage({ [THEME_STORAGE_KEY]: "dark" });
     await storePreference("dark");
 
-    const { getByTestId, unmount } = await renderUI(
-      <ThemeCycleButton variant="icon" />
-    );
+    const { getByTestId, unmount } = await renderUI(<ThemeCycleButton />);
 
     const btn = getByTestId("theme-cycle");
 
@@ -188,9 +184,7 @@ describe("components/ui/ThemeCycleButton", () => {
     osDark = true;
     await storePreference("system");
 
-    const { getByTestId, unmount } = await renderUI(
-      <ThemeCycleButton variant="icon" />
-    );
+    const { getByTestId, unmount } = await renderUI(<ThemeCycleButton />);
 
     const btn = getByTestId("theme-cycle");
 
@@ -217,7 +211,7 @@ describe("components/ui/ThemeCycleButton", () => {
     await storePreference("light");
 
     const { getByTestId, getByRole, queryByRole, unmount } = await renderUI(
-      <ThemeCycleButton variant="icon" />
+      <ThemeCycleButton />
     );
 
     const btn = getByTestId("theme-cycle");
@@ -240,38 +234,23 @@ describe("components/ui/ThemeCycleButton", () => {
     vi.useRealTimers();
   });
 
-  it("rail-expanded renders the visible label row and disables the tooltip", async () => {
+  // compact-nav-rail design D1: the labeled rail row variant is retired —
+  // the control is the compact icon button everywhere, contract text on the
+  // aria-label + tooltip pair.
+  it("renders the compact icon control with no visible label", async () => {
     stubLocalStorage({ [THEME_STORAGE_KEY]: "dark" });
     await storePreference("dark");
 
-    const { getByTestId, getByText, queryByRole, unmount } = await renderUI(
-      <ThemeCycleButton
-        variant="rail"
-        expanded
-        testId="rail-theme"
-        odId="rail-theme"
-      />
-    );
+    const { getByTestId, unmount } = await renderUI(<ThemeCycleButton />);
 
-    const btn = getByTestId("rail-theme");
+    const btn = getByTestId("theme-cycle");
 
-    // Visible label row (Settings-row shape — full SideRow parity: same
-    // width, padding, and idle color as the row below it), tooltip suppressed
-    expect(getByText("Theme: dark")).not.toBeNull();
-    expect(btn.className).toContain("w-full");
-    expect(btn.className).toContain("px-2.5");
-    expect(btn.className).toContain("text-fg2");
-    expect(btn.className).toContain("text-left");
-
-    vi.useFakeTimers();
-    await act(async () => {
-      hover(btn);
-      vi.advanceTimersByTime(400);
-    });
-    expect(queryByRole("tooltip")).toBeNull();
-    vi.useRealTimers();
-
-    // aria-label still carries the full contract even when the tooltip is off
+    // Icon-only geometry (36px box) — no labeled row, no visible contract
+    // text anywhere in the control.
+    expect(btn.className).toContain("h-9");
+    expect(btn.className).toContain("w-9");
+    expect(btn.className).toContain("rounded-md");
+    expect(btn.textContent).toBe("");
     expect(btn.getAttribute("aria-label")).toBe(
       "Theme: dark (click for system)"
     );

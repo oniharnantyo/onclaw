@@ -1,23 +1,33 @@
 /**
- * Chat header (task 6.3, spec chat-view "Chat header"): the bar above the
- * transcript — deliberately quiet, just the conversation's title (the active
+ * The speaking header (refine-main-chat-surface task 1.2, spec chat-view
+ * "Speaking header"): the bar above the transcript carries the conversation's
+ * identity — the agent's avatar beside the conversation's title (the active
  * session's, with the sessions rail's "Untitled session" convention; the
  * agent's name only before any session exists; the open group's title, or
- * its name when untitled — add-agent-groups design D9). Turn lifecycle lives
- * elsewhere: the sessions rail carries the per-session running dots and the
- * transcript surfaces approvals, so the header repeats none of it. The
- * group's settings entry lives in the right sidebar's group island (round 6),
- * and the far right hosts the right sidebar's toggle — the sidebar hides
- * entirely when minimized, so the header is its only affordance. Round 8:
- * with a group open the header also carries the member roster as a stacked
- * avatar row (GroupAvatarStack) — at-a-glance membership, with a green ring
- * on members whose task is currently running. Plain flow layout — nothing overlays the transcript, so
- * the header cannot intercept its clicks. At lg+ the content island runs
- * full height, so the header carries the titlebar band as top padding: the
- * window's first 25px is the native invisible titlebar (main.go) whose
- * clicks are consumed as window drags — pt-6 keeps the interactive toggle
- * 7px below it, and the header stays slim above the transcript. All colors
- * ride the ported tokens, so both themes re-skin without a re-render.
+ * its name when untitled — add-agent-groups design D9) — and a live status
+ * word derived from the store's ONE turn-phase derivation (design D1,
+ * `activeTurnPhase`): `working…` while a turn is in flight, `waiting for
+ * you` while the turn is parked on a pending approval, and NO word when
+ * idle. The word maps the same phase the roster's presence words read, so
+ * the header and the rail cannot disagree. The running word's pulse (the
+ * kit StatusDot's od-live primitive) flattens under reduced motion via
+ * useReducedMotion — the warn dot of a parked turn never pulses (the turn
+ * is paused on the user, not progressing). No configuration affordances —
+ * model and effort live in the composer's pill — and the far right hosts
+ * the right sidebar's toggle: the sidebar hides entirely when minimized, so
+ * the header is its only affordance. With a group open the header still
+ * carries the member roster as a stacked avatar row (GroupAvatarStack,
+ * round 8), green-ringing members whose task is currently running.
+ *
+ * Drag carriers: the header is the chat column's slice of the invisible
+ * titlebar band (styles.css title-bar drag) — pt-6 keeps the interactive
+ * toggle below the native 25px band (main.go), and the title re-opts into
+ * dragging via the carrier's `> h1` rule, so the title element must stay a
+ * DIRECT child of the carrier (no wrapper between them). The avatar and the
+ * status word are plain children and never drag handles. Plain flow layout
+ * — nothing overlays the transcript, so the header cannot intercept its
+ * clicks. All colors ride the ported tokens, so both themes re-skin without
+ * a re-render.
  */
 import type { ReactElement } from "react";
 import { PanelRightClose, PanelRightOpen } from "lucide-react";
@@ -29,10 +39,17 @@ import type {
   AgentGroupTask,
   Session,
 } from "../../../../bindings/github.com/oniharnantyo/buddies/internal/store/models";
-import { IconButton } from "../../../components";
+import { AgentAvatar, IconButton } from "../../../components";
+import { StatusDot } from "../../../components/ui/StatusDot";
+import { usePanelStore, type PanelStoreState } from "../../panel/store";
 import { GroupAvatarStack } from "../../groups/GroupAvatarStack";
-import { useChatStore } from "../store";
+import {
+  activeTurnPhase,
+  useChatStore,
+  type ExtendedChatStore,
+} from "../store";
 import type { ChatStore } from "../types";
+import { useReducedMotion } from "../tools/useReducedMotion";
 
 export function ChatHeader(): ReactElement {
   const agents = useChatStore((s: ChatStore) => s.agents);
@@ -43,8 +60,14 @@ export function ChatHeader(): ReactElement {
   const activeAgentID = useChatStore((s: ChatStore) => s.activeAgentID);
   const activeSessionID = useChatStore((s: ChatStore) => s.activeSessionID);
   const activeGroupID = useChatStore((s: ChatStore) => s.activeGroupID);
-  const sidebarCollapsed = useChatStore((s: ChatStore) => s.sidebarCollapsed);
-  const toggleSidebar = useChatStore((s: ChatStore) => s.toggleSidebar);
+  // Collapse lives in the panel kit's store now (add-panel-host D5): the
+  // toggle stays the bar's only affordance, but the flag is host view
+  // state, and the store's open() auto-restores a collapsed bar.
+  const collapsed = usePanelStore((s: PanelStoreState) => s.collapsed);
+  const setCollapsed = usePanelStore((s: PanelStoreState) => s.setCollapsed);
+  // The word's pulse reads the OS motion preference live (useReducedMotion
+  // precedent); jsdom and motionless hosts read as motion allowed.
+  const reducedMotion = useReducedMotion();
 
   const agent = agents.find((a: Agent) => a.ID === activeAgentID) ?? null;
 
@@ -83,36 +106,66 @@ export function ChatHeader(): ReactElement {
       ? session.Title || "Untitled session"
       : (agent?.Name ?? "");
 
+  // The speaking word (design D1): the ONE derivation, straight from the
+  // store — nothing derived locally. The selector returns a primitive, so
+  // streaming churn rewrites the entries and re-derives the same phase
+  // without a re-render; only a phase flip repaints the word.
+  const phase = useChatStore((s: ExtendedChatStore) => activeTurnPhase(s));
+
   return (
     <div
       // Title-bar carrier (styles.css title-bar drag): the pt-6 padding
       // holds the chat column's slice of the invisible-titlebar band, and
-      // the session title stays a drag target via the > h1 rule.
+      // the session title stays a drag target via the > h1 rule — the h1
+      // must remain a direct child of this element.
       className="titlebar-drag flex shrink-0 items-center gap-2 border-b border-line bg-surface px-3 py-1.5 lg:pt-6"
       data-testid="chat-header"
     >
+      {agent !== null && (
+        <span className="flex shrink-0" data-testid="chat-header-avatar">
+          <AgentAvatar id={agent.ID} avatar={agent.Avatar} size={20} />
+        </span>
+      )}
       <h1
         className="min-w-0 truncate font-display text-[13px] font-semibold text-fg"
         data-testid="chat-header-session-title"
       >
-        {title}
+        {/* The task's new-convention handle rides the text itself; the legacy
+            chat-header-session-title stays on the h1 (the pinned
+            ChatHeaderGroups suite queries it, and the h1 keeps its drag
+            carrier role) — one text, two handles. */}
+        <span data-testid="chat-header-title">{title}</span>
       </h1>
+      {phase !== "idle" && (
+        <span
+          className="flex shrink-0 items-center gap-1.5 text-[11px] text-muted"
+          data-testid="chat-header-status"
+        >
+          {/* Working: the dot pulses while motion is allowed; waiting: the
+              warn dot sits still — the turn is paused on the user. */}
+          <StatusDot
+            status={phase === "working" ? "running" : "warn"}
+            live={phase === "working" && !reducedMotion}
+          />
+          <span>{phase === "working" ? "working…" : "waiting for you"}</span>
+        </span>
+      )}
       {group !== null && roster.length > 0 && (
         <GroupAvatarStack roster={roster} runningIDs={runningIDs} />
       )}
       <div className="ms-auto flex items-center gap-2">
         <IconButton
-          label={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+          label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
           size="sm"
           testId="btn-toggle-sidebar"
           icon={
-            sidebarCollapsed ? (
+            collapsed ? (
               <PanelRightOpen aria-hidden="true" className="size-4" />
             ) : (
               <PanelRightClose aria-hidden="true" className="size-4" />
             )
           }
-          onClick={toggleSidebar}
+          onClick={(): void => setCollapsed(!collapsed)}
         />
       </div>
     </div>

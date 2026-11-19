@@ -1,10 +1,11 @@
 /**
  * Session rail groups section tests (add-agent-groups task 5.1, design D9):
- * the groups section renders beside the agent session groups with the same
- * row grammar — the group's title-or-name, a busy dot while a member turn is
- * in flight, and the active row highlighted — and a row click swaps the
- * conversation surface through the store's openGroup. With no groups the
- * section stays hidden.
+ * the groups section renders beside the agent roster rows under its own
+ * Groups header with the same row grammar — the group's title-or-name as
+ * visible row text, a busy dot on the row while a member turn is in flight,
+ * and the active row highlighted — and a row click swaps the conversation
+ * surface through the store's openGroup. With no groups the rows stay
+ * hidden (the label and its create-group "+" remain).
  */
 import { act } from "react";
 import { fireEvent, screen } from "@testing-library/dom";
@@ -92,19 +93,28 @@ beforeEach(() => {
 });
 
 describe("the rail's groups section (add-agent-groups design D9)", () => {
-  it("lists the groups beside the agent session groups with the title-or-name voice", async () => {
+  it("lists the groups as named rows with the title-or-name voice as row text", async () => {
     await renderRail();
 
     expect(screen.getByTestId("group-list")).not.toBeNull();
+    expect(screen.getByText("Groups")).not.toBeNull();
+
+    // SAFETY: the group renders one SideRow with the od-id seam by
+    // contract; the named row carries the title-or-name as its label.
+    const row = document.querySelector<HTMLElement>(
+      '[data-od-id="chat-group-g1"]'
+    );
+
+    expect(row).not.toBeNull();
     // The section's rows read the group's Title, falling back to Name.
-    expect(screen.getByText("Research")).not.toBeNull();
+    expect(row!.textContent).toContain("Research");
   });
 
   it("clicking a group row opens that group's conversation", async () => {
     await renderRail();
 
-    // The rows ride the kit SideRow's data-od-id seam (the rail suites'
-    // handle convention).
+    // The rows ride the data-od-id seam (the rail suites' handle
+    // convention).
     // SAFETY: querySelector returns the closest element node or null; the
     // null assertion above establishes the row before the click.
     const row = document.querySelector<HTMLElement>(
@@ -138,17 +148,24 @@ describe("the rail's groups section (add-agent-groups design D9)", () => {
     expect(screen.queryByTestId("group-busy-g1")).toBeNull();
   });
 
-  it("falls back to the name when the group carries no title", async () => {
+  it("falls back to the name as row text when the group carries no title", async () => {
     useChatStore.setState({
       groups: [groupRow({ Title: "" })],
     });
 
     await renderRail();
 
-    expect(screen.getByText("research")).not.toBeNull();
+    // SAFETY: the group renders one SideRow with the od-id seam by
+    // contract.
+    const row = document.querySelector<HTMLElement>(
+      '[data-od-id="chat-group-g1"]'
+    );
+
+    expect(row).not.toBeNull();
+    expect(row!.textContent).toContain("research");
   });
 
-  it("hides the section entirely when no groups exist", async () => {
+  it("hides the group rows when no groups exist", async () => {
     useChatStore.setState({ groups: [] });
 
     await renderRail();

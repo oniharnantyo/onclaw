@@ -90,7 +90,14 @@ function makeClient(): Client {
   // time; the client surface is called on user actions these cases never
   // drive, so the bare stub rides the shared bridge under the named Client
   // contract.
-  return mockedSurface<Client, object>({});
+  return mockedSurface<Client, object>({
+    // The takeover availability store registers its gateway-presence
+    // subscription at import time (add-client-takeover task 4.1) whenever
+    // this suite pulls in the thread's takeover card.
+    events: {
+      onClientPresence: vi.fn((): (() => void) => () => undefined),
+    },
+  });
 }
 
 vi.mock("../../../lib/client", () => ({ client: makeClient() }));

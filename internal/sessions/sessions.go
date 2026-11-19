@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/oniharnantyo/buddies/internal/store"
 )
@@ -29,12 +30,22 @@ func (s *service) Session(ctx context.Context, id string) (Session, error) {
 	return *session, nil
 }
 
+// SessionsByAgent returns the agent's live (non-archived) sessions, most
+// recent activity first — the chat surface's read (adopt-single-thread-per-
+// agent task 1.3). Archived rows are filtered here: the store primitive
+// returns every row, the service carries the live-only policy.
 func (s *service) SessionsByAgent(ctx context.Context, agentID string) ([]Session, error) {
 	sessions, err := s.store.Sessions().ListByAgent(ctx, agentID)
 	if err != nil {
 		return nil, fmt.Errorf("list sessions: %w", err)
 	}
-	return sessions, nil
+	live := make([]Session, 0, len(sessions))
+	for _, session := range sessions {
+		if session.ArchivedAt.IsZero() {
+			live = append(live, session)
+		}
+	}
+	return live, nil
 }
 
 func (s *service) AllSessions(ctx context.Context) ([]Session, error) {
@@ -43,6 +54,30 @@ func (s *service) AllSessions(ctx context.Context) ([]Session, error) {
 		return nil, fmt.Errorf("list sessions: %w", err)
 	}
 	return sessions, nil
+}
+
+// LiveSession returns the agent's live (non-archived) session — the most
+// recently active one when several exist — or (zero, false, nil) when the
+// agent has none. See the Service interface for the full contract.
+func (s *service) LiveSession(ctx context.Context, agentID string) (Session, bool, error) {
+	session, err := s.store.Sessions().LiveByAgent(ctx, agentID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return Session{}, false, nil
+		}
+		return Session{}, false, fmt.Errorf("live session: %w", err)
+	}
+	return *session, true, nil
+}
+
+// Archive marks the session archived (adopt-single-thread-per-agent design
+// D1); the store stamps the archived-at instant. See the Service interface
+// for the full contract.
+func (s *service) Archive(ctx context.Context, id string) error {
+	if err := s.store.Sessions().Archive(ctx, id, time.Time{}); err != nil {
+		return fmt.Errorf("archive session: %w", err)
+	}
+	return nil
 }
 
 func (s *service) SetTitle(ctx context.Context, id, title string) error {

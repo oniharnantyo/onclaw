@@ -10,6 +10,7 @@ import type { ReactElement } from "react";
 import { File as FileIcon } from "lucide-react";
 
 import { cn } from "../../../../lib/cn";
+import { usePanelStore, type PanelStoreState } from "../../../panel/store";
 import { toWorkspaceRel } from "../../toolPaths";
 import { useChatStore } from "../../store";
 import type { ChatStore } from "../../types";
@@ -30,12 +31,14 @@ export interface FileChipProps {
  */
 export function useOpenWorkspacePath(): (path: string) => void {
   const activeAgentID = useChatStore((s: ChatStore) => s.activeAgentID);
-  const openPanelTab = useChatStore((s: ChatStore) => s.openPanelTab);
+  // The tab state lives in the panel kit's store now (add-panel-host D3):
+  // open() dedups by identity, raises, and un-collapses the host.
+  const openTab = usePanelStore((s: PanelStoreState) => s.open);
 
   return (path: string): void => {
     if (activeAgentID === null) return;
 
-    openPanelTab(workspaceFileTab(activeAgentID, toWorkspaceRel(path)));
+    openTab(workspaceFileTab(activeAgentID, toWorkspaceRel(path)));
   };
 }
 

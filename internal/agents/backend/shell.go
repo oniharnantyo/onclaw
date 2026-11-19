@@ -37,6 +37,12 @@ type JailedShell struct {
 	outputCap int
 	mount     *mountBinding
 	gate      *approvalGate
+	// displayEnv is the sandbox's display environment appended to the
+	// scrubbed child env (add-sandbox-seam task 2.3): the per-agent
+	// DISPLAY=... entries on a display-sandbox resolution, so agent-launched
+	// programs run against the agent's own screen. Empty on host-sandbox
+	// resolutions — the scrubbed env is byte-identical to before.
+	displayEnv []string
 }
 
 // ShellOption configures a JailedShell at construction.
@@ -47,6 +53,14 @@ type ShellOption func(*JailedShell)
 // (spec chat-approvals) instead of executing.
 func WithApprovalGate(ledger ApprovalLedger) ShellOption {
 	return func(s *JailedShell) { s.gate = &approvalGate{ledger: ledger} }
+}
+
+// WithDisplayEnv appends the given sandbox display entries to every command's
+// scrubbed environment (add-sandbox-seam task 2.3): only agents whose sandbox
+// resolution carries a display get one, and the entries ride the
+// built-from-scratch env contract — nothing is inherited from the parent.
+func WithDisplayEnv(env []string) ShellOption {
+	return func(s *JailedShell) { s.displayEnv = append([]string(nil), env...) }
 }
 
 // mountBinding rewrites the model-facing mount prefix (DefaultMountPoint,
@@ -208,7 +222,11 @@ func (s *JailedShell) exec(ctx context.Context, req *einofs.ExecuteRequest) (*ei
 
 	cmd := exec.CommandContext(runCtx, s.shellPath, "-c", req.Command)
 	cmd.Dir = s.agentDir
-	cmd.Env = scrubbedEnv()
+	// The display entries ride the same built-from-scratch env as the scrub
+	// (add-sandbox-seam task 2.3): appended after it, so a resolution-carried
+	// DISPLAY reaches agent-launched programs without opening any inherited
+	// variable.
+	cmd.Env = append(scrubbedEnv(), s.displayEnv...)
 
 	var out bytes.Buffer
 	cmd.Stdout = &out

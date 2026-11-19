@@ -55,8 +55,53 @@ func newBrowserMCPCommand() *cli.Command {
 				Usage: "Permit navigating private and local network addresses.",
 				Value: false,
 			},
+			&cli.BoolFlag{
+				Name: "takeover",
+				Usage: "Register the display-bound takeover tools (request_takeover and the " +
+					"parent's __request_takeover / __begin_takeover channel). Defaults to true so a " +
+					"manual/dev spawn keeps the full surface; the production parent always passes " +
+					"the flag explicitly, resolved from the host capability set (design D8: every " +
+					"flag set explicitly at every spawn).",
+				Value: true,
+			},
+			&cli.BoolFlag{
+				Name: "takeover-via-client",
+				Usage: "Enable the takeover client resolution (add-client-takeover): __begin_takeover " +
+					"accepts mode=client (hold without the headed relaunch) and the " +
+					"__client_takeover_deliver jar channel registers. The production parent passes " +
+					"the flag explicitly, resolved from the connected client's presence.",
+				Value: false,
+			},
+			&cli.BoolFlag{
+				Name: "takeover-stream",
+				Usage: "Select the streamed takeover resolution (add-remote-takeover-viewer, design D5): " +
+					"__begin_takeover streams the held session to the takeover card instead of relaunching " +
+					"it headed, and the child serves the takeover-stream relay socket the host's lane " +
+					"adapter dials. The production parent passes the flag explicitly, resolved from the " +
+					"host capability set (takeover-remote).",
+				Value: false,
+			},
 		},
 		Action: runBrowserMCP,
+	}
+}
+
+// browserUseChildConfig maps the child command's parsed flags onto the
+// server config snapshot (the parse half of the spawn-flag round trip: the
+// parent's SystemServerConfig → systemBrowserUseRef argv → these flags →
+// this Config; add-remote-takeover-viewer's plumbing rides the same lane as
+// every other spawn flag, design D8).
+func browserUseChildConfig(cmd *cli.Command) browseruse.Config {
+	return browseruse.Config{
+		BrowserDir:           cmd.String("browser-dir"),
+		DefaultProfile:       cmd.String("default-profile"),
+		Headless:             cmd.Bool("headless"),
+		IdleTimeoutSeconds:   cmd.Int("idle-timeout"),
+		ActionTimeoutSeconds: cmd.Int("action-timeout"),
+		AllowPrivate:         cmd.Bool("allow-private"),
+		TakeoverAvailable:    cmd.Bool("takeover"),
+		TakeoverViaClient:    cmd.Bool("takeover-via-client"),
+		StreamSelected:       cmd.Bool("takeover-stream"),
 	}
 }
 
@@ -64,14 +109,7 @@ func newBrowserMCPCommand() *cli.Command {
 // SIGINT/SIGTERM, then shuts every live profile browser down (cookie jar
 // export, Chromium exit) and releases the single-owner lock.
 func runBrowserMCP(ctx context.Context, cmd *cli.Command) error {
-	cfg := browseruse.Config{
-		BrowserDir:           cmd.String("browser-dir"),
-		DefaultProfile:       cmd.String("default-profile"),
-		Headless:             cmd.Bool("headless"),
-		IdleTimeoutSeconds:   cmd.Int("idle-timeout"),
-		ActionTimeoutSeconds: cmd.Int("action-timeout"),
-		AllowPrivate:         cmd.Bool("allow-private"),
-	}
+	cfg := browserUseChildConfig(cmd)
 	if cfg.BrowserDir == "" {
 		return errors.New("browser-mcp: --browser-dir is required")
 	}
@@ -94,6 +132,11 @@ func runBrowserMCP(ctx context.Context, cmd *cli.Command) error {
 	// graceful teardown.
 	listenErr := stdio.Listen(ctx, os.Stdin, os.Stdout)
 	shutdownErr := browseruse.ShutdownAllProfiles()
+	// The relay socket is the child's last word on the takeover path
+	// (add-remote-takeover-viewer): the listener stops, every attached
+	// connection drops, and the socket file is removed so the path never
+	// outlives the process that owns the browser dir lock.
+	browseruse.CloseStreamRelay()
 	if err := releaseLock(); err != nil {
 		if shutdownErr == nil {
 			shutdownErr = err

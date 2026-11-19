@@ -81,6 +81,7 @@ export default function WebhooksSection(): ReactElement {
   const [endpoints, setEndpoints] = useState<WebhookEndpointView[] | null>(
     null
   );
+
   const [listener, setListener] = useState<WebhookListenerView | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
 
@@ -99,11 +100,14 @@ export default function WebhooksSection(): ReactElement {
 
   const [wizardOpen, setWizardOpen] = useState(false);
   const [editing, setEditing] = useState<WebhookEndpointView | null>(null);
+
   const [deliveriesFor, setDeliveriesFor] =
     useState<WebhookEndpointView | null>(null);
+
   const [deleteTarget, setDeleteTarget] = useState<WebhookEndpointView | null>(
     null
   );
+
   const [testState, setTestState] = useState<TestState | null>(null);
   const [togglingID, setTogglingID] = useState<string | null>(null);
 
@@ -362,6 +366,7 @@ export default function WebhooksSection(): ReactElement {
           <SettingsList testId="webhook-endpoints">
             {endpoints.map((view: WebhookEndpointView) => {
               const tone = outcomeTone(view.lastOutcome);
+
               const test =
                 testState !== null && testState.endpointID === view.id
                   ? testState

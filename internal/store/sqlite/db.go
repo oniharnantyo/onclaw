@@ -56,6 +56,7 @@ type Store struct {
 	vault     *vaultItemStore
 	notifs    *notificationSettingsStore
 	webhooks  *webhookStore
+	devices   *deviceStore
 }
 
 // Open connects to (creating if necessary) the SQLite database at path,
@@ -162,6 +163,7 @@ func newStore(db *sql.DB, dataDir string) *Store {
 	s.vault = &vaultItemStore{db}
 	s.notifs = &notificationSettingsStore{db}
 	s.webhooks = &webhookStore{db}
+	s.devices = &deviceStore{db}
 	return s
 }
 
@@ -191,6 +193,7 @@ func (s *Store) Groups() store.AgentGroupStore                         { return 
 func (s *Store) VaultItems() store.VaultItemStore                      { return s.vault }
 func (s *Store) NotificationSettings() store.NotificationSettingsStore { return s.notifs }
 func (s *Store) Webhooks() store.WebhookStore                          { return s.webhooks }
+func (s *Store) Devices() store.DeviceStore                            { return s.devices }
 
 func (s *Store) Create(ctx context.Context, model *store.ProviderModel) error {
 	return s.models.Create(ctx, model)

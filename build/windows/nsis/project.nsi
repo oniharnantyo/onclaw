@@ -98,7 +98,18 @@ Section
 
     !insertmacro wails.associateFiles
     !insertmacro wails.associateCustomProtocols
-    
+
+    # Register the buddies:// URL scheme (deep-link intake, add-server-switcher
+    # D4/D7). The generated wails.associateCustomProtocols body is empty, and
+    # wails_tools.nsh is overwritten on every build, so the registration lives
+    # here. SHELL_CONTEXT follows the install scope set by wails.setShellContext
+    # — HKCU for per-user installs, HKLM for machine installs — the same hive
+    # rule the uninstaller key uses below.
+    WriteRegStr SHELL_CONTEXT "Software\Classes\buddies" "" "URL:buddies protocol"
+    WriteRegStr SHELL_CONTEXT "Software\Classes\buddies" "URL Protocol" ""
+    WriteRegStr SHELL_CONTEXT "Software\Classes\buddies\DefaultIcon" "" "$INSTDIR\${PRODUCT_EXECUTABLE}"
+    WriteRegStr SHELL_CONTEXT "Software\Classes\buddies\shell\open\command" "" `"$INSTDIR\${PRODUCT_EXECUTABLE}" "%1"`
+
     !insertmacro wails.writeUninstaller
 SectionEnd
 
@@ -114,6 +125,8 @@ Section "uninstall"
 
     !insertmacro wails.unassociateFiles
     !insertmacro wails.unassociateCustomProtocols
+
+    DeleteRegKey SHELL_CONTEXT "Software\Classes\buddies"
 
     !insertmacro wails.deleteUninstaller
 SectionEnd

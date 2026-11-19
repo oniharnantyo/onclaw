@@ -2,14 +2,23 @@
  * Chat store tests (tasks 2.1, 3.3): the session-override surface —
  * hydration from the session row, persist-on-pick through
  * SetSessionOverrides (with the D2 effort-compat drop and the D9 sticky
- * default), seed-on-create for new sessions — and the cancellation terminal:
- * a turn_cancelled event finalizes streaming entries keeping their partial
- * text, returns the store to idle, and drains the queue.
+ * default), seed-on-mint for the send path's session-less mint — and the
+ * cancellation terminal: a turn_cancelled event finalizes streaming entries
+ * keeping their partial text, returns the store to idle, and drains the
+ * queue. The /new archive flow (adopt-single-thread-per-agent D4/D5) and the
+ * live-thread selection semantics (D3) have their own suites below.
  */
-import { act } from "react";
+import { act, createElement } from "react";
 import { mockedSurface } from "./mockedSurface";
-import { waitFor } from "@testing-library/dom";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { screen, waitFor } from "@testing-library/dom";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vite-plus/test";
 
 import {
   Kind,
@@ -27,12 +36,20 @@ import type {
 import type { TurnsChangedEvent } from "../../../lib/events";
 import type { Client } from "../../../lib/client";
 import {
+  activeTurnPhase,
   connectRunningSessions,
   STREAM_BEACON_INTERVAL_MS,
   STREAM_STALENESS_MS,
+  turnPhaseOf,
   useChatStore,
 } from "../store";
-import type { Entry, PanelTab, PickerSkill } from "../types";
+import { applyEvent } from "../entries";
+import { SessionRail } from "../components/SessionRail";
+import { renderUI } from "./test-utils";
+import { usePanelStore } from "../../panel/store";
+import type { PanelTab, PanelTabInput } from "../../panel/types";
+import { buddyTab } from "../components/buddy/BuddyPanel";
+import type { Entry, PickerSkill } from "../types";
 
 const agents: Agent[] = [
   {
@@ -113,6 +130,8 @@ function row(id: string, model: string = "", effort: string = ""): Session {
     Effort: effort,
     CreatedAt: "2026-01-01T00:00:00Z",
     LastActivityAt: "2026-01-01T00:00:00Z",
+    ArchivedAt: "0001-01-01T00:00:00Z",
+    Preview: "",
   };
 }
 
@@ -141,7 +160,9 @@ type MockedClient = Client & {
     sessions: MockFn;
     allSessions: MockFn;
     runningSessions: MockFn;
+    parkedSessions: MockFn;
     createSession: MockFn;
+    archiveSession: MockFn;
     send: MockFn;
     subscribe: MockFn;
     unsubscribe: MockFn;
@@ -180,7 +201,9 @@ function makeClient(): MockedClient {
       ),
       allSessions: vi.fn(async (): Promise<Session[]> => sessions),
       runningSessions: vi.fn(async (): Promise<string[]> => []),
+      parkedSessions: vi.fn(async (): Promise<string[]> => []),
       createSession: vi.fn(),
+      archiveSession: vi.fn(),
       send: vi.fn(async () => {
         turnSeq += 1;
 
@@ -275,10 +298,8 @@ function resetStore(): void {
     activeTurnID: null,
     finishedTurnIDs: new Set<string>(),
     queue: [],
-    sidebarCollapsed: false,
-    panelTabs: [],
-    activePanelTabID: null,
     runningSessions: new Set<string>(),
+    parkedSessions: new Set<string>(),
     lastTurnOutcome: null,
   });
 }
@@ -293,6 +314,14 @@ beforeEach(() => {
   turnSeq = 0;
   workspaceSkills = [];
   resetStore();
+  // The panel kit's store outlives a test like the chat store does (its tab
+  // reducers are exercised below); reset the state they render from.
+  usePanelStore.setState({
+    tabs: [],
+    activeID: null,
+    collapsed: false,
+    scopeKey: null,
+  });
 });
 
 describe("chat store overrides (task 2.1)", () => {
@@ -391,19 +420,57 @@ describe("chat store overrides (task 2.1)", () => {
     );
   });
 
-  it("seeds a new session from the sticky per-agent default (design D9)", async () => {
+  it("the first send on a session-less agent mints through createSession and proceeds", async () => {
+    // The send path is the session-less state's ONLY minter (adopt-single-
+    // thread-per-agent design D3): selection never creates, and /new
+    // archives instead of minting.
+    mockedClient.chat.createSession.mockResolvedValue(row("s-new"));
+    // The opened row comes back through selectAgent's all-agents refetch.
+    mockedClient.chat.allSessions.mockResolvedValueOnce([
+      row("s-new"),
+      ...sessions,
+    ]);
+
+    await useChatStore.getState().send("hello");
+
+    expect(mockedClient.chat.createSession).toHaveBeenCalledWith("a1");
+    // The minted thread opened, and the message went to it.
+    expect(useChatStore.getState().activeSessionID).toBe("s-new");
+    expect(mockedClient.chat.send).toHaveBeenCalledWith("s-new", "hello");
+    expect(useChatStore.getState().activeTurnID).toBe("turn-1");
+  });
+
+  it("a mint that resolves the existing live thread joins it (race-safe mint-on-miss)", async () => {
+    // A telegram message or a scheduled fire minted the agent's thread
+    // first: createSession returns THAT thread and the desktop joins its
+    // conversation instead of minting a sibling.
+    mockedClient.chat.createSession.mockResolvedValue(row("s1"));
+
+    await useChatStore.getState().send("hello");
+
+    expect(mockedClient.chat.createSession).toHaveBeenCalledWith("a1");
+    expect(useChatStore.getState().activeSessionID).toBe("s1");
+    expect(mockedClient.chat.send).toHaveBeenCalledWith("s1", "hello");
+  });
+
+  it("the minted session seeds from the sticky per-agent default (design D9)", async () => {
     window.localStorage.setItem("buddies.chatDefaultModel.a1", "m-reasoning");
     window.localStorage.setItem("buddies.chatDefaultEffort.a1", "low");
     mockedClient.chat.createSession.mockResolvedValue(row("s-new"));
-    // The opened row comes back through selectAgent's all-agents refetch
-    // (design D6); the backend row carries the overrides that were just
-    // persisted onto it.
+    // The opened row comes back through selectAgent's all-agents refetch;
+    // the backend row carries the overrides that were just persisted onto
+    // it. The send's running-set flip fires the freshness refetch too
+    // (chat-session-previews design D3), so the same listing serves twice.
+    mockedClient.chat.allSessions.mockResolvedValueOnce([
+      { ...row("s-new"), Model: "m-reasoning", Effort: "low" },
+      ...sessions,
+    ]);
     mockedClient.chat.allSessions.mockResolvedValueOnce([
       { ...row("s-new"), Model: "m-reasoning", Effort: "low" },
       ...sessions,
     ]);
 
-    await useChatStore.getState().newSession();
+    await useChatStore.getState().send("hello");
 
     expect(mockedClient.chat.setSessionOverrides).toHaveBeenCalledWith(
       "s-new",
@@ -422,14 +489,20 @@ describe("chat store overrides (task 2.1)", () => {
     expect(useChatStore.getState().effortOverride).toBe("low");
   });
 
-  it("creates an unseeded session when no sticky default exists", async () => {
+  it("mints an unseeded session when no sticky default exists", async () => {
     mockedClient.chat.createSession.mockResolvedValue(row("s-new"));
+    // One listing for the mint path's refetch, one for the running-set
+    // flip's freshness refetch (chat-session-previews design D3).
+    mockedClient.chat.allSessions.mockResolvedValueOnce([
+      row("s-new"),
+      ...sessions,
+    ]);
     mockedClient.chat.allSessions.mockResolvedValueOnce([
       row("s-new"),
       ...sessions,
     ]);
 
-    await useChatStore.getState().newSession();
+    await useChatStore.getState().send("hello");
 
     expect(mockedClient.chat.setSessionOverrides).not.toHaveBeenCalled();
     expect(
@@ -438,44 +511,16 @@ describe("chat store overrides (task 2.1)", () => {
     ).toBe("");
   });
 
-  it("creates and opens a session for a non-active agent through selectAgent (design D6)", async () => {
-    const created = {
-      ...row("s-a2"),
-      AgentID: "a2",
-      LastActivityAt: "2026-02-01T00:00:00Z",
-    };
+  it("a failed mint records the store error and drops the send", async () => {
+    mockedClient.chat.createSession.mockRejectedValueOnce(
+      new Error("agent gone")
+    );
 
-    mockedClient.chat.createSession.mockResolvedValue(created);
-    mockedClient.chat.allSessions.mockResolvedValueOnce([created, ...sessions]);
+    await useChatStore.getState().send("hello");
 
-    await useChatStore.getState().newSession("a2");
-
-    expect(mockedClient.chat.createSession).toHaveBeenCalledWith("a2");
-    // The context swaps: the created session's agent becomes active and the
-    // session opens through the same selectAgent path as a rail click.
-    expect(useChatStore.getState().activeAgentID).toBe("a2");
-    expect(useChatStore.getState().activeSessionID).toBe("s-a2");
-  });
-
-  it("newChat opens the fresh-chat state without minting a session", async () => {
-    // The agent has sessions; + must not pick one and must not create one —
-    // the view clears and the send path mints the session on the first send.
-    // The windowing marker of the session just left must not survive: a
-    // stale oldestSeq offered "load earlier" on the session-less transcript.
-    useChatStore.setState({ oldestSeq: 41, loadingEarlier: false });
-
-    await useChatStore.getState().newChat();
-
-    expect(mockedClient.chat.createSession).not.toHaveBeenCalled();
+    expect(useChatStore.getState().error).toContain("agent gone");
     expect(useChatStore.getState().activeSessionID).toBeNull();
-    expect(useChatStore.getState().entries).toEqual([]);
-    // The windowing state restarts with the fresh chat (task 6.1).
-    expect(useChatStore.getState().oldestSeq).toBeNull();
-    expect(useChatStore.getState().loadingEarlier).toBe(false);
-    // The composer is immediately sendable: nothing in flight, nothing
-    // queued (the fresh-chat reset mirrors deleteSession's empty state).
-    expect(useChatStore.getState().busy).toBe(false);
-    expect(useChatStore.getState().queue).toEqual([]);
+    expect(mockedClient.chat.send).not.toHaveBeenCalled();
   });
 
   it("selectAgent with no sessions resets the windowing marker too", async () => {
@@ -594,6 +639,202 @@ describe("chat store overrides (task 2.1)", () => {
         { Name: "mine", Description: "Personal copy", Tier: "agent" },
       ])
     );
+  });
+});
+
+describe("live-thread selection (adopt-single-thread-per-agent design D3)", () => {
+  it("agent switch to an agent with a live thread loads that transcript", async () => {
+    // The listing is LIVE-ONLY: one row for a2 means exactly one live
+    // thread, and selecting the agent opens it.
+    const a2row = {
+      ...row("s-a2"),
+      AgentID: "a2",
+      LastActivityAt: "2026-02-01T00:00:00Z",
+    };
+
+    mockedClient.chat.allSessions.mockResolvedValueOnce([row("s1"), a2row]);
+
+    await useChatStore.getState().selectAgent("a2");
+
+    expect(mockedClient.chat.subscribe).toHaveBeenCalledWith(
+      "s-a2",
+      expect.any(Function)
+    );
+    expect(useChatStore.getState().activeAgentID).toBe("a2");
+    expect(useChatStore.getState().activeSessionID).toBe("s-a2");
+  });
+
+  it("agent switch to a session-less agent shows the empty state and never mints", async () => {
+    // Zero live rows for a2 (a brand-new or post-archive agent): the empty
+    // state is legitimate — and creation stays the send path's job.
+    mockedClient.chat.allSessions.mockResolvedValueOnce([row("s1"), row("s2")]);
+
+    await useChatStore.getState().selectAgent("a2");
+
+    expect(useChatStore.getState().activeSessionID).toBeNull();
+    expect(useChatStore.getState().entries).toEqual([]);
+    expect(useChatStore.getState().loadingSession).toBe(false);
+    expect(mockedClient.chat.createSession).not.toHaveBeenCalled();
+  });
+
+  it("a stale nav target naming a hidden session resolves the live thread", async () => {
+    // A chat target carrying a session id the live-only listing no longer
+    // holds (an archived row) falls through to the agent's live thread
+    // instead of opening a hidden session or the empty state.
+    await useChatStore.getState().selectAgent("a1", "s-archived");
+
+    expect(useChatStore.getState().activeSessionID).toBe("s1");
+    expect(mockedClient.chat.subscribe).toHaveBeenCalledWith(
+      "s1",
+      expect.any(Function)
+    );
+  });
+});
+
+describe("the /new archive flow (adopt-single-thread-per-agent design D4/D5)", () => {
+  it("archives the live thread and lands on the session-less empty state", async () => {
+    await useChatStore.getState().selectSession("s1");
+    // A stale windowing marker from the session just left must not survive
+    // the landing (the fresh-chat reset conventions).
+    useChatStore.setState({ oldestSeq: 41, loadingEarlier: false });
+    mockedClient.chat.archiveSession.mockResolvedValue({
+      flushed: true,
+      note: "tidied: the conversation was summarized before archiving",
+    });
+    // Post-archive the row is hidden from the live-only listing.
+    mockedClient.chat.allSessions.mockResolvedValueOnce([]);
+
+    await useChatStore.getState().newChat();
+
+    expect(mockedClient.chat.archiveSession).toHaveBeenCalledWith("a1");
+    // The /new flow never mints — creation stays the send path's job.
+    expect(mockedClient.chat.createSession).not.toHaveBeenCalled();
+    expect(useChatStore.getState().activeSessionID).toBeNull();
+    expect(useChatStore.getState().entries).toEqual([]);
+    // The windowing state restarts with the fresh chat (task 6.1).
+    expect(useChatStore.getState().oldestSeq).toBeNull();
+    expect(useChatStore.getState().loadingEarlier).toBe(false);
+    // The composer is immediately sendable: nothing in flight, nothing
+    // queued, and the archived row left the store's listing.
+    expect(useChatStore.getState().busy).toBe(false);
+    expect(useChatStore.getState().queue).toEqual([]);
+    expect(useChatStore.getState().sessions).toEqual([]);
+    // A flushed archive needs no announcement.
+    expect(useChatStore.getState().error).toBeNull();
+    // The archived thread's subscription died with its row (the keep-set
+    // teardown of the landing's refetch).
+    expect(mockedClient.chat.unsubscribe).toHaveBeenCalledWith("s1");
+  });
+
+  it("a skipped tidy flush surfaces its note over the fresh empty state", async () => {
+    await useChatStore.getState().selectSession("s1");
+    mockedClient.chat.archiveSession.mockResolvedValue({
+      flushed: false,
+      note: "archived without a tidy flush: nothing to summarize",
+    });
+    mockedClient.chat.allSessions.mockResolvedValueOnce([]);
+
+    await useChatStore.getState().newChat();
+
+    expect(useChatStore.getState().activeSessionID).toBeNull();
+    expect(useChatStore.getState().error).toBe(
+      "archived without a tidy flush: nothing to summarize"
+    );
+  });
+
+  it("the nothing-to-archive no-op lands empty and still surfaces the note", async () => {
+    // A brand-new agent (or a post-archive double fire): the backend's
+    // safe no-op resolves with its note, and the flow lands on the same
+    // session-less state without minting.
+    mockedClient.chat.archiveSession.mockResolvedValue({
+      flushed: false,
+      note: "nothing to archive",
+    });
+
+    await useChatStore.getState().newChat();
+
+    expect(useChatStore.getState().activeSessionID).toBeNull();
+    expect(useChatStore.getState().error).toBe("nothing to archive");
+    expect(mockedClient.chat.createSession).not.toHaveBeenCalled();
+  });
+
+  it("a busy refusal surfaces the reason and mutates nothing", async () => {
+    await useChatStore.getState().selectSession("s1");
+    useChatStore.setState({ oldestSeq: 41, loadingEarlier: false });
+    // The exact wrapped chain the ChatService rejects with
+    // (internal/services/chat.go wrapping the agents.ErrArchiveBusy
+    // sentinel).
+    mockedClient.chat.archiveSession.mockRejectedValueOnce(
+      new Error(
+        "archive session for agent a1: archive session: the live thread has a turn in flight"
+      )
+    );
+
+    const before = useChatStore.getState();
+
+    await useChatStore.getState().newChat();
+
+    // The refusal reason surfaces alone — the backend's plumbing prefix
+    // stripped, the sentinel sentence onward.
+    expect(useChatStore.getState().error).toBe(
+      "the live thread has a turn in flight"
+    );
+    // NOTHING moved: the live thread stays open exactly as viewed.
+    const after = useChatStore.getState();
+
+    expect(after.activeSessionID).toBe("s1");
+    expect(after.activeAgentID).toBe(before.activeAgentID);
+    expect(after.sessions).toBe(before.sessions);
+    expect(after.entries).toBe(before.entries);
+    expect(after.oldestSeq).toBe(41);
+    expect(after.queue).toBe(before.queue);
+    expect(after.busy).toBe(before.busy);
+  });
+
+  it("a pending-approval refusal names the parked command and mutates nothing", async () => {
+    await useChatStore.getState().selectSession("s1");
+    mockedClient.chat.archiveSession.mockRejectedValueOnce(
+      new Error(
+        'archive session for agent a1: archive session: the live thread is waiting on a pending approval: awaiting approval of "rm -rf /tmp/x"'
+      )
+    );
+
+    const before = useChatStore.getState();
+
+    await useChatStore.getState().newChat();
+
+    expect(useChatStore.getState().error).toBe(
+      'the live thread is waiting on a pending approval: awaiting approval of "rm -rf /tmp/x"'
+    );
+    expect(useChatStore.getState().activeSessionID).toBe("s1");
+    expect(useChatStore.getState().sessions).toBe(before.sessions);
+    expect(useChatStore.getState().entries).toBe(before.entries);
+  });
+
+  it("an unexpected archive failure surfaces raw and mutates nothing", async () => {
+    await useChatStore.getState().selectSession("s1");
+    mockedClient.chat.archiveSession.mockRejectedValueOnce(
+      new Error("agent missing")
+    );
+
+    await useChatStore.getState().newChat();
+
+    expect(useChatStore.getState().error).toBe("agent missing");
+    expect(useChatStore.getState().activeSessionID).toBe("s1");
+  });
+
+  it("the rail's per-agent + archives that agent's thread and switches to it", async () => {
+    mockedClient.chat.archiveSession.mockResolvedValue({
+      flushed: true,
+      note: "",
+    });
+    mockedClient.chat.allSessions.mockResolvedValueOnce([]);
+
+    await useChatStore.getState().newChat("a2");
+
+    expect(mockedClient.chat.archiveSession).toHaveBeenCalledWith("a2");
+    expect(useChatStore.getState().activeAgentID).toBe("a2");
+    expect(useChatStore.getState().activeSessionID).toBeNull();
   });
 });
 
@@ -860,6 +1101,133 @@ describe("running dots backend sources (add-grouped-session-rail design D2)", ()
 
     turnsHandler?.({ sessionId: "s2", busy: false });
     expect(useChatStore.getState().runningSessions.has("s2")).toBe(false);
+
+    off();
+    expect(turnsHandler).toBeNull();
+  });
+
+  it("a membership flip refreshes the all-session listing (chat-session-previews design D3)", async () => {
+    const off = connectRunningSessions();
+
+    // The start flip queries once…
+    mockedClient.chat.allSessions.mockResolvedValueOnce([
+      row("s1"),
+      {
+        ...row("s2"),
+        LastActivityAt: "2026-02-01T00:00:00Z",
+        Preview: "fresh from the finished turn",
+      },
+    ]);
+
+    turnsHandler?.({ sessionId: "s2", busy: true });
+
+    await waitFor(() =>
+      expect(mockedClient.chat.allSessions).toHaveBeenCalledTimes(1)
+    );
+    await waitFor(() =>
+      expect(
+        useChatStore
+          .getState()
+          .sessions.some(
+            (s: Session): boolean =>
+              s.ID === "s2" && s.Preview === "fresh from the finished turn"
+          )
+      ).toBe(true)
+    );
+
+    // …and the terminal flip queries again — the freshness beat that swaps
+    // a background agent's presence word for its finished turn's snippet.
+    mockedClient.chat.allSessions.mockResolvedValueOnce([
+      row("s1"),
+      { ...row("s2"), LastActivityAt: "2026-02-01T00:00:00Z" },
+    ]);
+
+    turnsHandler?.({ sessionId: "s2", busy: false });
+
+    await waitFor(() =>
+      expect(mockedClient.chat.allSessions).toHaveBeenCalledTimes(2)
+    );
+    await waitFor(() =>
+      expect(
+        useChatStore
+          .getState()
+          .sessions.every((s: Session): boolean => s.Preview === "")
+      ).toBe(true)
+    );
+
+    // An equal-content delivery (no membership change) folds as a no-op:
+    // the identity gate keeps it from querying.
+    turnsHandler?.({ sessionId: "s2", busy: false });
+    await act(async (): Promise<void> => undefined);
+    expect(mockedClient.chat.allSessions).toHaveBeenCalledTimes(2);
+
+    off();
+  });
+});
+
+describe("parked sessions (adopt-single-thread-per-agent)", () => {
+  it("init seeds the parked set from the backend's parkedSessions", async () => {
+    mockedClient.chat.parkedSessions.mockResolvedValue(["s-parked"]);
+    useChatStore.setState({
+      activeAgentID: null,
+      sessions: [],
+      runningSessions: new Set<string>(),
+      parkedSessions: new Set<string>(),
+    });
+
+    await useChatStore.getState().init();
+
+    await waitFor(() => {
+      expect(useChatStore.getState().parkedSessions.has("s-parked")).toBe(true);
+    });
+  });
+
+  it("a failed parked seed leaves the set as it was (keep-going)", async () => {
+    mockedClient.chat.parkedSessions.mockRejectedValueOnce(new Error("boom"));
+    useChatStore.setState({
+      activeAgentID: null,
+      sessions: [],
+      parkedSessions: new Set<string>(["s-keep"]),
+    });
+
+    await useChatStore.getState().init();
+
+    await waitFor(() => {
+      expect(mockedClient.chat.parkedSessions).toHaveBeenCalled();
+    });
+    expect(useChatStore.getState().parkedSessions.has("s-keep")).toBe(true);
+    expect(useChatStore.getState().error).toBeNull();
+  });
+
+  it("a turns:changed delivery replaces the parked set wholesale — park and unpark alike", async () => {
+    const off = connectRunningSessions();
+
+    // The park install: the event carries the app-wide parked set with the
+    // session in it.
+    turnsHandler?.({ sessionId: "s1", busy: true, parked: ["s1", "s9"] });
+    expect(useChatStore.getState().parkedSessions.has("s1")).toBe(true);
+    expect(useChatStore.getState().parkedSessions.has("s9")).toBe(true);
+
+    // The approval resolution: the turn stays busy, the recomputed set no
+    // longer names the session — the roster flips waiting back to working.
+    turnsHandler?.({ sessionId: "s1", busy: true, parked: ["s9"] });
+    expect(useChatStore.getState().parkedSessions.has("s1")).toBe(false);
+    expect(useChatStore.getState().parkedSessions.has("s9")).toBe(true);
+
+    off();
+    expect(turnsHandler).toBeNull();
+  });
+
+  it("an equal-content parked set keeps the store identity (no roster churn on unrelated flips)", async () => {
+    const off = connectRunningSessions();
+
+    turnsHandler?.({ sessionId: "s2", busy: true, parked: ["s9"] });
+    const first = useChatStore.getState().parkedSessions;
+
+    // An unrelated session's flip arrives with the same parked set: the
+    // fold keeps the state identity, so the roster does not re-render.
+    turnsHandler?.({ sessionId: "s2", busy: false, parked: ["s9"] });
+    expect(useChatStore.getState().parkedSessions).toBe(first);
 
     off();
     expect(turnsHandler).toBeNull();
@@ -1350,7 +1718,13 @@ describe("resync triggers (enhance-resumable-streams design D6)", () => {
     // The tunables the watch and the assertions share are Date-driven, so
     // the fake clock must move both the timers and Date.now().
     vi.useFakeTimers({
-      toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"],
+      toFake: [
+        "setTimeout",
+        "clearTimeout",
+        "setInterval",
+        "clearInterval",
+        "Date",
+      ],
     });
   });
 
@@ -1372,9 +1746,7 @@ describe("resync triggers (enhance-resumable-streams design D6)", () => {
   }
 
   async function endBusyTurn(): Promise<void> {
-    await emit(
-      ev(Kind.KindTurnCompleted, { turn_id: "turn-1", id: "e-done" })
-    );
+    await emit(ev(Kind.KindTurnCompleted, { turn_id: "turn-1", id: "e-done" }));
   }
 
   it("a beacon whose counter exceeds the received deltas fires exactly one resync", async () => {
@@ -1617,8 +1989,10 @@ describe("lastTurnOutcome (add-live-agent-avatar design D4)", () => {
 
 describe("panel tabs — pinned identity tab (add-pinned-identity-tab)", () => {
   /** A workspace-file preview tab literal: the reducers only touch
-   * id/identity, so the panelRenderers builder is not needed here. */
-  function fileTab(relPath: string): Omit<PanelTab, "id"> {
+   * id/identity, so the panelRenderers builder is not needed here. The tab
+   * reducers moved to the panel kit's store (add-panel-host D3) — the same
+   * scenarios now run against its open/activate/close surface. */
+  function fileTab(relPath: string): PanelTabInput {
     return {
       kind: "workspace-file",
       identity: `workspace-file:a1:${relPath}`,
@@ -1628,57 +2002,110 @@ describe("panel tabs — pinned identity tab (add-pinned-identity-tab)", () => {
   }
 
   function tabIDs(): string[] {
-    return useChatStore.getState().panelTabs.map((t: PanelTab) => t.id);
+    return usePanelStore.getState().tabs.map((t: PanelTab) => t.id);
   }
 
-  it("activatePanelTab(null) keeps the open tabs and raises the identity", () => {
-    useChatStore.getState().openPanelTab(fileTab("notes.md"));
-    useChatStore.getState().openPanelTab(fileTab("plan.md"));
+  it("activate(null) keeps the open tabs and raises the home surface", () => {
+    usePanelStore.getState().open(fileTab("notes.md"));
+    usePanelStore.getState().open(fileTab("plan.md"));
     const ids = tabIDs();
 
-    useChatStore.getState().activatePanelTab(null);
+    usePanelStore.getState().activate(null);
 
     expect(tabIDs()).toEqual(ids);
-    expect(useChatStore.getState().activePanelTabID).toBeNull();
+    expect(usePanelStore.getState().activeID).toBeNull();
   });
 
-  it("closing a background tab while the identity is active keeps it", () => {
-    useChatStore.getState().openPanelTab(fileTab("notes.md"));
-    useChatStore.getState().openPanelTab(fileTab("plan.md"));
+  it("closing a background tab while the home is active keeps it", () => {
+    usePanelStore.getState().open(fileTab("notes.md"));
+    usePanelStore.getState().open(fileTab("plan.md"));
     const ids = tabIDs();
-    useChatStore.getState().activatePanelTab(null);
+    usePanelStore.getState().activate(null);
 
-    useChatStore.getState().closePanelTab(ids[0]);
+    usePanelStore.getState().close(ids[0]);
 
     expect(tabIDs()).toEqual([ids[1]]);
-    expect(useChatStore.getState().activePanelTabID).toBeNull();
+    expect(usePanelStore.getState().activeID).toBeNull();
   });
 
-  it("a preview from the identity takes over; the last close returns null", () => {
-    useChatStore.getState().openPanelTab(fileTab("notes.md"));
-    useChatStore.getState().activatePanelTab(null);
+  it("a preview from the home takes over; the last close returns home", () => {
+    usePanelStore.getState().open(fileTab("notes.md"));
+    usePanelStore.getState().activate(null);
 
-    // Opening from the identity tab makes the new preview the active surface.
-    useChatStore.getState().openPanelTab(fileTab("plan.md"));
+    // Opening from the home surface makes the new preview the active tab.
+    usePanelStore.getState().open(fileTab("plan.md"));
     const openedID = tabIDs()[1];
-    expect(useChatStore.getState().activePanelTabID).toBe(openedID);
+    expect(usePanelStore.getState().activeID).toBe(openedID);
 
-    useChatStore.getState().closePanelTab(openedID);
-    useChatStore.getState().closePanelTab(tabIDs()[0]);
+    usePanelStore.getState().close(openedID);
+    usePanelStore.getState().close(tabIDs()[0]);
 
-    expect(useChatStore.getState().panelTabs).toEqual([]);
-    expect(useChatStore.getState().activePanelTabID).toBeNull();
+    expect(usePanelStore.getState().tabs).toEqual([]);
+    expect(usePanelStore.getState().activeID).toBeNull();
   });
 
   it("closing the active tab of two raises the last remaining one", () => {
-    useChatStore.getState().openPanelTab(fileTab("notes.md"));
-    useChatStore.getState().openPanelTab(fileTab("plan.md"));
+    usePanelStore.getState().open(fileTab("notes.md"));
+    usePanelStore.getState().open(fileTab("plan.md"));
     const ids = tabIDs();
 
-    useChatStore.getState().closePanelTab(ids[1]);
+    usePanelStore.getState().close(ids[1]);
 
-    expect(useChatStore.getState().activePanelTabID).toBe(ids[0]);
+    expect(usePanelStore.getState().activeID).toBe(ids[0]);
     expect(tabIDs()).toEqual([ids[0]]);
+  });
+});
+
+describe("deleted-agent buddy sweep (add-buddy-panel)", () => {
+  /** A buddy tab through the production factory — the identity grammar the
+   * init sweep reads (the title voice is the row's name-or-id). */
+  function buddyTabFor(agentID: string): PanelTabInput {
+    return buddyTab(agentID, agentID);
+  }
+
+  /** A non-buddy session tab the sweep must not touch. */
+  function workspaceTab(): PanelTabInput {
+    return {
+      kind: "workspace-file",
+      identity: "workspace-file:a1:notes.md",
+      title: "notes.md",
+      data: { agentID: "a1", relPath: "notes.md", name: "notes.md" },
+    };
+  }
+
+  it("init's fresh agents list closes the buddy tabs of agents it no longer contains", async () => {
+    // a9's buddy tab survived in the panel store: the agents menu deletes
+    // while the chat view is unmounted, and the store holds tabs across the
+    // remount. a1 is on the refreshed roster, so its tab stays.
+    usePanelStore.getState().open(buddyTabFor("a1"));
+    usePanelStore.getState().open(buddyTabFor("a9"));
+    usePanelStore.getState().open(workspaceTab());
+
+    // init re-derives the roster (a1, a2 — a9 is gone) and lands the sweep.
+    await useChatStore.getState().init();
+
+    const { tabs, activeID } = usePanelStore.getState();
+
+    expect(tabs.map((t: PanelTab) => t.identity)).toEqual([
+      "buddy:a1",
+      "workspace-file:a1:notes.md",
+    ]);
+    // A background close keeps the surface (the workspace tab was active).
+    expect(activeID).toBe(tabs[1]?.id ?? null);
+  });
+
+  it("a deleted agent's active buddy tab falls back to the most recent survivor", async () => {
+    usePanelStore.getState().open(buddyTabFor("a1"));
+    usePanelStore.getState().open(buddyTabFor("a9"));
+
+    // a9's tab is the active surface (the last open) when the refresh drops
+    // it: the sweep's fallback raises the most recent survivor.
+    await useChatStore.getState().init();
+
+    const { tabs, activeID } = usePanelStore.getState();
+
+    expect(tabs.map((t: PanelTab) => t.identity)).toEqual(["buddy:a1"]);
+    expect(activeID).toBe(tabs[0]?.id ?? null);
   });
 });
 
@@ -1770,5 +2197,169 @@ describe("input expiry (add-browser-login-handover, 'Expired pending request')",
 
     expect(input).toMatchObject({ resolved: true, outcome: "expired" });
     expect(useChatStore.getState().busy).toBe(false);
+  });
+});
+
+describe("turn-phase selector (refine-main-chat-surface design D1)", () => {
+  it("reads idle with no turn in flight — including a session-less agent and no open session", () => {
+    const s = useChatStore.getState();
+
+    // s1 is a1's live thread and nothing is running on it.
+    expect(turnPhaseOf(s, "a1")).toBe("idle");
+    expect(turnPhaseOf(s, "s1")).toBe("idle");
+    // a2 has no live thread row: quiet, like the roster's idle row.
+    expect(turnPhaseOf(s, "a2")).toBe("idle");
+    // No open session (the session-less empty state): the header's
+    // convenience reads idle too.
+    expect(activeTurnPhase(s)).toBe("idle");
+  });
+
+  it("reads working while a turn streams and retires at the terminal", async () => {
+    await useChatStore.getState().selectSession("s1");
+    await useChatStore.getState().send("go");
+
+    await emit(
+      ev(Kind.KindTextDelta, { text: "hi", turn_id: "turn-1", id: "e-d1" })
+    );
+
+    const s = useChatStore.getState();
+    expect(turnPhaseOf(s, "s1")).toBe("working");
+    expect(turnPhaseOf(s, "a1")).toBe("working");
+    expect(activeTurnPhase(s)).toBe("working");
+
+    // Streaming churn rewrites the entries but never flips the phase.
+    await emit(
+      ev(Kind.KindTextDelta, { text: " there", turn_id: "turn-1", id: "e-d2" })
+    );
+    expect(turnPhaseOf(useChatStore.getState(), "a1")).toBe("working");
+
+    await emit(ev(Kind.KindTurnCompleted, { turn_id: "turn-1", id: "e-done" }));
+
+    const done = useChatStore.getState();
+    expect(turnPhaseOf(done, "a1")).toBe("idle");
+    expect(activeTurnPhase(done)).toBe("idle");
+  });
+
+  it("reads waiting-approval while the open thread parks on a pending approval (the entries refinement)", async () => {
+    await useChatStore.getState().selectSession("s1");
+    await useChatStore.getState().send("go");
+
+    // The approval card folds into the open transcript before the
+    // turns:changed carrying the app-wide parked set lands: the viewed
+    // thread's own entries refine the phase through that transit gap —
+    // the same signal the approval card renders against.
+    await emit(
+      ev(Kind.KindApprovalRequired, {
+        turn_id: "turn-1",
+        id: "e-appr",
+        approval: {
+          interrupt_id: "int-1",
+          command: "rm -rf /tmp/x",
+          checkpoint_id: "adk_turn-1",
+        },
+      })
+    );
+
+    const s = useChatStore.getState();
+    expect(turnPhaseOf(s, "a1")).toBe("waiting-approval");
+    expect(turnPhaseOf(s, "s1")).toBe("waiting-approval");
+    // The viewed thread's phase: waiting outranks the busy read.
+    expect(activeTurnPhase(s)).toBe("waiting-approval");
+
+    // The resolution retires the word: the card resolves, the refinement
+    // drops, and the phase reads idle again at the terminal.
+    await emit(
+      ev(Kind.KindApprovalResolved, {
+        turn_id: "turn-1",
+        id: "e-appr2",
+        approval: { interrupt_id: "int-1", outcome: "approved" },
+      })
+    );
+    await emit(ev(Kind.KindTurnCompleted, { turn_id: "turn-1", id: "e-done" }));
+
+    expect(turnPhaseOf(useChatStore.getState(), "a1")).toBe("idle");
+  });
+
+  it("reads waiting-approval from the app-wide parked set — a background parked thread, never opened here", () => {
+    // A second agent with its own live thread, parked on the backend's
+    // authority (turns:changed / boot re-query): the roster's waiting word
+    // must not require the thread to have been opened.
+    const a2row = { ...row("s9"), AgentID: "a2" };
+    useChatStore.setState({
+      sessions: [...sessions, a2row],
+      activeSessionID: "s1",
+      runningSessions: new Set(["s9"]),
+      parkedSessions: new Set(["s9"]),
+    });
+
+    const s = useChatStore.getState();
+    expect(turnPhaseOf(s, "a2")).toBe("waiting-approval");
+    expect(turnPhaseOf(s, "s9")).toBe("waiting-approval");
+    // The parked phase never leaks onto another agent's row: the open,
+    // un-parked thread stays idle.
+    expect(turnPhaseOf(s, "a1")).toBe("idle");
+
+    // The approval resolves: the recomputed parked set no longer names the
+    // session, the turn stays busy — waiting flips back to working.
+    useChatStore.setState({ parkedSessions: new Set<string>() });
+    expect(turnPhaseOf(useChatStore.getState(), "a2")).toBe("working");
+  });
+
+  it("the viewed conversation's phase covers the dispatch window (busy, sets not caught up)", () => {
+    // send() marks the store busy synchronously (design D7): the header's
+    // working word holds from dispatch until the first live event the
+    // app-wide running set catches.
+    useChatStore.setState({ activeSessionID: "s1", busy: true });
+
+    expect(activeTurnPhase(useChatStore.getState())).toBe("working");
+  });
+
+  it("agrees with what SessionRail renders for the same seeded state", async () => {
+    // The rail's own waiting scenario (SessionRail.test.tsx seeds the same
+    // shape): the open thread parks on a pending approval while a second
+    // agent's turn keeps streaming — one glance, waiting and working side by
+    // side, both words from the one selector.
+    const a2row = { ...row("s2"), AgentID: "a2" };
+    useChatStore.setState({
+      sessions: [...sessions, a2row],
+      activeSessionID: "s1",
+      busy: true,
+      runningSessions: new Set(["s1", "s2"]),
+      entries: applyEvent([], {
+        kind: Kind.KindApprovalRequired,
+        occurred_at: "2026-01-01T00:00:00Z",
+        id: "appr-1",
+        turn_id: "turn-1",
+        approval: {
+          interrupt_id: "int-1",
+          command: "rm -rf /tmp/x",
+          checkpoint_id: "adk_turn-1",
+        },
+      }),
+    });
+
+    // The selector's phases for the seeded state…
+    const s = useChatStore.getState();
+    expect(turnPhaseOf(s, "a1")).toBe("waiting-approval");
+    expect(turnPhaseOf(s, "a2")).toBe("working");
+
+    // …and the roster rendering the SAME state through the same selector.
+    // createElement, not JSX: this suite's file is .ts, so the element is
+    // minted through the factory.
+    await renderUI(createElement(SessionRail));
+
+    const waiting = screen.getByTestId("agent-presence-a1");
+    expect(waiting.textContent).toContain("waiting…");
+    // The presence dot rides the row's trailing corner (SideRow's right
+    // slot), not the word's line (chat-session-previews design D1).
+    expect(
+      screen.getByTestId("agent-row-a1").querySelector(".od-live")
+    ).toBeNull();
+
+    const working = screen.getByTestId("agent-presence-a2");
+    expect(working.textContent).toContain("working…");
+    expect(
+      screen.getByTestId("agent-row-a2").querySelector(".od-live")
+    ).toBeTruthy();
   });
 });

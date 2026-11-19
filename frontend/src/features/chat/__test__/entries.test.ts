@@ -416,10 +416,19 @@ describe("transcript reducer", () => {
 });
 
 describe("stream sync fold (enhance-resumable-streams design D7)", () => {
-  const syncEvent = (stream: Partial<NonNullable<SessionEvent["stream"]>>): SessionEvent =>
+  const syncEvent = (
+    stream: Partial<NonNullable<SessionEvent["stream"]>>
+  ): SessionEvent =>
     ev(Kind.KindStreamSync, {
       turn_id: "t1",
-      stream: { text: "", reasoning: "", tools: [], tasks: [], deltas: 0, ...stream },
+      stream: {
+        text: "",
+        reasoning: "",
+        tools: [],
+        tasks: [],
+        deltas: 0,
+        ...stream,
+      },
     });
 
   it("REPLACES the streaming entry with the snapshot text, not appends", () => {
@@ -592,6 +601,7 @@ describe("stream sync fold (enhance-resumable-streams design D7)", () => {
 
   it("folds a stream ping as a no-op", () => {
     const before = fold(ev(Kind.KindTextDelta, { text: "abc", turn_id: "t1" }));
+
     const after = applyEvent(
       before,
       ev(Kind.KindStreamPing, { turn_id: "t1", deltas: 7 })
@@ -606,10 +616,19 @@ describe("delta targeting around a sync-minted sibling pair (design D7)", () => 
   // composite sync's fold mints [assistant][reasoning] and leaves the
   // reasoning sibling LAST; the deltas that follow must still reach their own
   // sibling instead of minting a duplicate (the live ghost tail).
-  const syncEvent = (stream: Partial<NonNullable<SessionEvent["stream"]>>): SessionEvent =>
+  const syncEvent = (
+    stream: Partial<NonNullable<SessionEvent["stream"]>>
+  ): SessionEvent =>
     ev(Kind.KindStreamSync, {
       turn_id: "t1",
-      stream: { text: "", reasoning: "", tools: [], tasks: [], deltas: 0, ...stream },
+      stream: {
+        text: "",
+        reasoning: "",
+        tools: [],
+        tasks: [],
+        deltas: 0,
+        ...stream,
+      },
     });
 
   it("a text delta after a cold-join sync extends the sync-minted assistant entry, not a second one", () => {

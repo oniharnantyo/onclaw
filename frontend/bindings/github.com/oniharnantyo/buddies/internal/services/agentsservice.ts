@@ -49,13 +49,35 @@ export function Create(input: $models.CreateAgentInput): $CancellablePromise<sto
  * group's lead column references the agent row, so deleting first would
  * orphan the reference) and a cleanup failure aborts the delete. The agent's
  * session history is preserved (spec: deleting an agent keeps its sessions),
- * the workspace directory is removed best-effort after the row delete, and
- * the agent's knowledge scope follows it (the FK cascade removed its
- * document rows; the files go best-effort — a removal failure is logged and
- * never fails the delete, design D11 / add-knowledge-corpus D9).
+ * the workspace directory is removed best-effort after the row delete, the
+ * agent's knowledge scope follows it (the FK cascade removed its document
+ * rows; the files go best-effort — a removal failure is logged and never
+ * fails the delete, design D11 / add-knowledge-corpus D9), and the agent's
+ * sandbox instance is released the same best-effort way (add-sandbox-seam
+ * spec sandbox "Agent deletion tears down its display"): the row is already
+ * gone, so a teardown failure is logged and never fails the delete.
  */
 export function Delete(id: string): $CancellablePromise<void> {
     return $Call.ByID(1602241156, id);
+}
+
+/**
+ * DeleteAgentMachine destroys the agent's machine AND its disk — the
+ * explicit confirmed-deletion step of agent deletion (add-machine-sandbox
+ * task 2.3, spec machine-sandbox "Machine lifecycle bounds": deleting an
+ * agent SHALL offer machine deletion as part of agent deletion). The caller
+ * has already confirmed with the user: the frontend invokes this only when
+ * the delete dialog's machine option is ticked, BEFORE the agent delete, and
+ * aborts the whole flow when it fails — so unlike the delete-time teardowns
+ * (sandbox release, workspace, knowledge) this is NOT best-effort: the
+ * failure comes back to be surfaced. A machine this process never booted is
+ * still destroyed by name; deleting a machine that does not exist is a
+ * no-op. Delete itself never calls this — its default keeps the machine disk
+ * (logins survive), the released instance merely stops. A runtime without
+ * machine support (machineDelete nil) rejects with errMachineCapabilityOff.
+ */
+export function DeleteAgentMachine(agentID: string): $CancellablePromise<void> {
+    return $Call.ByID(403483638, agentID);
 }
 
 /**

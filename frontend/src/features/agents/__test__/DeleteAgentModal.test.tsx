@@ -31,11 +31,14 @@ const mockedClient = client as MockedClient;
 
 type MockFn = ReturnType<typeof vi.fn>;
 
-/** The mocked client shape: the agent delete call plus the knowledge list
- * the modal reads to state the scoped-documents consequence. */
+/** The mocked client shape: the agent delete call plus the machine-deletion
+ * step the delete dialog's machine option drives (add-machine-sandbox task
+ * 2.3), and the knowledge list the modal reads to state the scoped-documents
+ * consequence. */
 type MockedClient = Client & {
   agents: {
     delete: MockFn;
+    deleteMachine: MockFn;
   };
   knowledge: {
     list: MockFn;
@@ -46,6 +49,7 @@ function makeClient(): MockedClient {
   const c = {
     agents: {
       delete: vi.fn(async (): Promise<void> => undefined),
+      deleteMachine: vi.fn(async (): Promise<void> => undefined),
     },
     knowledge: {
       list: vi.fn(async (): Promise<KnowledgeDocument[]> => knowledgeDocs),
@@ -106,7 +110,13 @@ function makeAgent(): Agent {
 // --- tiny mount helper over react-dom/client (@testing-library/react absent)
 const roots: Root[] = [];
 
-async function renderDelete(): Promise<void> {
+/** Handlers the modal drives at the flow's terminals; spies for assertions. */
+type DeleteHandlers = {
+  onClose: () => void;
+  onDeleted: (id: string) => void;
+};
+
+async function renderDelete(handlers?: Partial<DeleteHandlers>): Promise<void> {
   // SAFETY: the flag is an optional boolean on the global object.
   (
     globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
@@ -119,10 +129,21 @@ async function renderDelete(): Promise<void> {
     root.render(
       <DeleteAgentModal
         agent={makeAgent()}
-        onClose={() => undefined}
-        onDeleted={() => undefined}
+        onClose={handlers?.onClose ?? (() => undefined)}
+        onDeleted={handlers?.onDeleted ?? (() => undefined)}
       />
     );
+  });
+}
+
+/** Types the agent's exact name — the gate that arms the confirm button. */
+async function armConfirm(): Promise<void> {
+  const nameInput = screen.getByTestId(
+    "delete-agent-name-input"
+  ) as HTMLInputElement;
+
+  await act(async () => {
+    fireEvent.change(nameInput, { target: { value: "Scout" } });
   });
 }
 
@@ -225,5 +246,86 @@ describe("DeleteAgentModal", () => {
 
     await waitFor(() => expect(mockedClient.knowledge.list).toHaveBeenCalled());
     expect(screen.queryByTestId("delete-agent-knowledge-note")).toBeNull();
+  });
+
+  // add-machine-sandbox task 2.3: the machine's disk keeps the agent's
+  // logins and files — destroying it is a separate opt-in, off by default,
+  // and the copy says so honestly.
+  it("offers machine deletion off by default and states the disk consequence", async () => {
+    await renderDelete();
+
+    const box = screen.getByTestId(
+      "delete-agent-machine-option"
+    ) as HTMLInputElement;
+
+    expect(box.checked).toBe(false);
+    expect(screen.getByTestId("delete-agent-modal").textContent).toContain(
+      "The agent's machine keeps its logins and files unless deleted"
+    );
+  });
+
+  it("never calls machine deletion when the option stays unticked", async () => {
+    await renderDelete();
+
+    await armConfirm();
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("btn-confirm-delete"));
+    });
+
+    await waitFor(() =>
+      expect(mockedClient.agents.delete).toHaveBeenCalledWith("a1")
+    );
+    expect(mockedClient.agents.deleteMachine).not.toHaveBeenCalled();
+  });
+
+  it("deletes the machine before the agent when the option is ticked", async () => {
+    await renderDelete();
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("delete-agent-machine-option"));
+    });
+    await armConfirm();
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("btn-confirm-delete"));
+    });
+
+    await waitFor(() =>
+      expect(mockedClient.agents.delete).toHaveBeenCalledWith("a1")
+    );
+    expect(mockedClient.agents.deleteMachine).toHaveBeenCalledWith("a1");
+    // Ordering is the contract: the machine's disk is destroyed first — a
+    // failure there must not leave a half-deleted agent behind.
+    expect(
+      mockedClient.agents.deleteMachine.mock.invocationCallOrder[0]
+    ).toBeLessThan(mockedClient.agents.delete.mock.invocationCallOrder[0]);
+  });
+
+  // The confirmed step is honest: a machine-deletion failure surfaces in the
+  // dialog and aborts the flow — the agent still exists, the agent delete
+  // never ran.
+  it("aborts the delete when machine deletion fails", async () => {
+    mockedClient.agents.deleteMachine.mockImplementation(async () => {
+      throw new Error("machine delete failed");
+    });
+    const onClose = vi.fn();
+    const onDeleted = vi.fn();
+    await renderDelete({ onClose, onDeleted });
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("delete-agent-machine-option"));
+    });
+    await armConfirm();
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("btn-confirm-delete"));
+    });
+
+    const errorNote = await waitFor(() =>
+      screen.getByTestId("delete-agent-error")
+    );
+
+    expect(errorNote.textContent).toContain("machine delete failed");
+    expect(mockedClient.agents.delete).not.toHaveBeenCalled();
+    expect(onDeleted).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
   });
 });

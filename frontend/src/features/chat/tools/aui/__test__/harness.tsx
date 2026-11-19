@@ -14,6 +14,7 @@ import {
 import type { ToolCallMessagePartProps } from "@assistant-ui/react";
 
 import { renderUI } from "../../../__test__/test-utils";
+import type { RenderResult } from "../../../__test__/test-utils";
 import { ChatRuntimeProvider } from "../../../runtime/ChatRuntimeProvider";
 import type { Entry } from "../../../types";
 import { useChatStore } from "../../../store";
@@ -77,7 +78,9 @@ function ToolMessageSurface(): ReactElement {
 
 /** Mounts the runtime over the given entries and renders the tool-message
  * surface — the store is the adapter's single source of truth, so the
- * entries arrive as mapped parts with the runtime's enrichment. */
+ * entries arrive as mapped parts with the runtime's enrichment. Returns the
+ * render handle (unmount/rerender) for scenarios that re-mount the
+ * transcript in one test (the pairing's reload stability). */
 /** The thread scope the message primitives read their state through. */
 function ThreadSurface(): ReactElement {
   return (
@@ -92,7 +95,7 @@ function ThreadSurface(): ReactElement {
 export async function renderWithEntries(
   entries: Entry[],
   busy: boolean = false
-): Promise<void> {
+): Promise<RenderResult> {
   useChatStore.setState({
     entries,
     busy,
@@ -100,7 +103,7 @@ export async function renderWithEntries(
     activeAgentID: "a1",
   });
 
-  await renderUI(
+  return renderUI(
     <ChatRuntimeProvider>
       <ThreadSurface />
     </ChatRuntimeProvider>

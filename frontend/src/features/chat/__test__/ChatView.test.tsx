@@ -56,6 +56,28 @@ const agents: Agent[] = [
     CreatedAt: "2026-01-01T00:00:00Z",
     UpdatedAt: "2026-01-01T00:00:00Z",
   },
+  {
+    ID: "a2",
+    Name: "Mule",
+    ProviderID: "prov",
+    Model: "gpt-test",
+    Effort: "",
+    Slug: "mule",
+    Description: "",
+    Brief: "",
+    Avatar: null,
+    SubagentsEnabled: false,
+    PromptsStatus: "ready",
+    PromptsError: "",
+    ContextWindow: 0,
+    Temperature: 0.7,
+    MaxTokens: 0,
+    Tools: null,
+    Skills: null,
+    MCPServers: null,
+    CreatedAt: "2026-01-01T00:00:00Z",
+    UpdatedAt: "2026-01-01T00:00:00Z",
+  },
 ];
 
 const sessionA: Session = {
@@ -66,6 +88,8 @@ const sessionA: Session = {
   Effort: "",
   CreatedAt: "2026-01-01T00:00:00Z",
   LastActivityAt: "2026-01-01T00:00:00Z",
+  ArchivedAt: "0001-01-01T00:00:00Z",
+  Preview: "",
 };
 
 const sessionB: Session = {
@@ -76,6 +100,22 @@ const sessionB: Session = {
   Effort: "",
   CreatedAt: "2026-01-02T00:00:00Z",
   LastActivityAt: "2026-01-02T00:00:00Z",
+  ArchivedAt: "0001-01-01T00:00:00Z",
+  Preview: "",
+};
+
+// The second agent's live thread (adopt-single-thread-per-agent: at most
+// one row per agent) — the roster activation test's target.
+const sessionC: Session = {
+  ID: "sC",
+  AgentID: "a2",
+  Title: "Mule thread",
+  Model: "",
+  Effort: "",
+  CreatedAt: "2026-01-03T00:00:00Z",
+  LastActivityAt: "2026-01-03T00:00:00Z",
+  ArchivedAt: "0001-01-01T00:00:00Z",
+  Preview: "",
 };
 
 let sessions: Session[];
@@ -119,6 +159,7 @@ type MockedClient = Client & {
     allSessions: MockFn;
     runningSessions: MockFn;
     createSession: MockFn;
+    archiveSession: MockFn;
     send: MockFn;
     subscribe: MockFn;
     transcript: MockFn;
@@ -154,6 +195,14 @@ function makeClient(): MockedClient {
       allSessions: vi.fn(async (): Promise<Session[]> => sessions),
       runningSessions: vi.fn(async (): Promise<string[]> => []),
       createSession: vi.fn(),
+      // The roster's new-chat control archives the live thread (adopt-
+      // single-thread-per-agent design D4/D5); the flow tests below drive it.
+      archiveSession: vi.fn(
+        async (): Promise<{ flushed: boolean; note: string }> => ({
+          flushed: true,
+          note: "",
+        })
+      ),
       send: vi.fn(async (_sessionID: string, _message: string) => {
         turnSeq += 1;
 
@@ -197,6 +246,9 @@ function makeClient(): MockedClient {
       onTurnsChanged: vi.fn(
         (_handler: (event: TurnsChangedEvent) => void) => (): void => undefined
       ),
+      // The takeover availability store registers its gateway-presence
+      // subscription at import time (add-client-takeover task 4.1).
+      onClientPresence: vi.fn((): (() => void) => () => undefined),
     },
   };
 
@@ -254,7 +306,6 @@ function resetStore(): void {
     activeTurnID: null,
     finishedTurnIDs: new Set<string>(),
     queue: [],
-    sidebarCollapsed: false,
   });
 }
 
@@ -263,10 +314,11 @@ beforeEach(() => {
   resetStore();
   turnSeq = 0;
   useNavStore.setState({ menu: "chat", chatTarget: null });
-  sessions = [sessionA, sessionB];
+  sessions = [sessionA, sessionB, sessionC];
   transcripts = {
     sA: [ev(Kind.KindUserMessage, { text: "hello A", id: "evt-a1" })],
     sB: [ev(Kind.KindUserMessage, { text: "hello B", id: "evt-b1" })],
+    sC: [ev(Kind.KindUserMessage, { text: "hello C", id: "evt-c1" })],
   };
   usageResult = { used: 10000, limit: 200000 };
   liveHandler = null;
@@ -443,46 +495,48 @@ describe("ChatView", () => {
     expect(screen.getByTestId("transcript").textContent).toContain("hello A");
   });
 
-  it("switching sessions reloads that session's history", async () => {
+  it("activating a roster row moves the context to that agent's live thread", async () => {
     await renderChatWithRail();
     await screen.findByTestId("transcript");
-    // Latest session (sB) auto-selected.
+    // The active agent's newest live thread (sB) auto-selected.
     expect(useChatStore.getState().activeSessionID).toBe("sB");
     expect(screen.getByTestId("transcript").textContent).toContain("hello B");
 
     await act(async () => {
       const railRow = screen
         .getByTestId("chat-session-rail")
-        .querySelector('[data-od-id="chat-session-sA"]');
+        .querySelector('[data-od-id="chat-agent-a2"]');
 
-      // SAFETY: the rail renders a SideRow with this od-id seam for every
-      // seeded session, so the sA row exists when the click fires.
+      // SAFETY: the roster renders a SideRow with this od-id seam for every
+      // agent, so the a2 row exists when the click fires.
       fireEvent.click(railRow as HTMLElement);
     });
     await waitFor(() =>
-      // The transcript loads as the newest page (task 6.1, design D6).
+      // The live thread loads as the newest page (task 6.1, design D6).
       expect(mockedClient.chat.transcriptPage).toHaveBeenCalledWith(
-        "sA",
+        "sC",
         0,
         TRANSCRIPT_PAGE_SIZE
       )
     );
-    expect(useChatStore.getState().activeSessionID).toBe("sA");
-    expect(screen.getByTestId("transcript").textContent).toContain("hello A");
+    expect(useChatStore.getState().activeAgentID).toBe("a2");
+    expect(useChatStore.getState().activeSessionID).toBe("sC");
+    expect(screen.getByTestId("transcript").textContent).toContain("hello C");
   });
 
-  it("opens a fresh composer from the rail's + without minting a session", async () => {
-    // The + no longer creates a session row — the Untitled session is gone;
-    // the view clears to the empty fresh-chat state and the send path
-    // mints the session on the first send.
-    mockedClient.chat.allSessions.mockResolvedValue([...sessions]);
+  it("opens a fresh chat from the roster row's new-chat control without minting a session", async () => {
+    // The row's inline control archives the agent's live thread (adopt-
+    // single-thread-per-agent design D4/D5) — nothing is minted; the view
+    // clears to the empty fresh-chat state and the send path mints the
+    // fresh thread on the first send.
     await renderChatWithRail();
-    // The grouped rail's per-agent control (add-grouped-session-rail D6):
-    // a1 is the active agent's group.
-    await screen.findByTestId("group-new-session-a1");
+    await screen.findByTestId("agent-row-a1");
     await act(async () => {
-      fireEvent.click(screen.getByTestId("group-new-session-a1"));
+      fireEvent.click(screen.getByTestId("agent-new-chat-a1"));
     });
+    await waitFor(() =>
+      expect(mockedClient.chat.archiveSession).toHaveBeenCalledWith("a1")
+    );
     expect(mockedClient.chat.createSession).not.toHaveBeenCalled();
     expect(useChatStore.getState().activeSessionID).toBeNull();
     // The transcript opens in the empty fresh-chat state (the identity

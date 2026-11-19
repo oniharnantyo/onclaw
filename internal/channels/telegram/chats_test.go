@@ -63,23 +63,39 @@ func TestSecondMessageReusesSession(t *testing.T) {
 	require.Equal(t, 1, fx.rt.sessionCount(), "no second session is created")
 }
 
-// TestNewClearsBinding pins /new: the binding clears and the next message
-// opens a fresh session; the old session stays in the rail.
-func TestNewClearsBinding(t *testing.T) {
+// TestNewArchivesThread pins /new (adopt-single-thread-per-agent design
+// D4/D5): the effective agent's live thread archives, the chat gets the
+// fresh-start ack, the binding un-pins, and the next message mints the new
+// thread. The old session stays in the rail — nothing is deleted.
+func TestNewArchivesThread(t *testing.T) {
 	fx := newFixture(t)
 
 	dispatchOne(t, fx, dmUpdate(1, 42, "hello"))
 	eventually(t, "the first turn", func() bool { return len(fx.rt.submittedReqs()) == 1 })
+	sess := fx.rt.firstSession()
+	fx.rt.endTurn(sess) // an idle thread archives; a busy one refuses (commands_test)
 
 	fx.svc.handleMessage(context.Background(), dmUpdate(2, 42, "/new").Message)
-	time.Sleep(60 * time.Millisecond)
+	eventually(t, "the archive", func() bool { return len(fx.rt.archived) == 1 })
+	require.Equal(t, "agent-default", fx.rt.archived[0], "the effective agent's live thread archives")
+	eventually(t, "the fresh-start ack", func() bool {
+		for _, c := range fx.bot.callsOf("sendMessage") {
+			if strings.Contains(c.Text, "Started a new session.") {
+				return true
+			}
+		}
+		return false
+	})
 	chat, err := fx.st.Channels().GetChannelChat(context.Background(), 42)
 	require.NoError(t, err)
-	require.Empty(t, chat.SessionID, "/new clears the binding")
+	require.Empty(t, chat.SessionID, "the fresh start un-pins the archived thread")
 	require.Empty(t, fx.rt.cancels, "/new does not cancel")
 
 	dispatchOne(t, fx, dmUpdate(3, 42, "fresh start"))
 	eventually(t, "a second session to be created", func() bool { return fx.rt.sessionCount() == 2 })
+	reqs := fx.rt.submittedReqs()
+	require.Len(t, reqs, 2)
+	require.NotEqual(t, sess, reqs[1].SessionID, "the archived thread is never reused")
 }
 
 // TestAgentResolutionBranches pins the per-chat resolution order (design D7):

@@ -46,8 +46,10 @@ const COMPUTER_USE_GATED_TOOLS = new Set([
  * shell command). */
 function computerUseActionOf(command: string): string | null {
   const separator = command.indexOf(" ");
+
   if (separator <= 0) return null;
   const action = command.slice(0, separator);
+
   return COMPUTER_USE_GATED_TOOLS.has(action) ? action : null;
 }
 

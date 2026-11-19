@@ -89,9 +89,11 @@ import type { Artifact } from "../../../../bindings/github.com/oniharnantyo/budd
 import type { Agent } from "../../../../bindings/github.com/oniharnantyo/buddies/internal/store/models";
 import { formatTokens } from "../format";
 import { toast } from "../../../lib/toasts";
+import { useCapabilities } from "../../../lib/capabilities";
 import { copyText } from "../lib/copyText";
 import { isNumber, isString, type JsonObject } from "../tools/parse";
 import { stabilizeMarkdown } from "../lib/markdownStream";
+import { usePanelStore, type PanelStoreState } from "../../panel/store";
 import { useChatStore, type ExtendedChatStore } from "../store";
 import { toWorkspaceRel } from "../toolPaths";
 import { workspaceFileTab } from "../components/panelRenderers";
@@ -125,6 +127,9 @@ import { DayGate, MessageTime, useDayBoundary } from "./DayDivider";
 function joinsComputerRunPart(part: { type: string }): boolean {
   if (part.type !== "tool-call") return false;
 
+  // SAFETY: the guard above proved the part is a tool-call, and the
+  // message primitives' tool-call parts carry the toolName/argsText fields
+  // the checks below read.
   const call = part as { toolName?: string; argsText?: string };
 
   return (
@@ -139,32 +144,35 @@ function joinsComputerRunPart(part: { type: string }): boolean {
  * Parts the base leaves standalone keep their standalone path. Recomputed
  * per message render (no memo fingerprint — the tree is small and streams),
  * which keeps the helper's registry-driven standalone resolution intact. */
-function useMessageGroupBy() {
-  return useMemo(
-    (): ((
+function useMessageGroupBy(): (
+  part: PartState,
+  context: GroupByContext
+) => readonly `group-${string}`[] {
+  return useMemo((): ((
+    part: PartState,
+    context: GroupByContext
+  ) => readonly `group-${string}`[]) => {
+    const base = groupPartByType({
+      reasoning: ["group-reasoning"],
+      "tool-call": ["group-tool"],
+      "standalone-tool-call": [],
+    });
+
+    return (
       part: PartState,
       context: GroupByContext
-    ) => readonly `group-${string}`[]) => {
-      const base = groupPartByType({
-        reasoning: ["group-reasoning"],
-        "tool-call": ["group-tool"],
-        "standalone-tool-call": [],
-      });
+    ): readonly `group-${string}`[] => {
+      const path = base(part, context);
 
-      return (part, context): readonly `group-${string}`[] => {
-        const path = base(part, context);
+      if (path.length === 0) return path;
 
-        if (path.length === 0) return path;
+      if (joinsComputerRunPart(part) || part.type === "reasoning") {
+        return ["group-computer-run", ...path];
+      }
 
-        if (joinsComputerRunPart(part) || part.type === "reasoning") {
-          return ["group-computer-run", ...path];
-        }
-
-        return path;
-      };
-    },
-    []
-  );
+      return path;
+    };
+  }, []);
 }
 
 /** Schemes/fragments that make a markdown href an external navigation
@@ -346,7 +354,8 @@ const STREAM_COMPONENTS: Components = {
  */
 function ChatMarkdownLink(props: ComponentPropsWithoutRef<"a">): ReactElement {
   const activeAgentID = useChatStore((s: ExtendedChatStore) => s.activeAgentID);
-  const openPanelTab = useChatStore((s: ExtendedChatStore) => s.openPanelTab);
+  // The tab state lives in the panel kit's store now (add-panel-host D3).
+  const openTab = usePanelStore((s: PanelStoreState) => s.open);
 
   const href = props.href ?? "";
 
@@ -371,7 +380,7 @@ function ChatMarkdownLink(props: ComponentPropsWithoutRef<"a">): ReactElement {
       className="cursor-pointer text-left text-accenttext underline underline-offset-2 hover:opacity-80"
       data-testid={`md-link-${href}`}
       title="Preview in the right panel"
-      onClick={() => openPanelTab(workspaceFileTab(activeAgentID, relPath))}
+      onClick={() => openTab(workspaceFileTab(activeAgentID, relPath))}
     >
       {props.children}
     </button>
@@ -422,6 +431,17 @@ function compactionTokens(
     isNumber(data.tokens_before) &&
     isNumber(data.tokens_after)
   );
+}
+
+/** Reads the compaction payload's checkpoint summary (add-manual-compaction
+ * design D2: no checkpoint-fetch binding — the marker event's own payload
+ * carries the text, so the reveal is a pure client-local read): the record
+ * shape the D2 mapping mints for data-compaction parts ({ summary }); a
+ * degraded or pre-summary payload (the field is `omitempty` on the binding)
+ * fails the guard and renders no control — the same degraded-payload rule
+ * the token guard follows. */
+function compactionSummary(data: unknown): data is { summary: string } {
+  return isRecord(data) && isString(data.summary);
 }
 
 /** The classified failure the error card speaks (refine-chat-surface-identity
@@ -544,21 +564,70 @@ function ErrorLine({ message }: { message: string }): ReactElement {
 }
 
 /** The compaction divider between turns: hairlines around the display-grade
- * token estimates (the old CompactionDivider's anatomy). */
+ * token estimates (the old CompactionDivider's anatomy). When the payload
+ * carries the checkpoint's summary (add-manual-compaction design D2: the
+ * marker event's own payload), a quiet toggle reveals the text below the
+ * divider — the error card's details-disclosure interaction, re-voiced for
+ * the spec's "Compaction marker summary affordance". The reveal is pure
+ * local view state: nothing reaches the model's working context or the
+ * stored log, so there is nothing to persist. */
 function CompactionLine({ data }: { data: unknown }): ReactElement | null {
+  // The reveal state sits above the tokens guard: hooks must not sit behind
+  // a conditional return (the ArtifactsLine rule).
+  const [summaryOpen, setSummaryOpen] = useState(false);
+
   if (!compactionTokens(data)) return null;
+
+  const summary = compactionSummary(data) ? data.summary : "";
+
+  // A payload without summary text (degraded or pre-summary): exactly the
+  // bare divider, no control.
+  if (summary === "") {
+    return (
+      <div
+        className="flex items-center gap-3 px-2 py-1"
+        data-testid="entry-compaction"
+      >
+        <span className="h-px flex-1 bg-line" />
+        <span className="text-xs text-muted">
+          Context compacted · {formatTokens(data.tokens_before)} →{" "}
+          {formatTokens(data.tokens_after)} tokens
+        </span>
+        <span className="h-px flex-1 bg-line" />
+      </div>
+    );
+  }
 
   return (
     <div
-      className="flex items-center gap-3 px-2 py-1"
+      className="flex flex-col gap-1 px-2 py-1"
       data-testid="entry-compaction"
     >
-      <span className="h-px flex-1 bg-line" />
-      <span className="text-xs text-muted">
-        Context compacted · {formatTokens(data.tokens_before)} →{" "}
-        {formatTokens(data.tokens_after)} tokens
-      </span>
-      <span className="h-px flex-1 bg-line" />
+      <div className="flex items-center gap-3">
+        <span className="h-px flex-1 bg-line" />
+        <span className="text-xs text-muted">
+          Context compacted · {formatTokens(data.tokens_before)} →{" "}
+          {formatTokens(data.tokens_after)} tokens
+        </span>
+        <button
+          type="button"
+          aria-expanded={summaryOpen}
+          data-testid="compaction-summary-toggle"
+          onClick={() => setSummaryOpen((open: boolean): boolean => !open)}
+          className={ACTION_CLASS}
+        >
+          {summaryOpen ? "Hide summary" : "View summary"}
+        </button>
+        <span className="h-px flex-1 bg-line" />
+      </div>
+      {summaryOpen && (
+        <p
+          className="text-fg2 max-h-64 overflow-y-auto whitespace-pre-wrap break-words border-s-2 border-line ps-3 text-xs leading-relaxed"
+          data-testid="compaction-summary-text"
+        >
+          {summary}
+        </p>
+      )}
     </div>
   );
 }
@@ -588,11 +657,19 @@ function artifactsPayload(
  * workspace-file preview tab, the same call ChatMarkdownLink makes; with no
  * active agent the chips render non-interactive. A Save As affordance
  * (add-artifact-save-as design D4) rides each chip when an active agent
- * exists: the plain base name exports through the host's save dialog, the
+ * exists AND the host advertises save-dialog (add-host-capabilities task
+ * 3.3): the plain base name exports through the host's save dialog, the
  * open session locating the generation's session-scoped artifacts home. */
 function ArtifactsLine({ data }: { data: unknown }): ReactElement | null {
   const activeAgentID = useChatStore((s: ExtendedChatStore) => s.activeAgentID);
-  const openPanelTab = useChatStore((s: ExtendedChatStore) => s.openPanelTab);
+  // The tab state lives in the panel kit's store now (add-panel-host D3).
+  const openTab = usePanelStore((s: PanelStoreState) => s.open);
+
+  // The save-dialog capability gate (add-host-capabilities task 3.3): the
+  // chip disappears on hosts without the dialog binding — hidden before it
+  // can be invoked, never shown and then failed. The hook sits BEFORE the
+  // early return below; hooks must not sit behind one.
+  const { has } = useCapabilities();
 
   if (!artifactsPayload(data)) return null;
 
@@ -604,10 +681,10 @@ function ArtifactsLine({ data }: { data: unknown }): ReactElement | null {
         activeAgentID === null
           ? undefined
           : (path: string): void =>
-              openPanelTab(workspaceFileTab(activeAgentID, path))
+              openTab(workspaceFileTab(activeAgentID, path))
       }
       onSaveAs={
-        activeAgentID === null
+        activeAgentID === null || !has("save-dialog")
           ? undefined
           : (path: string): void => {
               const name = path.slice(path.lastIndexOf("/") + 1);
@@ -721,10 +798,17 @@ function ComputerRunGroup({
 
   const hasComputer = useMemo((): boolean => {
     for (const index of group.indices) {
-      const part = parts[index] as { type?: string; toolName?: string } | undefined;
+      // SAFETY: the message content array's parts are union-typed at the
+      // primitive boundary; the probe only reads the type/toolName fields
+      // and treats absence as undefined.
+      const part = parts[index] as
+        | { type?: string; toolName?: string }
+        | undefined;
 
       if (
         part?.type === "tool-call" &&
+        // SAFETY: the guard above proved the part is a tool-call, the
+        // narrower shape joinsComputerRunPart asserts on.
         joinsComputerRunPart(part as { type: string })
       ) {
         return true;
@@ -745,6 +829,12 @@ export function ChatAssistantMessage(): ReactElement {
   const content = useAuiState((s: AssistantState) => s.message.content);
   const lead = content[0];
 
+  // Hooks stay above the compaction early return: a hook behind a
+  // conditional return violates the rules of hooks (the scheme factory is
+  // side-effect-free and its memo runs once per instance either way, so the
+  // compaction path is unaffected).
+  const groupBy = useMessageGroupBy();
+
   if (
     lead !== undefined &&
     lead.type === "data" &&
@@ -757,8 +847,6 @@ export function ChatAssistantMessage(): ReactElement {
       </div>
     );
   }
-
-  const groupBy = useMessageGroupBy();
 
   return (
     <div className="group/msg group/answer relative">
@@ -808,7 +896,9 @@ export function ChatAssistantMessage(): ReactElement {
               case "group-tool":
                 return <ChatToolGroup group={part}>{children}</ChatToolGroup>;
               case "group-computer-run":
-                return <ComputerRunGroup group={part}>{children}</ComputerRunGroup>;
+                return (
+                  <ComputerRunGroup group={part}>{children}</ComputerRunGroup>
+                );
               case "text":
                 return part.status?.type === "running" ? (
                   <StreamedMarkdown text={part.text} />

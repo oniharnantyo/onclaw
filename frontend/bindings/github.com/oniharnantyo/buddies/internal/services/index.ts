@@ -6,11 +6,13 @@ import * as AppInfo from "./appinfo.js";
 import * as ChannelService from "./channelservice.js";
 import * as ChatService from "./chatservice.js";
 import * as ClipboardService from "./clipboardservice.js";
+import * as DevicesService from "./devicesservice.js";
 import * as GatewayService from "./gatewayservice.js";
 import * as GroupsService from "./groupsservice.js";
 import * as KnowledgeService from "./knowledgeservice.js";
 import * as NotificationsService from "./notificationsservice.js";
 import * as ScheduleService from "./scheduleservice.js";
+import * as ServersService from "./serversservice.js";
 import * as SettingsService from "./settingsservice.js";
 import * as WebhookService from "./webhookservice.js";
 export {
@@ -19,11 +21,13 @@ export {
     ChannelService,
     ChatService,
     ClipboardService,
+    DevicesService,
     GatewayService,
     GroupsService,
     KnowledgeService,
     NotificationsService,
     ScheduleService,
+    ServersService,
     SettingsService,
     WebhookService
 };
@@ -31,6 +35,7 @@ export {
 export type {
     AgentHookAssignment,
     AttachmentContent,
+    BeginTakeoverResult,
     BrowserConfig,
     BrowserProfile,
     BrowserScreenshotContent,
@@ -39,13 +44,22 @@ export type {
     ChannelInput,
     ChannelStateEvent,
     ChannelView,
+    ChatArchiveResult,
+    ChatCompactResult,
     ChromeProfileCandidate,
+    ClientBridgeAnnounceEvent,
+    ClientBridgeResultEvent,
+    ClientPresenceEvent,
     ComputerConfigView,
     ComputerDriverState,
     ComputerPermission,
     ComputerStatus,
+    ConnectLink,
+    ConnectLinkEvent,
     CreateAgentInput,
+    DeviceView,
     DocumentPresetEntry,
+    GatewayEntry,
     GatewayStateEvent,
     GeneratedDocumentContent,
     GroupEvent,
@@ -59,6 +73,7 @@ export type {
     Metadata,
     ModelCapability,
     NotificationOpenEvent,
+    ProbeResult,
     PromptDocuments,
     ProviderInput,
     ProviderModelInput,

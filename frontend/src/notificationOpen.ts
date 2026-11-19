@@ -8,13 +8,29 @@
  * settingsShortcut.ts so the subscription is unit-testable without
  * rendering the shell.
  */
-import type {
-  NotificationOpenEvent,
-} from "./lib/events";
+import type { NotificationOpenEvent } from "./lib/events";
 import type { Session } from "../bindings/github.com/oniharnantyo/buddies/internal/store/models";
 import type { Unsubscribe } from "./lib/transport";
 import { client } from "./lib/client";
 import { useNavStore } from "./stores/nav";
+
+/**
+ * Navigates to the conversation a notification names (add-remote-
+ * notifications task 1.3 shares the desktop click-through's exact target):
+ * kind "group" opens the group view; kind "session" resolves the agent from
+ * the all-agents listing (each row carries its AgentID) before openChat.
+ * Shared by the host's `notifications:open` deep links and the remote
+ * client's own notification activation, so both shapes route identically.
+ */
+export function openConversation(kind: string, id: string): void {
+  if (kind === "group") {
+    useNavStore.getState().openGroup(id);
+
+    return;
+  }
+
+  void openSession(id);
+}
 
 /**
  * Subscribes to the notifications deep-link event; the returned function
@@ -23,16 +39,7 @@ import { useNavStore } from "./stores/nav";
 export function subscribeNotificationOpen(): Unsubscribe {
   return client.notifications.onNotificationOpen(
     (event: NotificationOpenEvent): void => {
-      if (event.kind === "group") {
-        useNavStore.getState().openGroup(event.id);
-
-        return;
-      }
-
-      // kind "session": openChat names the session's agent, and the event
-      // carries only the session id — resolve the agent from the all-agents
-      // listing (each row carries its AgentID) before navigating.
-      void openSession(event.id);
+      openConversation(event.kind, event.id);
     }
   );
 }
@@ -46,6 +53,7 @@ export function subscribeNotificationOpen(): Unsubscribe {
 async function openSession(sessionID: string): Promise<void> {
   try {
     const sessions = await client.chat.allSessions();
+
     const agentID = sessions.find(
       (session: Session): boolean => session.ID === sessionID
     )?.AgentID;

@@ -257,7 +257,7 @@ func TestAgentsService_Delete_InvokesGroupCleanup(t *testing.T) {
 
 	cleaner := &fakeGroupCleaner{st: st}
 	svc := NewAgentsService(st, &fakeGenerator{}, workspaces.NewManager(t.TempDir()),
-		knowledge.NewStore(t.TempDir(), st.Documents()), t.TempDir(), cleaner)
+		knowledge.NewStore(t.TempDir(), st.Documents()), t.TempDir(), nil, nil, cleaner)
 
 	require.NoError(t, svc.Delete(context.Background(), agent.ID))
 	require.Equal(t, []string{agent.ID}, cleaner.called)
@@ -277,7 +277,7 @@ func TestAgentsService_Delete_CleanupFailureAbortsDelete(t *testing.T) {
 
 	cleaner := &fakeGroupCleaner{err: errors.New("group store unavailable")}
 	svc := NewAgentsService(st, &fakeGenerator{}, workspaces.NewManager(t.TempDir()),
-		knowledge.NewStore(t.TempDir(), st.Documents()), t.TempDir(), cleaner)
+		knowledge.NewStore(t.TempDir(), st.Documents()), t.TempDir(), nil, nil, cleaner)
 
 	err := svc.Delete(context.Background(), agent.ID)
 	require.ErrorContains(t, err, "group cleanup")

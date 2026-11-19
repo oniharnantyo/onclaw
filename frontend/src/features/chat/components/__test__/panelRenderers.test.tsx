@@ -31,14 +31,16 @@ import type {
   WorkspaceFileBinaryContent,
 } from "../../../../../bindings/github.com/oniharnantyo/buddies/internal/services/models";
 import type { Client, KnowledgeDocument } from "../../../../lib/client";
+import type { PanelTab } from "../../../panel/types";
 import { knowledgeDocTab } from "../../types";
+import { buddyTab } from "../buddy/BuddyPanel";
 import {
   PANEL_RENDERERS,
   trajectoryTab,
   workspaceFileTab,
 } from "../panelRenderers";
 import { useChatStore } from "../../store";
-import type { Entry, PanelTab } from "../../types";
+import type { Entry } from "../../types";
 import { renderUI } from "../../__test__/test-utils";
 
 /** The jail's refusal wording (backend "workspaces: refused …"). */
@@ -103,6 +105,12 @@ vi.mock("../../../../lib/client", () => ({
     knowledge: {
       content: vi.fn(async (): Promise<string> => ""),
     },
+    // The takeover availability store registers its gateway-presence
+    // subscription at import time (add-client-takeover task 4.1) whenever
+    // this suite pulls in the tool registry's takeover card.
+    events: {
+      onClientPresence: vi.fn((): (() => void) => () => undefined),
+    },
   },
 }));
 
@@ -119,9 +127,9 @@ function renderTab(tab: PanelTab): ReturnType<typeof renderUI> {
 }
 
 /** A workspace-file tab fixture with a stable id (ids are minted by a
- * module-level counter; the renderers never read it). Built as the literal
- * member — the builders' `Omit<PanelTab, "id">` spreads flatten the union —
- * mirroring workspaceFileTab's identity format. */
+ * module-level counter; the renderers never read it). The kit's `scope` is
+ * stamped at open in production; the fixture pins the session lifetime the
+ * chat registrations declare. Mirrors workspaceFileTab's identity format. */
 function fileTab(relPath: string): PanelTab {
   const name = relPath.split("/").filter(Boolean).pop() ?? "Workspace";
 
@@ -131,6 +139,7 @@ function fileTab(relPath: string): PanelTab {
     identity: `workspace-file:a1:${relPath}`,
     title: name,
     data: { agentID: "a1", relPath, name },
+    scope: "session",
   };
 }
 
@@ -147,6 +156,7 @@ function trajTab(): PanelTab {
       taskID: "task-1",
       transcriptPath: ".tasks/t1.output",
     },
+    scope: "session",
   };
 }
 
@@ -181,7 +191,6 @@ beforeEach(() => {
       activeAgentID: "a1",
       activeSessionID: "s1",
       entries: [],
-      panelTabs: [],
       loadingSession: false,
       error: null,
       busy: false,
@@ -215,6 +224,15 @@ describe("panelRenderers — tab builders (design D3)", () => {
       identity: "workspace-file:a1:notes.md",
       title: "notes.md",
       data: { agentID: "a1", relPath: "notes.md", name: "notes.md" },
+    });
+  });
+
+  it("pins the buddy tab's identity to the agent (add-buddy-panel)", () => {
+    expect(buddyTab("a1", "Scout")).toEqual({
+      kind: "buddy",
+      identity: "buddy:a1",
+      title: "Scout",
+      data: { agentID: "a1" },
     });
   });
 });
@@ -372,6 +390,7 @@ function knowledgeTab(filename: string, mime: string): PanelTab {
     identity: "knowledge-doc:d1",
     title: filename,
     data: { docId: "d1", filename, mime },
+    scope: "session",
   };
 }
 

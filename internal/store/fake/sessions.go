@@ -2,6 +2,7 @@ package fake
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"sort"
 	"time"
@@ -41,7 +42,89 @@ func (x sessionsStore) ByID(_ context.Context, id string) (*store.Session, error
 		return nil, fmt.Errorf("session %s: %w", id, store.ErrNotFound)
 	}
 	out := cloneSession(session)
+	out.Preview = x.derivePreview(id)
 	return &out, nil
+}
+
+// derivePreview picks the session's preview from its in-memory event log —
+// the text of the latest user_message or assistant_message event with
+// non-empty text, shaped through store.DerivePreview exactly like the sqlite
+// adapter's SQL derivation (chat-session-previews design D2). The preview is
+// recomputed on every read and never stored, so deleting the log clears it.
+// Callers must hold the store mutex.
+func (x sessionsStore) derivePreview(sessionID string) string {
+	log := x.s.sessionEvents[sessionID]
+	for i := len(log) - 1; i >= 0; i-- {
+		switch log[i].Kind {
+		case "user_message", "assistant_message":
+		default:
+			continue
+		}
+		// The payload is the sessions layer's opaque JSON; its text field is
+		// all a preview ever sees.
+		var payload struct {
+			Text string `json:"text"`
+		}
+		if err := json.Unmarshal(log[i].Payload, &payload); err != nil {
+			continue
+		}
+		if payload.Text == "" {
+			continue
+		}
+		return store.DerivePreview(payload.Text)
+	}
+	return ""
+}
+
+// LiveByAgent returns the agent's live (non-archived) session — the most
+// recently active one when several exist, per the per-agent listing order;
+// ErrNotFound when the agent has none. The fake carries no live-thread
+// constraint on Create (fixtures stage multi-session states the sqlite
+// schema rejects); this read still honors the archived marker.
+func (x sessionsStore) LiveByAgent(_ context.Context, agentID string) (*store.Session, error) {
+	x.s.mu.Lock()
+	defer x.s.mu.Unlock()
+
+	var live []store.Session
+	for _, session := range x.s.sessions {
+		if session.AgentID == agentID && session.ArchivedAt.IsZero() {
+			live = append(live, cloneSession(session))
+		}
+	}
+	if len(live) == 0 {
+		return nil, fmt.Errorf("live session for %s: %w", agentID, store.ErrNotFound)
+	}
+	sort.Slice(live, func(i, j int) bool {
+		if !live[i].LastActivityAt.Equal(live[j].LastActivityAt) {
+			return live[i].LastActivityAt.After(live[j].LastActivityAt)
+		}
+		if !live[i].CreatedAt.Equal(live[j].CreatedAt) {
+			return live[i].CreatedAt.After(live[j].CreatedAt)
+		}
+		return live[i].ID < live[j].ID
+	})
+	out := cloneSession(live[0])
+	out.Preview = x.derivePreview(live[0].ID)
+	return &out, nil
+}
+
+// Archive marks the session archived at at (zero stamped to now): ErrNotFound
+// when the session is absent or already archived, mirroring the sqlite
+// adapter's write.
+func (x sessionsStore) Archive(_ context.Context, id string, at time.Time) error {
+	x.s.mu.Lock()
+	defer x.s.mu.Unlock()
+
+	session, ok := x.s.sessions[id]
+	if !ok || !session.ArchivedAt.IsZero() {
+		return fmt.Errorf("archive session %s: %w", id, store.ErrNotFound)
+	}
+	if at.IsZero() {
+		at = nowUTC()
+	}
+	session.ArchivedAt = at
+	x.s.sessions[id] = session
+	return nil
 }
 
 func (x sessionsStore) ListByAgent(_ context.Context, agentID string) ([]store.Session, error) {
@@ -51,7 +134,9 @@ func (x sessionsStore) ListByAgent(_ context.Context, agentID string) ([]store.S
 	out := make([]store.Session, 0)
 	for _, session := range x.s.sessions {
 		if session.AgentID == agentID {
-			out = append(out, cloneSession(session))
+			row := cloneSession(session)
+			row.Preview = x.derivePreview(session.ID)
+			out = append(out, row)
 		}
 	}
 	// Most recent activity first; created_at DESC then ID break ties
@@ -74,7 +159,9 @@ func (x sessionsStore) List(_ context.Context) ([]store.Session, error) {
 
 	out := make([]store.Session, 0, len(x.s.sessions))
 	for _, session := range x.s.sessions {
-		out = append(out, cloneSession(session))
+		row := cloneSession(session)
+		row.Preview = x.derivePreview(session.ID)
+		out = append(out, row)
 	}
 	// Most recent activity first; created_at DESC then ID break ties
 	// deterministically, mirroring the sqlite adapter's ORDER BY.

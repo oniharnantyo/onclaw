@@ -43,7 +43,6 @@ beforeEach(() => {
     activeAgentID: null,
     activeSessionID: null,
     activeGroupID: "g1",
-    sidebarCollapsed: false,
     busy: false,
     entries: [],
   } as Partial<ReturnType<typeof useChatStore.getState>>);

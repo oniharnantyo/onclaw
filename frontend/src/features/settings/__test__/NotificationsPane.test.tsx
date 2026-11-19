@@ -6,11 +6,16 @@
  * toggles disabled while their stored values ride along. The lib client is
  * mocked wholesale.
  */
-import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vite-plus/test";
 import userEvent from "@testing-library/user-event";
-import type {
-  NotificationSettings,
-} from "../../../../bindings/github.com/oniharnantyo/buddies/internal/store/models";
+import type { NotificationSettings } from "../../../../bindings/github.com/oniharnantyo/buddies/internal/store/models";
 import type { Client } from "../../../lib/client";
 
 import NotificationsPane from "../components/NotificationsPane";
@@ -94,7 +99,9 @@ describe("NotificationsPane", () => {
     );
 
     expect(await findByTestId("notifications-pane")).toBeTruthy();
-    expect(mockedClient.notifications.getNotificationSettings).toHaveBeenCalled();
+    expect(
+      mockedClient.notifications.getNotificationSettings
+    ).toHaveBeenCalled();
 
     // The master and the loaded category values ride the persisted row.
     expect(
@@ -165,6 +172,9 @@ describe("NotificationsPane", () => {
     // …every category toggle renders disabled (visually inactive)…
     for (const field of ["turns", "attention", "schedules", "groups"]) {
       const toggle = categoryToggle({ getByTestId }, field);
+
+      // SAFETY: the toggle test id targets the pane's Toggle, which renders
+      // a <button> — the assertion reads the disabled flag off it.
       expect((toggle as HTMLButtonElement).disabled).toBe(true);
     }
 
@@ -191,12 +201,13 @@ describe("NotificationsPane", () => {
 
     const turns = categoryToggle({ getByTestId }, "turns");
 
+    // SAFETY: as above — the toggle test id targets a rendered <button>.
     expect((turns as HTMLButtonElement).disabled).toBe(false);
     expect(turns.getAttribute("aria-checked")).toBe("true");
     // Two saves: master off, then master on.
-    expect(mockedClient.notifications.saveNotificationSettings).toHaveBeenCalledTimes(
-      2
-    );
+    expect(
+      mockedClient.notifications.saveNotificationSettings
+    ).toHaveBeenCalledTimes(2);
   });
 
   it("shows the load failure and renders no rows", async () => {
@@ -231,5 +242,166 @@ describe("NotificationsPane", () => {
     expect(
       categoryToggle({ getByTestId }, "turns").getAttribute("aria-checked")
     ).toBe("true");
+  });
+});
+
+/**
+ * The client-local browser-notifications row (add-remote-notifications
+ * tasks 2.1–2.3): the toggle is per-device (localStorage, never the synced
+ * row), the first enable asks the browser for permission, the row shows the
+ * honest state, and denied/unsupported degrade silently — no error alert,
+ * no re-prompt.
+ */
+class FakeBrowserNotification {
+  static permission = "default";
+  static requestPermission = vi.fn(
+    async (): Promise<string> => FakeBrowserNotification.permission
+  );
+
+  constructor(
+    public title: string,
+    public options?: NotificationOptions
+  ) {}
+}
+
+describe("NotificationsPane browser notifications", () => {
+  const flush = (): Promise<void> =>
+    new Promise((resolve: () => void) => setTimeout(resolve, 0));
+
+  beforeEach(() => {
+    saved = makeSettings();
+    vi.clearAllMocks();
+    window.localStorage.clear();
+    FakeBrowserNotification.permission = "default";
+    // SAFETY: jsdom ships no Notification; defineProperty plants the fake
+    // without fighting lib.dom's `typeof Notification` typing.
+    Object.defineProperty(window, "Notification", {
+      configurable: true,
+      writable: true,
+      value: FakeBrowserNotification,
+    });
+  });
+
+  afterEach(() => {
+    Reflect.deleteProperty(window, "Notification");
+  });
+
+  async function renderPane(): Promise<{
+    container: HTMLElement;
+    getByTestId: (id: string) => HTMLElement;
+    findByTestId: (id: string) => Promise<HTMLElement>;
+    queryByTestId: (id: string) => HTMLElement | null;
+  }> {
+    return renderUI(<NotificationsPane pane={pane} />);
+  }
+
+  it("renders the never-requested state as an off toggle with the ask hint", async () => {
+    const { getByTestId, findByTestId } = await renderPane();
+
+    await findByTestId("notifications-pane");
+
+    const toggle = getByTestId("notifications-toggle-client");
+
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    expect(getByTestId("notifications-client").textContent).toContain(
+      "ask this browser"
+    );
+  });
+
+  it("requests permission on first enable and shows the granted state", async () => {
+    FakeBrowserNotification.permission = "granted";
+    const user = userEvent.setup();
+    const { getByTestId, findByTestId } = await renderPane();
+
+    await findByTestId("notifications-pane");
+
+    await user.click(getByTestId("notifications-toggle-client"));
+    await flush();
+
+    expect(FakeBrowserNotification.requestPermission).toHaveBeenCalledTimes(1);
+    expect(
+      getByTestId("notifications-toggle-client").getAttribute("aria-checked")
+    ).toBe("true");
+    expect(getByTestId("notifications-client").textContent).toContain(
+      "raises gateway notifications"
+    );
+    // Client-local storage, never the synced row.
+    expect(window.localStorage.getItem("buddies.remoteNotifications")).toBe(
+      "true"
+    );
+    expect(
+      mockedClient.notifications.saveNotificationSettings
+    ).not.toHaveBeenCalled();
+  });
+
+  it("shows the denied state honestly and degrades silently", async () => {
+    FakeBrowserNotification.permission = "denied";
+    const user = userEvent.setup();
+
+    const { container, getByTestId, findByTestId, queryByTestId } =
+      await renderPane();
+
+    await findByTestId("notifications-pane");
+
+    await user.click(getByTestId("notifications-toggle-client"));
+    await flush();
+
+    // The toggle stays off and the row names the denial…
+    expect(
+      getByTestId("notifications-toggle-client").getAttribute("aria-checked")
+    ).toBe("false");
+    expect(getByTestId("notifications-client").textContent).toContain("denied");
+
+    // …the toggle is never persisted…
+    expect(
+      window.localStorage.getItem("buddies.remoteNotifications")
+    ).toBeNull();
+
+    // …and the degradation is silent: no error alert anywhere in the pane
+    // (the container, not the whole document — renderUI leaves earlier
+    // tests' containers mounted).
+    expect(queryByTestId("notifications-save-error")).toBeNull();
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it("renders an unsupported browser as a disabled toggle", async () => {
+    Reflect.deleteProperty(window, "Notification");
+    const { getByTestId, findByTestId } = await renderPane();
+
+    await findByTestId("notifications-pane");
+
+    // SAFETY: the toggle test id targets the pane's Toggle, which renders
+    // a <button> — the assertion reads the disabled flag off it.
+    const toggle = getByTestId(
+      "notifications-toggle-client"
+    ) as HTMLButtonElement;
+
+    expect(toggle.disabled).toBe(true);
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    expect(getByTestId("notifications-client").textContent).toContain(
+      "does not support notifications"
+    );
+  });
+
+  it("turns off silently and keeps the synced settings untouched", async () => {
+    FakeBrowserNotification.permission = "granted";
+    window.localStorage.setItem("buddies.remoteNotifications", "true");
+    const user = userEvent.setup();
+    const { getByTestId, findByTestId } = await renderPane();
+
+    await findByTestId("notifications-pane");
+
+    await user.click(getByTestId("notifications-toggle-client"));
+    await flush();
+
+    expect(
+      getByTestId("notifications-toggle-client").getAttribute("aria-checked")
+    ).toBe("false");
+    expect(window.localStorage.getItem("buddies.remoteNotifications")).toBe(
+      "false"
+    );
+    expect(
+      mockedClient.notifications.saveNotificationSettings
+    ).not.toHaveBeenCalled();
   });
 });

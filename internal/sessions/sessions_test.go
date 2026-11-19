@@ -213,3 +213,87 @@ func TestService_AllSessions(t *testing.T) {
 	require.Equal(t, first.ID, list[0].ID, "latest activity first")
 	require.Equal(t, second.ID, list[1].ID)
 }
+
+// TestService_LiveSession covers the live-thread read
+// (adopt-single-thread-per-agent task 1.3): zero sessions, one live, and
+// several rows with exactly the most-recently-active live one resolve; the
+// archived marker is stamped on Archive and respected by the read.
+func TestService_LiveSession(t *testing.T) {
+	ctx := context.Background()
+	svc, _ := newService(t)
+
+	// Zero: an agent without any session resolves to (zero, false, nil).
+	got, ok, err := svc.LiveSession(ctx, "agent-none")
+	require.NoError(t, err)
+	require.False(t, ok)
+	require.Zero(t, got)
+
+	// One: a single live session resolves as the live thread.
+	first, err := svc.CreateSession(ctx, "agent-1", "")
+	require.NoError(t, err)
+	got, ok, err = svc.LiveSession(ctx, "agent-1")
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, first.ID, got.ID)
+	require.True(t, got.ArchivedAt.IsZero(), "a live session reads back unstamped")
+
+	// Many: several rows for the agent, only the most recently active is
+	// live — the read picks it, the others read archived.
+	second, err := svc.CreateSession(ctx, "agent-1", "")
+	require.NoError(t, err)
+	require.NoError(t, svc.Archive(ctx, first.ID))
+	third, err := svc.CreateSession(ctx, "agent-1", "")
+	require.NoError(t, err)
+	require.NoError(t, svc.Archive(ctx, second.ID))
+
+	got, ok, err = svc.LiveSession(ctx, "agent-1")
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, third.ID, got.ID, "the newest session is the live thread")
+
+	// Archiving the last live session empties the live thread again.
+	require.NoError(t, svc.Archive(ctx, third.ID))
+	got, ok, err = svc.LiveSession(ctx, "agent-1")
+	require.NoError(t, err)
+	require.False(t, ok)
+	require.Zero(t, got)
+
+	// Double-archive is the not-found sentinel.
+	require.ErrorIs(t, svc.Archive(ctx, third.ID), store.ErrNotFound)
+	require.ErrorIs(t, svc.Archive(ctx, "nope"), store.ErrNotFound)
+}
+
+// TestService_SessionsByAgentHidesArchived pins the chat surface's read
+// (adopt-single-thread-per-agent task 1.3): archived sessions are excluded
+// from the per-agent listing, while AllSessions still returns them.
+func TestService_SessionsByAgentHidesArchived(t *testing.T) {
+	ctx := context.Background()
+	svc, _ := newService(t)
+
+	first, err := svc.CreateSession(ctx, "agent-1", "")
+	require.NoError(t, err)
+	second, err := svc.CreateSession(ctx, "agent-1", "")
+	require.NoError(t, err)
+
+	list, err := svc.SessionsByAgent(ctx, "agent-1")
+	require.NoError(t, err)
+	require.Len(t, list, 2, "both live sessions list (the fake carries no live-thread constraint)")
+
+	require.NoError(t, svc.Archive(ctx, second.ID))
+	list, err = svc.SessionsByAgent(ctx, "agent-1")
+	require.NoError(t, err)
+	require.Len(t, list, 1, "the archived session is hidden")
+	require.Equal(t, first.ID, list[0].ID)
+
+	// Archiving the rest empties the listing without nil-ing it.
+	require.NoError(t, svc.Archive(ctx, first.ID))
+	list, err = svc.SessionsByAgent(ctx, "agent-1")
+	require.NoError(t, err)
+	require.NotNil(t, list)
+	require.Empty(t, list)
+
+	// AllSessions keeps every row — the archived rows stay reachable.
+	all, err := svc.AllSessions(ctx)
+	require.NoError(t, err)
+	require.Len(t, all, 2)
+}

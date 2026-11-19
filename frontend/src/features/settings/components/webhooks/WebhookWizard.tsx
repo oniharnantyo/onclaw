@@ -129,12 +129,15 @@ export function WebhookWizard({
 
   // Basics.
   const [name, setName] = useState(endpoint?.name ?? "");
+
   const [targetValue, setTargetValue] = useState((): string => {
     if (endpoint === null) return "";
+
     if (endpoint.agentId !== "") return `agent:${endpoint.agentId}`;
 
     return endpoint.groupId === "" ? "" : `group:${endpoint.groupId}`;
   });
+
   const [prompt, setPrompt] = useState(endpoint?.prompt ?? "");
   const [agents, setAgents] = useState<Agent[]>([]);
   const [groups, setGroups] = useState<AgentGroup[]>([]);
@@ -145,10 +148,12 @@ export function WebhookWizard({
     const rows = endpoint?.verifiers ?? [];
 
     if (rows.length === 0) return "";
+
     if (rows.length === 1 && rows[0].preset !== "") return rows[0].preset;
 
     return CUSTOM_CARD;
   });
+
   const [drafts, setDrafts] = useState<VerifierDraft[]>((): VerifierDraft[] =>
     (endpoint?.verifiers ?? []).map((row): VerifierDraft => draftFromView(row))
   );
@@ -159,6 +164,7 @@ export function WebhookWizard({
     const rows = endpoint?.verifiers ?? [];
 
     if (rows.length === 1 && rows[0].preset !== "") return rows[0].preset;
+
     if (rows.length > 0) return CUSTOM_CARD;
 
     return "";
@@ -213,8 +219,10 @@ export function WebhookWizard({
     const errors: FieldErrors = {};
 
     if (!name.trim()) errors.name = "An endpoint name is required.";
+
     if (targetValue === "")
       errors.target = "Pick the agent or group this endpoint triggers.";
+
     if (!prompt.trim())
       errors.prompt =
         "A prompt template is required — the delivery's payload rides it as a fenced block.";

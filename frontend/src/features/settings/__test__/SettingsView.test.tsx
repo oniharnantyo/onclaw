@@ -137,12 +137,13 @@ type MockedClient = Client & {
 // SAFETY: the client module is mocked with vi.fn members above.
 const mockedClient = client as MockedClient;
 
-/** Sidebar order is the grouped nav order: Notifications under APP
- * (add-desktop-notifications 6.1) leads, then Providers, Integrations,
- * Channels, Browser Use, Computer Use, and the AUTOMATION panes (Skills,
- * Tools, Hooks, MCP). */
+/** Sidebar order is the grouped nav order: Notifications and Devices under
+ * APP (add-desktop-notifications 6.1, add-device-pairing tasks 3.2) lead,
+ * then Providers, Integrations, Channels, Browser Use, Computer Use, and the
+ * AUTOMATION panes (Skills, Tools, Hooks, MCP). */
 const navItemIds = [
   "settings-nav-item-notifications",
+  "settings-nav-item-devices",
   "settings-nav-item-providers",
   "settings-nav-item-integrations",
   "settings-nav-item-channels",
@@ -190,6 +191,7 @@ describe("SettingsView", () => {
     const sections = ["app", "models", "integrations", "automation"].map((id) =>
       getByTestId(`settings-nav-section-${id}`)
     );
+
     for (const el of sections) {
       expect(el).toBeTruthy();
     }
@@ -240,15 +242,19 @@ describe("SettingsView", () => {
       "settings-nav-item-mcp",
     ]);
 
-    // The APP section (add-desktop-notifications 6.1) leads the sidebar
-    // with the Notifications pane.
+    // The APP section (add-desktop-notifications 6.1) leads the sidebar with
+    // the Notifications pane, followed by the Devices pane (add-device-
+    // pairing tasks 3.2).
     const appItems = Array.from(
       getByTestId("settings-nav-section-app").querySelectorAll(
         "[data-testid^='settings-nav-item-']"
       )
     ).map((el: Element): string => el.getAttribute("data-testid") ?? "");
 
-    expect(appItems).toEqual(["settings-nav-item-notifications"]);
+    expect(appItems).toEqual([
+      "settings-nav-item-notifications",
+      "settings-nav-item-devices",
+    ]);
   });
 
   it("switches the content pane when a sidebar entry is selected", async () => {

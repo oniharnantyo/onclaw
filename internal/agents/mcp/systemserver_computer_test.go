@@ -31,8 +31,22 @@ func TestSystemComputerUseRefMatchesContract(t *testing.T) {
 		"computer-mcp",
 		"--socket", "/data/computer/cua-driver.sock",
 		"--computer-dir", "/data/computer",
-		"--ready", "true",
+		"--ready=true",
 	}, ref.Conn.Args, "the child argv must match the spawn contract exactly")
+}
+
+// TestSystemComputerUseRefFalseReadyStaysAttached pins the bool-flag form:
+// a false verdict must reach the child as ready=false — urfave/cli v3 bools
+// never consume a following token, so a detached "false" would parse the
+// bare flag as true (the add-client-takeover 5.3 smoke's found bug class).
+func TestSystemComputerUseRefFalseReadyStaysAttached(t *testing.T) {
+	ref := systemComputerUseRef("/usr/local/bin/buddies", ComputerServerConfig{
+		SocketPath:  "/data/computer/cua-driver.sock",
+		ComputerDir: "/data/computer",
+		Ready:       false,
+	})
+	require.Contains(t, ref.Conn.Args, "--ready=false",
+		"the false verdict must ride the attached form, never a detachable token")
 }
 
 // TestSystemComputerUseRegistryEntry pins the registry addition: computer-use

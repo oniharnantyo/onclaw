@@ -123,9 +123,7 @@ function ThreadIntro(): ReactElement | null {
 
   const agents = useChatStore((s: ExtendedChatStore) => s.agents);
 
-  const activeAgentID = useChatStore(
-    (s: ExtendedChatStore) => s.activeAgentID
-  );
+  const activeAgentID = useChatStore((s: ExtendedChatStore) => s.activeAgentID);
 
   const empty = useAuiState(
     (s: AssistantState) => s.thread.messages.length === 0
@@ -190,7 +188,7 @@ function TranscriptLog({ children }: { children: ReactNode }): ReactElement {
       role="log"
       aria-busy={isRunning || undefined}
       className={cn(
-        "mx-auto flex w-full max-w-3xl flex-col gap-3 px-4 py-4",
+        "mx-auto flex w-full max-w-3xl flex-col gap-3 px-3 py-3",
         // The intro's column centers in the viewport: min-height resolves
         // against the definite-height scrollport (the vendored
         // thread.aui.tsx column idiom), so the greeting lands mid-viewport.

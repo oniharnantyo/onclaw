@@ -24,7 +24,7 @@ type RootRef = { current: Root | null };
 
 type Bound = BoundFunctions<typeof queries>;
 
-type RenderResult = { [K in keyof Bound]: Bound[K] } & {
+export type RenderResult = { [K in keyof Bound]: Bound[K] } & {
   container: HTMLElement;
   unmount: () => Promise<void>;
   rerender: (ui: React.ReactElement) => Promise<void>;

@@ -36,6 +36,7 @@ import {
   ToolStatus,
 } from "../../../../../bindings/github.com/oniharnantyo/buddies/internal/sessions/models";
 import { dismissToast, getToasts } from "../../../../lib/toasts";
+import { usePanelStore } from "../../../panel/store";
 import { fold } from "./harness";
 import { useChatStore } from "../../store";
 
@@ -110,8 +111,11 @@ function stubClipboard(writeText?: (text: string) => Promise<void>): void {
 
 let h: ThreadHarness | null = null;
 
-async function mount(entries: ReturnType<typeof fold>): Promise<ThreadHarness> {
-  h = await renderThread(entries);
+async function mount(
+  entries: ReturnType<typeof fold>,
+  options: Parameters<typeof renderThread>[1] = {}
+): Promise<ThreadHarness> {
+  h = await renderThread(entries, options);
 
   return h;
 }
@@ -570,7 +574,7 @@ describe("markdown links (chat-panels 'Preview sources')", () => {
       );
     });
 
-    const tabs = useChatStore.getState().panelTabs;
+    const tabs = usePanelStore.getState().tabs;
 
     expect(tabs).toHaveLength(1);
     expect(tabs[0]).toMatchObject({
@@ -587,7 +591,7 @@ describe("markdown links and the reasoning disclosure (ported scenarios)", () =>
   it("leaves external URLs as plain links and opens no preview tab", async () => {
     // The panel tabs are store state the earlier suites left behind; the
     // assertion is about what THIS render opens.
-    useChatStore.setState({ panelTabs: [] });
+    usePanelStore.setState({ tabs: [] });
 
     await mount(
       settledTurn("see [the docs](https://example.com/docs) for more")
@@ -601,7 +605,7 @@ describe("markdown links and the reasoning disclosure (ported scenarios)", () =>
     expect(link?.getAttribute("target")).toBe("_blank");
     // A foreign scheme is a navigation target, not a workspace path: no
     // preview tab is opened.
-    expect(useChatStore.getState().panelTabs).toHaveLength(0);
+    expect(usePanelStore.getState().tabs).toHaveLength(0);
   });
 
   it("keeps the reasoning collapsed until its disclosure is toggled", async () => {
@@ -825,5 +829,64 @@ describe("the error card (refine-chat-surface-identity tasks 3.1–3.3, design D
     expect(screen.getByTestId("entry-error-details").textContent).toBe(
       RAW_CONTEXT
     );
+  });
+});
+
+describe("the artifacts Save-As chip (add-host-capabilities task 3.3)", () => {
+  /** A completed turn whose turn_completed carries one generated artifact —
+   * the stamped entry the runtime mapping mints the trailing data-artifacts
+   * part (and so the chips row) from. */
+  function artifactTurn(): ReturnType<typeof fold> {
+    return fold(
+      ev(Kind.KindUserMessage, { text: "make a doc", turn_id: "t1" }),
+      ev(Kind.KindAssistantMessage, { text: "done", turn_id: "t1" }),
+      ev(Kind.KindTurnCompleted, {
+        turn_id: "t1",
+        artifacts: [{ path: "report.pdf", size: 2048 }],
+      })
+    );
+  }
+
+  it("appears when the host advertises save-dialog and an agent is active", async () => {
+    useChatStore.setState({ activeAgentID: "a1" });
+
+    const mounted = await mount(artifactTurn(), {
+      capabilities: [
+        "clipboard",
+        "files-v1",
+        "notifications",
+        "save-dialog",
+        "theme",
+      ],
+    });
+
+    await waitFor((): void => {
+      expect(screen.getByTestId("artifact-save-as")).toBeTruthy();
+    });
+    expect(screen.getByTestId("entry-artifacts")).toBeTruthy();
+
+    await mounted.unmount();
+    h = null;
+  });
+
+  it("stays hidden when the host's capability set lacks save-dialog", async () => {
+    useChatStore.setState({ activeAgentID: "a1" });
+
+    const mounted = await mount(artifactTurn(), {
+      capabilities: ["files-v1", "notifications"],
+    });
+
+    // The provider's read has settled (the act flushes drain the resolved
+    // probe and its re-render); the chips row renders, the Save-As chip
+    // does not — hidden before it could be invoked, never shown then
+    // failed.
+    await act(async () => {});
+    await act(async () => {});
+
+    expect(screen.getByTestId("entry-artifacts")).toBeTruthy();
+    expect(screen.queryByTestId("artifact-save-as")).toBeNull();
+
+    await mounted.unmount();
+    h = null;
   });
 });

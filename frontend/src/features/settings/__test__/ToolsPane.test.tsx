@@ -76,6 +76,7 @@ vi.mock("../../../lib/client", () => ({
               const prev = (chain.entries ?? []).find(
                 (e: WebSearchChainEntry): boolean => e.id === entry.id
               );
+
               const keySet =
                 entry.api_key !== undefined && entry.api_key !== ""
                   ? true
@@ -601,6 +602,7 @@ describe("ToolsPane", () => {
     await user.click(getByTestId("btn-tool-config-save"));
 
     expect(mockedClient.settings.saveWebSearchConfig).toHaveBeenCalledTimes(1);
+
     const payload = mockedClient.settings.saveWebSearchConfig.mock
       .calls[0][0] as WebSearchConfigInput;
 

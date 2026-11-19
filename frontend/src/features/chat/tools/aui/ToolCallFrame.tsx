@@ -5,21 +5,29 @@
  * the card paints its OWN line: it consumes no surface (not `surfaces.paper`
  * any more), the tool name recedes to the muted foreground, the sentence
  * carries the payload, and the body opens under a left hairline rail.
- * Header: icon + display name
+ * Header: a leading status glyph (spec chat-tool-cards "Status glyph and
+ * micro-stat", design D4 — done mark, running chevron, paused mark, failed
+ * mark, replacing the state words and badges the header carried; the paused
+ * state is the paused-step pairing's hook), icon + display name
  * (raw name for unknown tools), a one-line sentence only for known tools
- * (intent while running, outcome after), latency only when a timing exists,
- * a running label without a spinner plus a live elapsed clock, and failure
- * styling with the error readable in the body. Body: labeled arguments and
+ * (intent while running, outcome after), and the right micro-stat — the
+ * call's latency when a timing exists, else the compact count the tool's
+ * display mapping derives, else nothing — plus a live elapsed clock while
+ * running, and failure styling with the error readable in the body.
+ * Body: labeled arguments and
  * result sections via the shaped body, the >10-line clamp, and a raw toggle
  * showing the delivered strings verbatim. Collapse state persists through
  * tools/collapse.ts (start collapsed; edit/write auto-open once on the
  * running→completed edge; an explicit close wins); the card updates in place
  * keyed by its tool call id. Approval parts render the approval gate
- * (task 4.4) instead of the tool card.
+ * (task 4.4) instead of the tool card — the pending gate bound beneath its
+ * paused step as one region (task 3.3, spec chat-tool-cards "Paused step
+ * pairing with its approval card"), a decided gate alone.
  */
 import { useEffect, useMemo, useReducer, useState } from "react";
 import type { ReactElement } from "react";
-import { ChevronRightIcon } from "lucide-react";
+import { CheckIcon, ChevronRightIcon, PauseIcon, XIcon } from "lucide-react";
+import type { LucideIcon } from "lucide-react";
 import {
   useToolCallElapsed,
   type ToolCallMessagePartProps,
@@ -51,6 +59,7 @@ import {
   formatElapsed,
   formatLatency,
   parseSentenceMarkup,
+  toolCount,
   toolDisplayInfo,
   toolSentence,
   type SentenceSegment,
@@ -137,12 +146,65 @@ function Sentence({
   );
 }
 
+/** The four states the leading status glyph renders (design D4): the call's
+ * state carried on the quiet line ahead of the disclosure control — paused
+ * while the turn parks on the call's pending approval, the hook the
+ * paused-step pairing (task 3.3) binds its approval card to. */
+type GlyphState = "done" | "running" | "paused" | "failed";
+
+/** The lucide mark and status tint of each glyph state (token families
+ * only — fix-ui-audit-findings design D2; quiet sizes on the quiet line). */
+const GLYPH_MARKS: Record<GlyphState, { icon: LucideIcon; tint: string }> = {
+  done: { icon: CheckIcon, tint: "text-successtext" },
+  running: { icon: ChevronRightIcon, tint: "text-muted-foreground" },
+  paused: { icon: PauseIcon, tint: "text-warntext" },
+  failed: { icon: XIcon, tint: "text-dangertext" },
+};
+
+/** The leading status glyph: the quiet mark extending the header line —
+ * replacing the state words and badge the header carried (design D4
+ * "glyphs replace, not add"). The running chevron's pulse is the only
+ * motion, flattened under reduced motion (the styles.css global guard is
+ * the CSS-level backstop). */
+function ToolGlyph({
+  state,
+  reducedMotion,
+  testId,
+}: {
+  state: GlyphState;
+  reducedMotion: boolean;
+  testId: string;
+}): ReactElement {
+  const { icon: Mark, tint } = GLYPH_MARKS[state];
+
+  return (
+    <span
+      aria-label={state}
+      className={cn("flex shrink-0 items-center", tint)}
+      data-glyph-state={state}
+      data-reduced-motion={reducedMotion ? "true" : "false"}
+      data-testid={testId}
+      role="img"
+    >
+      <Mark
+        aria-hidden={true}
+        className={cn(
+          "size-3",
+          state === "running" && !reducedMotion && "animate-pulse"
+        )}
+      />
+    </span>
+  );
+}
+
 /** The card shell every renderer mounts: header chrome, collapse
  * persistence, raw toggle, boundary, and the approval detour — routed by the
  * approval's display (add-browser-login-handover, design D6): "text" is the
  * masked secret card, a "decision" request carrying the attention marker is
- * the takeover card, and everything else is the shell-command approval
- * gate. */
+ * the takeover card, everything else the shell-command approval gate — and
+ * a gate still pending parks the turn, so it renders as the paused-step
+ * pairing's bound region (task 3.3) instead of standing alone. A recorded
+ * decision keeps the gate alone, per its own retirement rules. */
 export function ToolCard({
   part,
   children,
@@ -164,13 +226,65 @@ export function ToolCard({
       return <TakeoverCard approval={input} />;
     }
 
+    // The pending gate is the interruption the turn parks on (the same
+    // pending shape the fold splits runs on): the pairing binds its card
+    // beneath the paused step. `approved`/`resolution` set mean the decision
+    // is recorded — the region unbinds and the gate retires alone.
+    if (approval.approved === undefined && approval.resolution === undefined) {
+      return <ApprovalPairing part={part} interruptID={approval.id} />;
+    }
+
     return <ApprovalGate part={part} />;
   }
 
   return <ToolCallFrame part={part}>{children}</ToolCallFrame>;
 }
 
-function ToolCallFrame({
+/** The paused-step pairing region (task 3.3, spec chat-tool-cards "Paused
+ * step pairing with its approval card"): a pending gate approval renders as
+ * ONE region — the paused step (the part verbatim through the frame; the
+ * paused glyph is the pairing's hook, task 3.2) with the approval gate
+ * indented beneath it on the shared guide line, so the paused action and the
+ * card awaiting the user read as one. The binding keys on the approval's
+ * EXISTING interrupt identity — `approval.id`, the same key
+ * `onRespondToToolApproval` resolves; mapping.ts's approvalPart mints it
+ * from the persisted approval_required event, so a replayed transcript
+ * rebuilds the region identically (no in-memory state). When the approval
+ * resolves, ToolCard routes the part to the gate alone: the region unbinds
+ * with no stray indent or guide line, and the resumed call's own card
+ * carries the advanced glyph (task 3.2's derivation). */
+function ApprovalPairing({
+  part,
+  interruptID,
+}: {
+  part: ToolCallMessagePartProps;
+  interruptID: string;
+}): ReactElement {
+  return (
+    <div
+      className="w-full"
+      data-interrupt-id={interruptID}
+      data-testid={`approval-pairing-${interruptID}`}
+    >
+      <ToolCallFrame part={part} />
+      {/* The shared guide line binding step and card: the same left hairline
+       * rail the card body and the fold's trace rows open under (kit
+       * grammar, token colors; static — no motion to flatten). */}
+      <div
+        className="border-border/60 mt-1 border-s ps-3"
+        data-testid={`approval-pairing-card-${interruptID}`}
+      >
+        <ApprovalGate part={part} />
+      </div>
+    </div>
+  );
+}
+
+/** Exported for the glyph/paused-state tests and the paused-step pairing
+ * (task 3.3): the shell renders a part verbatim — in the pairing region a
+ * pending-approval part shows the paused glyph here, the paused step its
+ * gate card binds beneath. */
+export function ToolCallFrame({
   part,
   children,
 }: {
@@ -198,6 +312,23 @@ function ToolCallFrame({
   const running = part.status.type === "running";
   const isError = part.isError === true;
   const resultText = isTextResult(part.result) ? part.result : "";
+
+  // The call's own approval seam carries the parked turn (mapping.ts): a
+  // pending approval keys the interrupt id with no decision recorded yet —
+  // the same pending shape the fold splits runs on. The minimal read: the
+  // part already delivers the interrupt identity, no store round-trip.
+  const pendingApproval =
+    part.approval !== undefined &&
+    part.approval.approved === undefined &&
+    part.approval.resolution === undefined;
+
+  const glyphState: GlyphState = pendingApproval
+    ? "paused"
+    : running
+      ? "running"
+      : isError
+        ? "failed"
+        : "done";
 
   // Auto-open bookkeeping: the transition detector lives in the module-level
   // map; a bump re-renders the card when the map opened underneath us.
@@ -251,6 +382,23 @@ function ToolCallFrame({
 
   const latency = timingLatency(part.timing);
 
+  // The micro-stat (design D4): latency when the timing carries a duration,
+  // else the compact count the display mapping derives, else nothing. A
+  // running call keeps its live elapsed clock instead.
+  const stat = useMemo(
+    (): string | null =>
+      running || latency !== undefined
+        ? null
+        : toolCount({
+            name: part.toolName,
+            args,
+            result: resultText,
+            state: "done",
+            isError,
+          }),
+    [args, isError, latency, part.toolName, resultText]
+  );
+
   const elapsed = running
     ? timingElapsed !== undefined
       ? formatClock(timingElapsed)
@@ -286,6 +434,11 @@ function ToolCallFrame({
           className="group/tt text-muted-foreground hover:text-foreground/90 flex w-full items-center gap-2 rounded-sm py-1 text-left transition-colors outline-none hover:bg-foreground/[0.03]"
           data-testid={`tool-header-${part.toolCallId}`}
         >
+          <ToolGlyph
+            state={glyphState}
+            reducedMotion={reducedMotion}
+            testId={`tool-glyph-${part.toolCallId}`}
+          />
           <ChevronRightIcon className="group-data-[state=open]/tt:rotate-90 size-3.5 shrink-0 opacity-60 transition-transform duration-200 motion-reduce:transition-none" />
           <Icon name={iconKey} size={13} className="shrink-0 text-muted" />
           <span
@@ -310,12 +463,14 @@ function ToolCallFrame({
               data-testid={`tool-status-${part.toolCallId}`}
               data-reduced-motion={reducedMotion ? "true" : "false"}
             >
-              <ShimmerLabel
-                active={!reducedMotion}
-                className="inline-block leading-none"
-              >
-                running{elapsed === null ? "" : ` · ${elapsed}`}
-              </ShimmerLabel>
+              {elapsed === null ? null : (
+                <ShimmerLabel
+                  active={!reducedMotion}
+                  className="inline-block leading-none"
+                >
+                  {elapsed}
+                </ShimmerLabel>
+              )}
             </span>
           ) : (
             <>
@@ -326,13 +481,12 @@ function ToolCallFrame({
                 >
                   {formatLatency(latency)}
                 </span>
-              ) : null}
-              {isError ? (
+              ) : stat !== null ? (
                 <span
-                  className="text-dangertext shrink-0 rounded-[6px] bg-danger/10 px-1.5 py-0.5 text-[11px] leading-4"
-                  data-testid={`tool-error-${part.toolCallId}`}
+                  className="text-muted-foreground shrink-0 text-[11px] tabular-nums"
+                  data-testid={`tool-stat-${part.toolCallId}`}
                 >
-                  failed
+                  {stat}
                 </span>
               ) : null}
             </>

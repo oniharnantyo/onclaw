@@ -12,8 +12,10 @@
 // (internal/cli); the adapter reaches the daemon through the driver's stable
 // MCP frontend (cua-driver mcp --socket) over stdio, keeps no network
 // listener of its own, and exits when its input stream closes. Every
-// desktop action passes one process-wide dispatch mutex (design D3): a
-// second concurrent caller receives the fixed busy refusal, never a queue.
+// desktop action passes one per-instance dispatch lease (design D3, per
+// add-sandbox-seam: the Manager is a per-instance constructor): a second
+// concurrent caller on the same instance receives the fixed busy refusal,
+// never a queue, and different instances never contend.
 //
 // The daemon's telemetry and update checks are disabled by environment at
 // spawn (design D1); the vendored binary's digest is pinned per release

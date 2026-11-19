@@ -170,12 +170,18 @@ tasks:
     dir: build
     cmds:
       - mkdir -p {{.ROOT_DIR}}/build/linux/appimage
-      - wails3 generate .desktop -name "{{.APP_NAME}}" -exec "{{.EXEC}}" -icon "{{.ICON}}" -outputfile "{{.ROOT_DIR}}/build/linux/{{.APP_NAME}}.desktop" -categories "{{.CATEGORIES}}"
+      - wails3 generate .desktop -name "{{.APP_NAME}}" -exec "{{.EXEC}}" -icon "{{.ICON}}" -outputfile "{{.ROOT_DIR}}/build/linux/{{.APP_NAME}}.desktop" -categories "{{.CATEGORIES}}" -mimetype "{{.MIMETYPE}}"
     vars:
       APP_NAME: '{{.APP_NAME}}'
-      EXEC: '{{.APP_NAME}}'
+      # %u hands the opened URL to the binary — without a field code the
+      # desktop entry would swallow the buddies:// deep link (add-server-switcher
+      # D7: the second instance parses the URL from argv).
+      EXEC: '{{.APP_NAME}} %u'
       ICON: '{{.APP_NAME}}'
       CATEGORIES: 'Development;'
+      # Registers the x-scheme-handler for buddies://; nfpm's postinstall then
+      # runs update-desktop-database so packaged installs activate the handler.
+      MIMETYPE: 'x-scheme-handler/buddies;'
       OUTPUTFILE: '{{.ROOT_DIR}}/build/linux/{{.APP_NAME}}.desktop'
 
   run:

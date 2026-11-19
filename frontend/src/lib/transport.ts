@@ -39,15 +39,17 @@ export type Unsubscribe = () => void;
  * TurnsChangedEvents, the channels channels carry the channel change and
  * state events, the groups channels carry the group event and
  * groups-changed payloads, the notifications channel carries the
- * notification-open payload, and the webhooks channel carries the webhook
- * endpoint change payload. The runtime hands all of them to `onEvent`, so
- * this is the single documented place where the domains meet before the
- * client narrows them.
+ * notification-open payload, the webhooks channel carries the webhook
+ * endpoint change payload, and the client-presence channel carries the
+ * capable-client presence payload. The runtime hands all of them to
+ * `onEvent`, so this is the single documented place where the domains meet
+ * before the client narrows them.
  */
 export type EventPayload =
   | sessionModels.Event
   | serviceModels.ChannelChangedEvent
   | serviceModels.ChannelStateEvent
+  | serviceModels.ClientPresenceEvent
   | serviceModels.GatewayStateEvent
   | serviceModels.GroupEvent
   | serviceModels.GroupsChangedEvent
@@ -61,9 +63,33 @@ export type EventPayload =
 /** Handler receiving the payload data of one emitted event. */
 export type EventHandler = (data: EventPayload) => void;
 
+/**
+ * The begin-takeover result (add-remote-takeover-viewer): the backend
+ * resolves the struct on every begin — a streamed takeover (the host
+ * advertises `takeover-remote` and the begin issued a stream session)
+ * carries the stream lane's session id, while the headed relaunch and the
+ * client resolution carry the EMPTY string (the generated model types the
+ * field required). Typed structurally here so the frontend consumes the
+ * field ahead of the generated binding model; the generated
+ * `BeginTakeoverResult` (`streamSessionID: string`) stays structurally
+ * assignable to this interface — the optional/nullable view lets the card
+ * treat absent and empty alike as "no stream".
+ */
+export interface BeginBrowserTakeoverResult {
+  /** The takeover stream lane's session id; empty on the headed/client paths. */
+  streamSessionID?: string | null;
+}
+
 export interface Transport {
   appInfo: {
     Get(): Promise<serviceModels.Metadata>;
+    /**
+     * The host's capability set (add-host-capabilities): the sorted,
+     * versioned strings the backend derived once at construction. The
+     * generated binding types the Go slice nullable; the set is never empty
+     * in practice.
+     */
+    Capabilities(): Promise<string[] | null>;
   };
   agents: {
     List(): Promise<storeModels.Agent[] | null>;
@@ -71,6 +97,13 @@ export interface Transport {
     Create(input: serviceModels.CreateAgentInput): Promise<storeModels.Agent>;
     Update(agent: storeModels.Agent): Promise<storeModels.Agent>;
     Delete(id: string): Promise<void>;
+    /**
+     * Destroys the agent's machine AND its disk — the confirmed step the
+     * delete dialog runs before the agent delete when the machine option is
+     * ticked (add-machine-sandbox task 2.3). A failure rejects and the flow
+     * aborts: the agent still exists.
+     */
+    DeleteAgentMachine(agentID: string): Promise<void>;
     GetPromptDocuments(agentID: string): Promise<serviceModels.PromptDocuments>;
     SavePromptDocument(
       agentID: string,
@@ -97,6 +130,22 @@ export interface Transport {
   };
   chat: {
     CreateSession(agentID: string): Promise<storeModels.Session>;
+    /**
+     * Archives the agent's live thread (adopt-single-thread-per-agent design
+     * D4/D5) and reports the tidy flush's outcome; refused with the
+     * delete-guard's two messages while a turn is in flight or parked on a
+     * pending approval.
+     */
+    ArchiveSession(agentID: string): Promise<serviceModels.ChatArchiveResult>;
+    /**
+     * Compacts one session on the user's explicit /compact (add-manual-
+     * compaction design D1): the runtime resolves the effective model,
+     * summarizes the history, and persists the checkpoint. Refused while a
+     * turn is in flight or parked on a pending approval (the archive guard's
+     * two-message precedent); a session with nothing compactable resolves
+     * Compacted false with a note.
+     */
+    CompactSession(sessionID: string): Promise<serviceModels.ChatCompactResult>;
     /** Submits one user message; the keys name prior SaveAttachment uploads. */
     Send(
       sessionID: string,
@@ -112,6 +161,11 @@ export interface Transport {
     AllSessions(): Promise<storeModels.Session[] | null>;
     /** Reports the sessions with a turn in flight (add-grouped-session-rail D2). */
     RunningSessions(): Promise<string[] | null>;
+    /**
+     * Reports the sessions with a turn parked on a pending approval
+     * (adopt-single-thread-per-agent): the roster's app-wide waiting source.
+     */
+    ParkedSessions(): Promise<string[] | null>;
     /** Rewrites the session's model/effort overrides; empty clears to inherit. */
     SetSessionOverrides(
       sessionID: string,
@@ -143,8 +197,27 @@ export interface Transport {
      * "Cancelled".
      */
     CancelInput(sessionID: string, interruptID: string): Promise<void>;
-    /** Approves the session's pending browser takeover (headed relaunch). */
-    BeginBrowserTakeover(sessionID: string, interruptID: string): Promise<void>;
+    /**
+     * Approves the session's pending browser takeover (headed relaunch, or
+     * the streamed takeover when the host advertises `takeover-remote` —
+     * the result then carries the stream session id the card's canvas mode
+     * rides, add-remote-takeover-viewer). The result resolves the struct on
+     * every begin; an empty `streamSessionID` means no stream (headed or
+     * client path).
+     */
+    BeginBrowserTakeover(
+      sessionID: string,
+      interruptID: string
+    ): Promise<BeginBrowserTakeoverResult>;
+    /**
+     * Approves the session's pending browser takeover through the connected
+     * client (add-client-takeover): the child holds the session without the
+     * headed relaunch; the jar returns through the client delivery route.
+     */
+    BeginBrowserTakeoverViaClient(
+      sessionID: string,
+      interruptID: string
+    ): Promise<void>;
     /** Ends the session's pending browser takeover (completed/cancelled). */
     ResolveTakeover(
       sessionID: string,

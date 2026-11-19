@@ -21,6 +21,7 @@ import {
 } from "../../../../../bindings/github.com/oniharnantyo/buddies/internal/sessions/models";
 import type { Agent } from "../../../../../bindings/github.com/oniharnantyo/buddies/internal/store/models";
 import { applyEvent } from "../../entries";
+import { usePanelStore } from "../../../panel/store";
 import { useChatStore } from "../../store";
 import {
   auiOf,
@@ -461,7 +462,8 @@ describe("ChatThread (task 3.1)", () => {
   });
 
   it("renders the artifacts chips row after the reply, outside the tool-call fold (add-turn-artifacts design D7)", async () => {
-    useChatStore.setState({ activeAgentID: "a1", panelTabs: [] });
+    useChatStore.setState({ activeAgentID: "a1" });
+    usePanelStore.setState({ tabs: [], activeID: null });
 
     // Five tool calls: the cards fold, the chips row must not fold with them.
     const entries = fold(
@@ -507,12 +509,13 @@ describe("ChatThread (task 3.1)", () => {
       fireEvent.click(screen.getByRole("button", { name: "report.md" }));
     });
 
-    expect(useChatStore.getState().panelTabs[0]).toMatchObject({
+    expect(usePanelStore.getState().tabs[0]).toMatchObject({
       kind: "workspace-file",
       data: { agentID: "a1", relPath: "artifacts/report.md" },
     });
 
-    useChatStore.setState({ activeAgentID: null, panelTabs: [] });
+    useChatStore.setState({ activeAgentID: null });
+    usePanelStore.setState({ tabs: [], activeID: null });
 
     await h.unmount();
   });
@@ -661,7 +664,7 @@ describe("ChatThread (task 3.1)", () => {
 });
 
 describe("the user prompt (port of the legacy Transcript suite)", () => {
-  it("renders the prompt as a right-aligned flat surface", async () => {
+  it("renders the prompt on the shared column measure with its author cue", async () => {
     const h = await renderThread(
       fold(
         ev(Kind.KindUserMessage, { text: "hello there", turn_id: "t1" }),
@@ -671,18 +674,21 @@ describe("the user prompt (port of the legacy Transcript suite)", () => {
 
     const prompt = screen.getByTestId("entry-user");
 
-    // Right-aligned (the row ends with the prompt) and flat (no bubble
-    // border) — the transcript's prompt grammar.
-    const row = prompt.parentElement;
-
-    expect(row?.className).toContain("justify-end");
+    // On the shared column measure (no right alignment, no width cap off
+    // the edge) and flat — the author cue, not a bubble container, marks
+    // the prompt (refine-main-chat-surface design D3).
+    expect(prompt.className).not.toContain("justify-end");
+    expect(prompt.className).not.toContain("max-w-");
     expect(prompt.getAttribute("data-role")).toBe("user");
     expect(prompt.textContent).toContain("hello there");
+    expect(screen.getByTestId("chat-user-message-cue").textContent).toContain(
+      "You"
+    );
 
     await h.unmount();
   });
 
-  it("an unbreakable run wraps inside the prompt's column, not past it", async () => {
+  it("an unbreakable run wraps inside the shared measure, not past it", async () => {
     const h = await renderThread(
       fold(
         ev(Kind.KindUserMessage, {
@@ -696,19 +702,19 @@ describe("the user prompt (port of the legacy Transcript suite)", () => {
       )
     );
 
-    // The two-level flex chain must carry both wrap constraints: the column
-    // may shrink below its content's min width (min-w-0), and the bubble
-    // breaks anywhere (overflow-wrap: anywhere — break-words alone does not
-    // shrink min-content, which is what pushed this bubble past the edge).
+    // The shared measure must still carry both wrap constraints: the row may
+    // shrink below its content's min width (min-w-0), and the text breaks
+    // anywhere (overflow-wrap: anywhere — break-words alone does not
+    // shrink min-content, which is what pushed the old bubble past the edge).
     const prompt = screen.getByTestId("entry-user");
 
     expect(prompt.className).toContain("min-w-0");
-    expect(prompt.className).toContain("max-w-[85%]");
+    expect(prompt.className).not.toContain("max-w-");
 
-    const bubble = screen.getByTestId("user-text");
+    const text = screen.getByTestId("user-text");
 
-    expect(bubble.className).toContain("wrap-anywhere");
-    expect(bubble.className).toContain("break-words");
+    expect(text.className).toContain("wrap-anywhere");
+    expect(text.className).toContain("break-words");
 
     await h.unmount();
   });

@@ -9,10 +9,19 @@
  * into the knowledge tab's document embed (add-turn-artifacts design D8) —
  * one workspace directory listing through `listWorkspace`, a delegated
  * task's trajectory (designs D3–D5), read through the same jailed reader at
- * the task's recorded transcript path, and one knowledge document
- * (add-knowledge-corpus) through the knowledge-scoped `content` reader. A
+ * the task's recorded transcript path, one knowledge document
+ * (add-knowledge-corpus) through the knowledge-scoped `content` reader, and
+ * one agent's buddy panel (add-buddy-panel) — the roster row's details
+ * affordance opens it scoped to that agent. A
  * path the jail refuses renders the refused outcome, never file content.
  * Fetches run only while a tab shows.
+ *
+ * add-panel-host (design D2/D6): the renderers stay in chat (they read chat
+ * bindings and the workspace jail) but the tab model and the registry are
+ * the panel kit's — the components take the kit's wide `PanelTab` and narrow
+ * `tab.data` to their own payload type, and `registerChatPanelViews()`
+ * (invoked at this module's init, before first render) registers the six
+ * kinds with session scope into `features/panel`'s registry.
  */
 import { useEffect, useRef, useState } from "react";
 import type { ReactElement } from "react";
@@ -31,15 +40,28 @@ import type { PromptDocuments } from "../../../../bindings/github.com/oniharnant
 import type { WorkspaceEntry } from "../../../../bindings/github.com/oniharnantyo/buddies/internal/services/models";
 import type { WorkspaceFileBinaryContent } from "../../../../bindings/github.com/oniharnantyo/buddies/internal/services/models";
 import { ToolStatus } from "../../../../bindings/github.com/oniharnantyo/buddies/internal/sessions/models";
+import { registerPanelView } from "../../panel/registry";
+import { usePanelStore, type PanelStoreState } from "../../panel/store";
+import type { PanelTab, PanelTabInput } from "../../panel/types";
 import { cn } from "../../../lib/cn";
 import { client } from "../../../lib/client";
+import { useChatStore } from "../store";
+import type {
+  ChatStore,
+  Entry,
+  KnowledgeDocTabData,
+  PromptDocKey,
+  PromptDocTabData,
+  TrajectoryTabData,
+  WorkspaceDirTabData,
+  WorkspaceFileTabData,
+} from "../types";
 import { toolRenderers } from "../tools/aui";
 import { BrowserTool, BROWSER_USE_PREFIX } from "../tools/aui/renderers";
 import { ToolCard } from "../tools/aui/ToolCallFrame";
 import { FallbackBody } from "../tools/aui/fallbackBody";
 import { parseArgs } from "../tools/parse";
-import { useChatStore } from "../store";
-import type { ChatStore, Entry, PanelTab, PromptDocKey } from "../types";
+import { BuddyPanel, type BuddyTabData } from "./buddy/BuddyPanel";
 import {
   parseTrajectory,
   trajectoryBlocks,
@@ -53,12 +75,25 @@ const PROMPT_DOC_META: Record<PromptDocKey, { title: string }> = {
   bootstrap: { title: "BOOTSTRAP" },
 };
 
+/**
+ * Narrows a tab's opaque data to the kind's payload type (design D2): the
+ * tab reaches its renderer only through the kind's registration, and the
+ * chat factory below built the payload, so the cast records the registry's
+ * guarantee — the same trust model as the `toolRenderers` map (the boundary
+ * is the map; the renderer narrows its own data).
+ */
+function tabData<T>(tab: PanelTab): T {
+  // SAFETY: a tab of this kind was opened through one of the factories
+  // below, which shape `data` exactly as the payload interface declares.
+  return tab.data as T;
+}
+
 /** Builds a prompt-document preview tab (task 8.3): the trigger wiring for
  * it lands with the panel-sources wave; the store action opens the panel. */
 export function promptDocTab(
   agentID: string,
   doc: PromptDocKey
-): Omit<PanelTab, "id"> {
+): PanelTabInput {
   return {
     kind: "prompt-doc",
     identity: `prompt-doc:${agentID}:${doc}`,
@@ -80,7 +115,7 @@ function baseName(relPath: string): string {
 export function workspaceFileTab(
   agentID: string,
   relPath: string
-): Omit<PanelTab, "id"> {
+): PanelTabInput {
   return {
     kind: "workspace-file",
     identity: `workspace-file:${agentID}:${relPath}`,
@@ -97,7 +132,7 @@ export function trajectoryTab(
   taskID: string,
   transcriptPath: string,
   title: string
-): Omit<PanelTab, "id"> {
+): PanelTabInput {
   return {
     kind: "trajectory",
     identity: `trajectory:${agentID}:${taskID}`,
@@ -111,7 +146,7 @@ export function trajectoryTab(
 export function workspaceDirTab(
   agentID: string,
   relPath: string
-): Omit<PanelTab, "id"> {
+): PanelTabInput {
   return {
     kind: "workspace-dir",
     identity: `workspace-dir:${agentID}:${relPath}`,
@@ -137,6 +172,8 @@ interface PromptDocState {
 /** One prompt document as read-only mono text; a missing document renders as
  * empty (the binding returns empty content with Exists=false). */
 function PromptDocPreview({ tab }: { tab: PanelTab }): ReactElement | null {
+  const data = tabData<PromptDocTabData>(tab);
+
   const [state, setState] = useState<PromptDocState>({
     loading: true,
     content: null,
@@ -150,12 +187,12 @@ function PromptDocPreview({ tab }: { tab: PanelTab }): ReactElement | null {
     // fetch: state only ever moves in the callbacks below, never inline.
     let mounted = true;
     client.agents
-      .getPromptDocuments(tab.data.agentID)
+      .getPromptDocuments(data.agentID)
       .then((docs: PromptDocuments): void => {
         if (mounted)
           setState({
             loading: false,
-            content: docContent(docs, tab.data.doc),
+            content: docContent(docs, data.doc),
             error: null,
           });
       })
@@ -292,7 +329,8 @@ function isPdfName(name: string): boolean {
 function WorkspaceFilePreview({ tab }: { tab: PanelTab }): ReactElement | null {
   if (tab.kind !== "workspace-file") return null;
 
-  if (isPdfName(tab.data.name)) return <WorkspacePdfPreview tab={tab} />;
+  if (isPdfName(tabData<WorkspaceFileTabData>(tab).name))
+    return <WorkspacePdfPreview tab={tab} />;
 
   return <WorkspaceFileTextPreview tab={tab} />;
 }
@@ -303,6 +341,8 @@ function WorkspaceFilePreview({ tab }: { tab: PanelTab }): ReactElement | null {
  * and error states mirror the text preview's. Fetches run only while a tab
  * shows. */
 function WorkspacePdfPreview({ tab }: { tab: PanelTab }): ReactElement | null {
+  const data = tabData<WorkspaceFileTabData>(tab);
+
   const [state, setState] = useState<PdfPreviewState>({
     loading: true,
     base64: null,
@@ -317,7 +357,7 @@ function WorkspacePdfPreview({ tab }: { tab: PanelTab }): ReactElement | null {
     // fetch: state only ever moves in the callbacks below, never inline.
     let mounted = true;
     client.chat
-      .workspaceFileBinary(tab.data.agentID, tab.data.relPath)
+      .workspaceFileBinary(data.agentID, data.relPath)
       .then((content: WorkspaceFileBinaryContent): void => {
         if (mounted)
           setState({
@@ -357,7 +397,7 @@ function WorkspacePdfPreview({ tab }: { tab: PanelTab }): ReactElement | null {
           Loading…
         </p>
       ) : state.refused ? (
-        <RefusedNotice relPath={tab.data.relPath} />
+        <RefusedNotice relPath={data.relPath} />
       ) : state.error !== null ? (
         <p
           className="text-sm text-dangertext"
@@ -368,7 +408,7 @@ function WorkspacePdfPreview({ tab }: { tab: PanelTab }): ReactElement | null {
       ) : (
         <PdfEmbed
           base64={state.base64 ?? ""}
-          filename={tab.data.name}
+          filename={data.name}
           testid="panel-workspace-pdf"
         />
       )}
@@ -387,6 +427,8 @@ function WorkspaceFileTextPreview({
 }: {
   tab: PanelTab;
 }): ReactElement | null {
+  const data = tabData<WorkspaceFileTabData>(tab);
+
   const [state, setState] = useState<FilePreviewState>({
     loading: true,
     content: null,
@@ -403,7 +445,7 @@ function WorkspaceFileTextPreview({
     // fetch: state only ever moves in the callbacks below, never inline.
     let mounted = true;
     client.chat
-      .workspaceFile(tab.data.agentID, tab.data.relPath)
+      .workspaceFile(data.agentID, data.relPath)
       .then((content: string): void => {
         if (mounted)
           setState({ loading: false, content, refused: false, error: null });
@@ -438,7 +480,7 @@ function WorkspaceFileTextPreview({
           Loading…
         </p>
       ) : state.refused ? (
-        <RefusedNotice relPath={tab.data.relPath} />
+        <RefusedNotice relPath={data.relPath} />
       ) : state.error !== null ? (
         <p
           className="text-sm text-dangertext"
@@ -448,7 +490,7 @@ function WorkspaceFileTextPreview({
         </p>
       ) : state.content ? (
         <div>
-          {isMarkdownName(tab.data.name) ? (
+          {isMarkdownName(data.name) ? (
             <div
               className="mb-2 inline-flex items-center gap-0.5 rounded-md border border-line p-0.5"
               data-testid="panel-preview-modes"
@@ -521,15 +563,17 @@ function parentRel(dir: string): string {
 }
 
 /** One workspace directory listing (task 8.3): subdirectories navigate in
- * place, file entries open their own preview tab through the store's
- * `openPanelTab`. */
+ * place, file entries open their own preview tab through the panel store's
+ * `open` (add-panel-host D3/D6). */
 function WorkspaceDirPreview({ tab }: { tab: PanelTab }): ReactElement | null {
-  const openPanelTab = useChatStore((s: ChatStore) => s.openPanelTab);
+  const openTab = usePanelStore((s: PanelStoreState) => s.open);
+
+  const data = tabData<WorkspaceDirTabData>(tab);
 
   // Navigating within the listing is pure local view state (task 8.3): the
   // tab keeps its identity, so re-opening it starts back at its own path.
   const [path, setPath] = useState(
-    tab.kind === "workspace-dir" ? tab.data.relPath : ""
+    tab.kind === "workspace-dir" ? data.relPath : ""
   );
 
   const [state, setState] = useState<DirPreviewState>({
@@ -544,7 +588,7 @@ function WorkspaceDirPreview({ tab }: { tab: PanelTab }): ReactElement | null {
 
     let mounted = true;
     client.chat
-      .listWorkspace(tab.data.agentID, path)
+      .listWorkspace(data.agentID, path)
       .then((entries: WorkspaceEntry[]): void => {
         if (mounted)
           setState({ loading: false, entries, refused: false, error: null });
@@ -629,7 +673,7 @@ function WorkspaceDirPreview({ tab }: { tab: PanelTab }): ReactElement | null {
                   const child = joinRel(path, entry.name);
 
                   if (entry.dir) setPath(child);
-                  else openPanelTab(workspaceFileTab(tab.data.agentID, child));
+                  else openTab(workspaceFileTab(data.agentID, child));
                 }}
               >
                 {entry.dir ? (
@@ -834,6 +878,8 @@ function TrajectoryTimeline({
  * unless the reader has scrolled away; a terminal task fetches once on
  * open. */
 function TrajectoryPreview({ tab }: { tab: PanelTab }): ReactElement | null {
+  const data = tabData<TrajectoryTabData>(tab);
+
   const [state, setState] = useState<FilePreviewState>({
     loading: true,
     content: null,
@@ -845,7 +891,7 @@ function TrajectoryPreview({ tab }: { tab: PanelTab }): ReactElement | null {
   // derive from the store's task entries, not a prop. The id is extracted
   // ahead of the selector because hooks run before the render's kind gate
   // narrows `tab`.
-  const taskID = tab.kind === "trajectory" ? tab.data.taskID : "";
+  const taskID = tab.kind === "trajectory" ? data.taskID : "";
 
   const task = useChatStore((s: ChatStore) => {
     const entry = s.entries.find(
@@ -904,7 +950,7 @@ function TrajectoryPreview({ tab }: { tab: PanelTab }): ReactElement | null {
 
     const fetchOnce = (): void => {
       client.chat
-        .workspaceFile(tab.data.agentID, tab.data.transcriptPath)
+        .workspaceFile(data.agentID, data.transcriptPath)
         .then((content: string): void => {
           if (mounted)
             setState({ loading: false, content, refused: false, error: null });
@@ -952,7 +998,7 @@ function TrajectoryPreview({ tab }: { tab: PanelTab }): ReactElement | null {
           Loading…
         </p>
       ) : state.refused ? (
-        <RefusedNotice relPath={tab.data.transcriptPath} />
+        <RefusedNotice relPath={data.transcriptPath} />
       ) : state.error !== null ? (
         <p
           className="text-sm text-dangertext"
@@ -1019,6 +1065,8 @@ interface KnowledgeDocState {
  * toggle (raw stays the default, design D6 parity), and PDFs render as an
  * embedded document. Fetches run only while a tab shows. */
 function KnowledgeDocPreview({ tab }: { tab: PanelTab }): ReactElement | null {
+  const data = tabData<KnowledgeDocTabData>(tab);
+
   const [state, setState] = useState<KnowledgeDocState>({
     loading: true,
     text: null,
@@ -1035,11 +1083,11 @@ function KnowledgeDocPreview({ tab }: { tab: PanelTab }): ReactElement | null {
     // fetch: state only ever moves in the callbacks below, never inline.
     let mounted = true;
     client.knowledge
-      .content(tab.data.docId)
+      .content(data.docId)
       .then((base64: string): void => {
         if (!mounted) return;
 
-        if (isPdfMime(tab.data.mime)) {
+        if (isPdfMime(data.mime)) {
           setState({
             loading: false,
             text: null,
@@ -1094,12 +1142,12 @@ function KnowledgeDocPreview({ tab }: { tab: PanelTab }): ReactElement | null {
       ) : state.pdfBase64 !== null ? (
         <PdfEmbed
           base64={state.pdfBase64}
-          filename={tab.data.filename}
+          filename={data.filename}
           testid="panel-knowledge-pdf"
         />
       ) : state.text !== null && state.text !== "" ? (
         <div>
-          {isMarkdownName(tab.data.filename) ? (
+          {isMarkdownName(data.filename) ? (
             <div
               className="mb-2 inline-flex items-center gap-0.5 rounded-md border border-line p-0.5"
               data-testid="panel-preview-modes"
@@ -1154,7 +1202,18 @@ function KnowledgeDocPreview({ tab }: { tab: PanelTab }): ReactElement | null {
   );
 }
 
-/** Per-tab content registry: kind → renderer. */
+/** One agent's buddy panel (add-buddy-panel): the roster row's details
+ * affordance opens it scoped to the agent; the stub renders the three
+ * section headers a later task fleshes out. */
+function BuddyPreview({ tab }: { tab: PanelTab }): ReactElement | null {
+  if (tab.kind !== "buddy") return null;
+
+  return <BuddyPanel agentID={tabData<BuddyTabData>(tab).agentID} />;
+}
+
+/** Per-tab content registry: kind → renderer (design D2). The registration
+ * below hands each entry to the panel kit's registry; the map stays the
+ * chat-side seam the renderer tests mount through. */
 export const PANEL_RENDERERS: Record<
   PanelTab["kind"],
   (props: { tab: PanelTab }) => ReactElement | null
@@ -1164,4 +1223,25 @@ export const PANEL_RENDERERS: Record<
   "workspace-dir": WorkspaceDirPreview,
   trajectory: TrajectoryPreview,
   "knowledge-doc": KnowledgeDocPreview,
+  buddy: BuddyPreview,
 };
+
+/**
+ * Registers the chat feature's six panel views into the panel kit's
+ * registry (design D6: renderers stay in chat, only the shell and state
+ * moved). Every kind stamps session scope (D4): chat's tabs are per-session
+ * content — workspace files, trajectories, knowledge documents, buddy
+ * panels — so a scope change (session switch, fresh chat, group transition)
+ * sweeps them.
+ */
+export function registerChatPanelViews(): void {
+  for (const [kind, component] of Object.entries(PANEL_RENDERERS)) {
+    registerPanelView({ kind, component, scope: "session" });
+  }
+}
+
+// Module init (design D2/D6): registration must precede first render so the
+// registry lookups stay synchronous — the chat feature's graph always loads
+// this module (ChatThread, FileChip, RunSurfaces import it), so the kinds
+// are registered before any PanelHost mounts.
+registerChatPanelViews();

@@ -226,7 +226,9 @@ export type OutcomeTone = "success" | "danger" | "warn" | "neutral";
 
 export function outcomeTone(outcome: string): OutcomeTone {
   if (outcome === "accepted" || outcome === "ran") return "success";
+
   if (outcome === "auth-failed" || outcome === "failed") return "danger";
+
   if (outcome === "paused" || outcome === "too-large") return "warn";
 
   return "neutral";
@@ -270,6 +272,7 @@ export function presetIdentity(verifiers: VerifierDraft[]): string {
   const named = [...labels].join(" + ");
 
   if (named === "") return "Custom";
+
   if (manual) return `${named} + Custom`;
 
   return named;

@@ -19,11 +19,16 @@ import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { renderUI } from "../../../__test__/test-utils";
 import { resetCollapseMap } from "../../collapse";
 import { useChatStore } from "../../../store";
+import type { Entry } from "../../../types";
+import { ToolCallFrame } from "../ToolCallFrame";
 import { ExecuteTool } from "../ExecuteTool";
 import { EditFileTool, ReadFileTool } from "../FileTools";
 import { WebSearchTool } from "../WebTools";
-import { partProps } from "./harness";
-import type { ToolActivity } from "../../../../../../bindings/github.com/oniharnantyo/buddies/internal/sessions/models";
+import { partProps, renderWithEntries } from "./harness";
+import {
+  ToolStatus,
+  type ToolActivity,
+} from "../../../../../../bindings/github.com/oniharnantyo/buddies/internal/sessions/models";
 
 vi.mock("../../../../../lib/client", () => ({
   client: {
@@ -34,6 +39,12 @@ vi.mock("../../../../../lib/client", () => ({
       browserScreenshot: vi.fn(async (): Promise<never> => {
         throw new Error("no screenshots in tests");
       }),
+    },
+    // The takeover availability store registers its gateway-presence
+    // subscription at import time (add-client-takeover task 4.1) whenever
+    // this suite pulls in the tool registry's takeover card.
+    events: {
+      onClientPresence: vi.fn((): (() => void) => () => undefined),
     },
   },
 }));
@@ -50,7 +61,7 @@ beforeEach(async () => {
   resetCollapseMap();
 
   await act(async () => {
-    useChatStore.setState({ activeAgentID: "a1", panelTabs: [], entries: [] });
+    useChatStore.setState({ activeAgentID: "a1", entries: [] });
   });
 });
 
@@ -215,8 +226,12 @@ describe("ToolCallFrame chrome (task 4.3)", () => {
 
     const status = screen.getByTestId("tool-status-c1");
 
-    expect(status.textContent).toContain("running");
-    expect(status.textContent).toMatch(/running · \d+:\d\d/);
+    // The glyph carries the state now; the clock stays as the live stat.
+    expect(status.textContent).toMatch(/^\d+:\d\d$/);
+    const glyph = screen.getByTestId("tool-glyph-c1");
+
+    expect(glyph.getAttribute("data-glyph-state")).toBe("running");
+    expect(glyph.querySelector(".animate-pulse")).toBeTruthy();
     // No spinning icon anywhere in the card (the body stays collapsed).
     expect(document.querySelector(".animate-spin")).toBeNull();
     // The command is presented while running (the sentence carries it).
@@ -248,6 +263,14 @@ describe("ToolCallFrame chrome (task 4.3)", () => {
       expect(status.getAttribute("data-reduced-motion")).toBe("true");
       expect(status.querySelector(".shimmer")).toBeNull();
 
+      // The running glyph flattens with the label: no pulse, the state
+      // reads from the static mark.
+      const glyph = screen.getByTestId("tool-glyph-c1");
+
+      expect(glyph.getAttribute("data-reduced-motion")).toBe("true");
+      expect(glyph.getAttribute("data-glyph-state")).toBe("running");
+      expect(glyph.querySelector(".animate-pulse")).toBeNull();
+
       await unmount();
     } finally {
       stubReducedMotion(false);
@@ -272,11 +295,18 @@ describe("ToolCallFrame chrome (task 4.3)", () => {
     const h = await renderUI(<WebSearchTool {...running} />);
 
     expect(screen.getByTestId("tool-status-c1")).toBeTruthy();
+    expect(
+      screen.getByTestId("tool-glyph-c1").getAttribute("data-glyph-state")
+    ).toBe("running");
 
     // The terminal record re-reports the same call id.
     await h.rerender(<WebSearchTool {...completed} />);
 
     expect(screen.getAllByTestId("entry-tool-c1")).toHaveLength(1);
+    // The glyph advances to the done mark in place — no second card.
+    expect(
+      screen.getByTestId("tool-glyph-c1").getAttribute("data-glyph-state")
+    ).toBe("done");
     expect(screen.queryByTestId("tool-status-c1")).toBeNull();
     expect(screen.queryByTestId("tool-error-c1")).toBeNull();
     expect(screen.getByTestId("entry-tool-c1").textContent).toContain(
@@ -301,7 +331,14 @@ describe("ToolCallFrame chrome (task 4.3)", () => {
 
     const card = screen.getByTestId("entry-tool-c1");
 
-    expect(screen.getByTestId("tool-error-c1").textContent).toBe("failed");
+    // The failed badge is gone — the glyph carries the state now.
+    expect(screen.queryByTestId("tool-error-c1")).toBeNull();
+
+    const glyph = screen.getByTestId("tool-glyph-c1");
+
+    expect(glyph.getAttribute("data-glyph-state")).toBe("failed");
+    expect(glyph.getAttribute("aria-label")).toBe("failed");
+    expect(glyph.className).toContain("text-dangertext");
     // The failure rides the line — the card itself carries no bordered
     // surface (design D3).
     expect(card.className).toContain("text-dangertext");
@@ -334,6 +371,8 @@ describe("ToolCallFrame chrome (task 4.3)", () => {
     );
 
     expect(screen.queryByTestId("tool-duration-legacy")).toBeNull();
+    // The unnumbered result derives no count either — no micro-stat.
+    expect(screen.queryByTestId("tool-stat-legacy")).toBeNull();
 
     await first.unmount();
 
@@ -539,6 +578,198 @@ describe("ToolCallFrame chrome (task 4.3)", () => {
     }
 
     delete document.documentElement.dataset.theme;
+  });
+});
+
+describe("status glyph and micro-stat (task 3.2, design D4)", () => {
+  it("the four glyph states render: done, running, paused, failed", async () => {
+    const { unmount } = await renderUI(
+      <>
+        <ToolCallFrame
+          part={partProps({
+            toolCallId: "g-done",
+            toolName: "read_file",
+            argsText: '{"file_path":"/workspace/a.md"}',
+            result: "     1\tcontent\n",
+          })}
+        />
+        <ToolCallFrame
+          part={partProps({
+            toolCallId: "g-run",
+            toolName: "execute",
+            argsText: '{"command":"ls"}',
+            status: { type: "running" },
+          })}
+        />
+        <ToolCallFrame
+          part={partProps({
+            toolCallId: "g-paused",
+            toolName: "execute",
+            args: { command: "rm -rf build/" },
+            argsText: "rm -rf build/",
+            approval: { id: "int1" },
+          })}
+        />
+        <ToolCallFrame
+          part={partProps({
+            toolCallId: "g-failed",
+            toolName: "execute",
+            argsText: '{"command":"boom"}',
+            result: "exit status 1",
+            isError: true,
+          })}
+        />
+      </>
+    );
+
+    // Done: the success tint over the check mark.
+    const done = screen.getByTestId("tool-glyph-g-done");
+
+    expect(done.getAttribute("data-glyph-state")).toBe("done");
+    expect(done.getAttribute("aria-label")).toBe("done");
+    expect(done.className).toContain("text-successtext");
+
+    // Running: the pulsing chevron on the muted line.
+    const running = screen.getByTestId("tool-glyph-g-run");
+
+    expect(running.getAttribute("data-glyph-state")).toBe("running");
+    expect(running.className).toContain("text-muted-foreground");
+    expect(running.querySelector(".animate-pulse")).toBeTruthy();
+
+    // Paused: the warn tint while the call parks the turn on its pending
+    // approval (the interrupt id keys it, no decision recorded).
+    const paused = screen.getByTestId("tool-glyph-g-paused");
+
+    expect(paused.getAttribute("data-glyph-state")).toBe("paused");
+    expect(paused.getAttribute("aria-label")).toBe("paused");
+    expect(paused.className).toContain("text-warntext");
+
+    // Failed: the danger tint over the error mark.
+    const failed = screen.getByTestId("tool-glyph-g-failed");
+
+    expect(failed.getAttribute("data-glyph-state")).toBe("failed");
+    expect(failed.className).toContain("text-dangertext");
+
+    await unmount();
+  });
+
+  it("seeded calls carry the glyph through the real mapping, and the count stat when no timing exists", async () => {
+    const entries: Entry[] = [
+      {
+        kind: "user",
+        id: "u1",
+        turnID: "t1",
+        text: "go",
+        at: recentClock(),
+      },
+      {
+        kind: "tool",
+        id: "seed-done",
+        turnID: "t1",
+        call: {
+          call_id: "c1",
+          name: "read_file",
+          arguments: '{"file_path":"/workspace/a.md"}',
+          status: ToolStatus.ToolStatusCompleted,
+          result: "     1\tcontent\n",
+        },
+        at: recentClock(),
+      },
+      {
+        kind: "tool",
+        id: "seed-failed",
+        turnID: "t1",
+        call: {
+          call_id: "c2",
+          name: "execute",
+          arguments: '{"command":"boom"}',
+          status: ToolStatus.ToolStatusFailed,
+          is_error: true,
+          result: "exit status 1",
+        },
+        at: recentClock(),
+      },
+      {
+        kind: "tool",
+        id: "seed-list",
+        turnID: "t1",
+        call: {
+          call_id: "c3",
+          name: "ls",
+          arguments: '{"path":"/workspace/src"}',
+          status: ToolStatus.ToolStatusCompleted,
+          result: "a.ts\nb.ts\n",
+        },
+        at: recentClock(),
+      },
+    ];
+
+    await renderWithEntries(entries);
+
+    // Three calls sit below the fold threshold: one line each, glyphs up.
+    expect(
+      screen
+        .getByTestId("tool-glyph-seed-done")
+        .getAttribute("data-glyph-state")
+    ).toBe("done");
+    expect(
+      screen
+        .getByTestId("tool-glyph-seed-failed")
+        .getAttribute("data-glyph-state")
+    ).toBe("failed");
+    expect(
+      screen
+        .getByTestId("tool-glyph-seed-list")
+        .getAttribute("data-glyph-state")
+    ).toBe("done");
+
+    // No timing rides the seeded records — the count stat stands in.
+    expect(screen.queryByTestId("tool-duration-seed-done")).toBeNull();
+    expect(screen.getByTestId("tool-stat-seed-done").textContent).toBe(
+      "1 line"
+    );
+    expect(screen.getByTestId("tool-stat-seed-list").textContent).toBe(
+      "2 entries"
+    );
+    // A failed call derives no count from its error payload.
+    expect(screen.queryByTestId("tool-stat-seed-failed")).toBeNull();
+  });
+
+  it("latency wins over the count; the count shows only without a duration", async () => {
+    const end = Date.parse("2026-01-01T00:00:02Z");
+
+    const timed = await renderUI(
+      <ReadFileTool
+        {...partProps({
+          toolCallId: "timed",
+          toolName: "read_file",
+          argsText: '{"file_path":"/workspace/a.md"}',
+          result: "     1\tcontent\n",
+          timing: { startedAt: end - 1500, completedAt: end },
+        })}
+      />
+    );
+
+    expect(screen.getByTestId("tool-duration-timed").textContent).toBe("1.5s");
+    expect(screen.queryByTestId("tool-stat-timed")).toBeNull();
+
+    await timed.unmount();
+
+    const counted = await renderUI(
+      <ReadFileTool
+        {...partProps({
+          toolCallId: "counted",
+          toolName: "read_file",
+          argsText: '{"file_path":"/workspace/notes.md"}',
+          result: "     1\tfirst\n     2\tsecond\n",
+        })}
+      />
+    );
+
+    expect(screen.queryByTestId("tool-duration-counted")).toBeNull();
+    expect(screen.getByTestId("tool-stat-counted").textContent).toBe("2 lines");
+
+    await counted.unmount();
   });
 });
 

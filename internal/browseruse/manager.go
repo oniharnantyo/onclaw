@@ -10,6 +10,7 @@ import (
 
 	"github.com/chromedp/cdproto/cdp"
 	"github.com/chromedp/cdproto/target"
+	"github.com/chromedp/chromedp"
 )
 
 // managerIdleSeconds is how often the idle janitor sweeps, and the default
@@ -70,6 +71,11 @@ type profileSession struct {
 	// public tool is refused until __resolve_attention or the tab closes.
 	held          bool
 	heldRequestID string
+	// stream is the profile's live takeover stream (add-remote-takeover-
+	// viewer): set when a streamed takeover begins over this session, cleared
+	// at its teardown. The protection hooks reach the stream through it
+	// (design D4). Nil on every non-streamed path. Guarded by mu.
+	stream *streamSession
 	// protection is the active secure-submission guard: inspection tools are
 	// refused from __request_secret until scrub-release or resolution. Nil
 	// when no secret request is in flight on this profile.
@@ -156,18 +162,41 @@ type manager struct {
 	// attention parks the live handover requests (pending secrets, running
 	// takeovers) keyed by requestID; guarded by mu.
 	attention map[string]*attentionRequest
-	// now and launch are seams for tests: a fake clock makes janitor
-	// bookkeeping deterministic and a stubbed launch avoids a real browser.
-	now    func() time.Time
-	launch func(ctx context.Context, dir string, cfg Config) (*profileSession, error)
+	// streams registers the live takeover streams by stream session id
+	// (add-remote-takeover-viewer): the registry the WS lane resolves through
+	// Stream. Entries are removed at teardown; guarded by mu.
+	streams map[string]*streamSession
+	// relay is the child's takeover-stream relay listener (add-remote-
+	// takeover-viewer): bound at the first streamed begin, kept for the
+	// process lifetime, closed at the child's shutdown (CloseStreamRelay).
+	// Nil until then; guarded by mu.
+	relay *streamRelay
+	// now, launch, and launchRemote are seams for tests: a fake clock makes
+	// janitor bookkeeping deterministic and stubbed launches avoid real
+	// browsers — launch for the local Chromium child, launchRemote for the
+	// machine-backed attach (add-machine-sandbox task 2.4). streamTargetFn is
+	// the streamed takeover's target seam (design D1): it resolves the held
+	// session's page target, and hermetic tests stub it to skip the real
+	// chromedp attach. streamSeamsFn installs the CDP seams on a freshly
+	// built stream session (tests fake the browser end to end).
+	now            func() time.Time
+	launch         func(ctx context.Context, dir string, cfg Config) (*profileSession, error)
+	launchRemote   func(ctx context.Context, cdpURL string) (*profileSession, error)
+	streamTargetFn func(s *profileSession) (*chromedp.Target, bool)
+	streamSeamsFn  func(st *streamSession)
 }
 
 func newManager() *manager {
 	return &manager{
-		sessions:  map[string]*profileSession{},
-		attention: map[string]*attentionRequest{},
-		now:       time.Now,
-		launch:    launchChromiumSession,
+		sessions:     map[string]*profileSession{},
+		attention:    map[string]*attentionRequest{},
+		streams:      map[string]*streamSession{},
+		now:          time.Now,
+		launch:       launchChromiumSession,
+		launchRemote: launchRemoteSession,
+		streamTargetFn: func(s *profileSession) (*chromedp.Target, bool) {
+			return pageTarget(s.pageCtx)
+		},
 	}
 }
 
@@ -193,8 +222,35 @@ func managerInstance() *manager {
 // the profile relaunched: the persisted state (cookies, storage) survives the
 // swap, the stale CDP handles would fail every action.
 func (m *manager) acquire(ctx context.Context, browserDir, name string, cfg Config) (*profileSession, func(), error) {
+	return m.acquireWith(ctx, name, idleTTL(cfg), func() (*profileSession, error) {
+		return m.createSession(ctx, browserDir, name, cfg)
+	})
+}
+
+// acquireRemote is the machine-backed mirror of acquire
+// (add-machine-sandbox task 2.4): the session is keyed by the guest CDP
+// endpoint itself — one machine runs exactly one Chromium, and a machine
+// whose published port changed (a branch's remap, spike.md risk 3) answers
+// under a new key, leaving the stale-keyed session to the janitor. The same
+// relaunch-on-dead-session rule applies: a guest machine that idle-stopped
+// and restarted serves a fresh attach.
+func (m *manager) acquireRemote(ctx context.Context, cdpURL string, cfg Config) (*profileSession, func(), error) {
+	return m.acquireWith(ctx, cdpURL, idleTTL(cfg), func() (*profileSession, error) {
+		s, err := m.launchRemote(ctx, cdpURL)
+		if err != nil {
+			return nil, fmt.Errorf("browser: attach machine browser %s: %w", cdpURL, err)
+		}
+		return s, nil
+	})
+}
+
+// acquireWith is the shared acquire dance around a session key and a create
+// closure — the local and the machine-backed paths differ only in how a
+// fresh session is built. ttl is the launch-time idle bound the config
+// resolves (the janitor's sweep compares against it).
+func (m *manager) acquireWith(ctx context.Context, key string, ttl time.Duration, create func() (*profileSession, error)) (*profileSession, func(), error) {
 	m.mu.Lock()
-	if s, ok := m.sessions[name]; ok {
+	if s, ok := m.sessions[key]; ok {
 		s.lastUsed = m.now()
 		s.mu.Lock()
 		m.mu.Unlock()
@@ -205,8 +261,8 @@ func (m *manager) acquire(ctx context.Context, browserDir, name string, cfg Conf
 		// identity check keeps a concurrent replace (another acquire's
 		// relaunch, a headed takeover swap) from being discarded here.
 		m.mu.Lock()
-		if m.sessions[name] == s {
-			delete(m.sessions, name)
+		if m.sessions[key] == s {
+			delete(m.sessions, key)
 		}
 		m.mu.Unlock()
 		s.saveCookieJar()
@@ -215,13 +271,13 @@ func (m *manager) acquire(ctx context.Context, browserDir, name string, cfg Conf
 		m.mu.Unlock()
 	}
 
-	s, err := m.createSession(ctx, browserDir, name, cfg)
+	s, err := create()
 	if err != nil {
 		return nil, nil, err
 	}
 
 	m.mu.Lock()
-	if existing, ok := m.sessions[name]; ok {
+	if existing, ok := m.sessions[key]; ok {
 		// Another goroutine launched the same profile meanwhile; discard the
 		// loser and reuse the winner.
 		m.mu.Unlock()
@@ -229,9 +285,9 @@ func (m *manager) acquire(ctx context.Context, browserDir, name string, cfg Conf
 		existing.mu.Lock()
 		return existing, existing.mu.Unlock, nil
 	}
-	s.idleTTL = idleTTL(cfg)
+	s.idleTTL = ttl
 	s.lastUsed = m.now()
-	m.sessions[name] = s
+	m.sessions[key] = s
 	m.mu.Unlock()
 
 	s.mu.Lock()

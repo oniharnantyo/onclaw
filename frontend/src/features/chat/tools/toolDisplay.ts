@@ -724,6 +724,150 @@ export function toolSentence(input: SentenceInput): string | null {
   return null;
 }
 
+/** One entry of the micro-stat count table (design D4): the same view of
+ * the call the sentence table reads, returning the compact `N unit` string
+ * the header renders right-aligned when no latency exists. */
+type CountFn = (input: SentenceInput) => string | null;
+
+/** The compact `N unit` string with the sentence table's singular/plural
+ * idiom. */
+function counted(count: number, singular: string, plural: string): string {
+  return `${count} ${count === 1 ? singular : plural}`;
+}
+
+function countReadFile(input: SentenceInput): string | null {
+  const lines = readLineCount(input.result);
+
+  return lines === null ? null : counted(lines, "line", "lines");
+}
+
+function countWriteFile(input: SentenceInput): string | null {
+  const lines = countLines(str(input.args, "content"));
+
+  return lines > 0 ? counted(lines, "line", "lines") : null;
+}
+
+function countLs(input: SentenceInput): string | null {
+  const count = pathCount(input.result);
+
+  return count === null ? null : counted(count, "entry", "entries");
+}
+
+function countGlob(input: SentenceInput): string | null {
+  const count = pathCount(input.result);
+
+  return count === null ? null : counted(count, "path", "paths");
+}
+
+function countGrep(input: SentenceInput): string | null {
+  const { matches } = grepCounts(input.result, str(input.args, "output_mode"));
+
+  return matches === null ? null : counted(matches, "match", "matches");
+}
+
+function countWebSearch(input: SentenceInput): string | null {
+  const count = resultCount(input.result, "results");
+
+  return count === null ? null : counted(count, "result", "results");
+}
+
+/** The plan items (the delivered snapshot, else the call's own argument). */
+function countTodoItems(input: SentenceInput): string | null {
+  const items = resultCount(input.result, "items");
+  const argItems = input.args?.items;
+  const count = items ?? (Array.isArray(argItems) ? argItems.length : null);
+
+  return count === null ? null : counted(count, "item", "items");
+}
+
+function countTaskList(input: SentenceInput): string | null {
+  const parsed = parseToolResult(input.result);
+
+  const text =
+    isObject(parsed) && isString(parsed.result) ? parsed.result : input.result;
+
+  if (/^No tasks found/i.test(text)) return null;
+
+  const count = text
+    .split("\n")
+    .filter((line: string): boolean => /^#\d+/.test(line.trim())).length;
+
+  return count > 0 ? counted(count, "task", "tasks") : null;
+}
+
+/** The browser count rides the tool name's action suffix (design D6): the
+ * two actions whose delivered lists carry a count. */
+function countBrowser(input: SentenceInput, action: string): string | null {
+  switch (action) {
+    case "snapshot": {
+      const count = resultCount(input.result, "elements");
+
+      return count === null ? null : counted(count, "element", "elements");
+    }
+
+    case "cookies": {
+      const count = resultCount(input.result, "cookies");
+
+      return count === null ? null : counted(count, "cookie", "cookies");
+    }
+
+    default:
+      return null;
+  }
+}
+
+/**
+ * The micro-stat count table (design D4): one entry per tool whose delivered
+ * payload derives a count — rows read, entries and paths listed, matches
+ * and results found, plan items. Mirrors the sentence table's honesty rules:
+ * nothing is invented, so a payload the counts cannot be read from mints no
+ * stat.
+ */
+const COUNTS = new Map<string, CountFn>([
+  ["read_file", countReadFile],
+  ["write_file", countWriteFile],
+  ["ls", countLs],
+  ["glob", countGlob],
+  ["grep", countGrep],
+  ["web_search", countWebSearch],
+  ["todo_write", countTodoItems],
+  ["todo_read", countTodoItems],
+  ["task_list", countTaskList],
+  ["TaskList", countTaskList],
+]);
+
+/**
+ * The compact count one call's display mapping derives (design D4), or null
+ * when the header shows no micro-stat: a running call has no delivered
+ * result to count, a failed one carries an error payload the counts must
+ * not misread, and tools without a count mapping (and MCP tools) mint none.
+ */
+export function toolCount(input: SentenceInput): string | null {
+  if (input.state === "running" || input.isError) return null;
+
+  const entry = COUNTS.get(input.name);
+
+  if (entry !== undefined) {
+    try {
+      return entry(input);
+    } catch {
+      return null;
+    }
+  }
+
+  // The Browser Use MCP tools carry their action in the NAME (design D6),
+  // the same dispatch the sentences use.
+  if (input.name.startsWith(BROWSER_USE_PREFIX)) {
+    try {
+      return countBrowser(input, input.name.slice(BROWSER_USE_PREFIX.length));
+    } catch {
+      return null;
+    }
+  }
+
+  return null;
+}
+
 /** The display name and kit glyph a card header renders for one tool. */
 export interface ToolDisplayInfo {
   displayName: string;

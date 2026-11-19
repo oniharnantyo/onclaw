@@ -52,17 +52,27 @@ type scheduleRuns struct {
 	// means no desktop notifications: announceCompletion behaves exactly as
 	// before.
 	notifEngine *notifications.Engine
+	// busy holds the fires whose shared thread had a turn in flight at
+	// Submit (adopt-single-thread-per-agent task 2.2): the per-session FIFO
+	// drained through turnFinished — fireQueue's doc carries the rules. The
+	// zero value is ready, so the composite literals need no constructor.
+	busy fireQueue
 }
 
 var _ scheduler.Runs = (*scheduleRuns)(nil)
 
-// Create opens a chat session for the agent, titles it before the first
-// message (the runner only auto-titles untitled sessions), and returns the
+// Create resolves the agent's live thread (adopt-single-thread-per-agent
+// task 2.2 — the fire runs in the ordinary chat surface's thread, not a
+// per-run session), titles it before the first message ONLY when the thread
+// is a fresh mint (an existing thread keeps its title), and returns the
 // session id.
 func (r *scheduleRuns) Create(ctx context.Context, agentID, title string) (string, error) {
-	sess, err := r.runtime.CreateSession(ctx, agentID)
+	sess, err := r.runtime.SessionForInbound(ctx, agentID)
 	if err != nil {
 		return "", fmt.Errorf("create scheduled session for agent %s: %w", agentID, err)
+	}
+	if sess.Title != "" {
+		return sess.ID, nil // an existing thread: never retitle it
 	}
 	if err := r.sessions.SetTitle(ctx, sess.ID, title); err != nil {
 		return "", fmt.Errorf("title scheduled session %s: %w", sess.ID, err)
@@ -73,14 +83,23 @@ func (r *scheduleRuns) Create(ctx context.Context, agentID, title string) (strin
 // Submit sends the prompt as the session's next turn with origin scheduler
 // (design D6), so hooks can tell an unattended run from a user turn. It
 // returns once the turn is accepted; the transcript persists as usual. When
-// an announcer is bound, the turn's terminal state is announced in the
-// background (design D13) — best-effort, never part of the fire's outcome.
+// the thread already has a turn in flight, the prompt queues (task 2.2's
+// busy-queue — the fire's recorded outcome stays ran: queueing never loses
+// it) and submits when the thread frees. When an announcer is bound, the
+// turn's terminal state is announced in the background (design D13) —
+// best-effort, never part of the fire's outcome.
 func (r *scheduleRuns) Submit(ctx context.Context, sessionID, prompt string) error {
 	turn, err := r.runtime.Submit(ctx, agents.SendRequest{
 		SessionID: sessionID,
 		Message:   prompt,
 		Origin:    hooks.OriginScheduler,
 	})
+	if errors.Is(err, agents.ErrTurnInProgress) {
+		r.busy.enqueueBusy(sessionID, r.queuedSubmit(ctx, sessionID, prompt), func() bool {
+			return r.runtime.Busy(context.Background(), sessionID)
+		})
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("submit scheduled run for session %s: %w", sessionID, err)
 	}
@@ -91,6 +110,38 @@ func (r *scheduleRuns) Submit(ctx context.Context, sessionID, prompt string) err
 		go r.announceCompletion(context.WithoutCancel(ctx), sessionID, turn)
 	}
 	return nil
+}
+
+// queuedSubmit builds the busy-queue entry for one fire on sessionID: the
+// deliver is the direct path's exact send (origin scheduler), and the
+// completion announcement rides the drain when an announcer is bound — a
+// queued run announces like a direct one.
+func (r *scheduleRuns) queuedSubmit(ctx context.Context, sessionID, prompt string) queuedFire {
+	qf := queuedFire{
+		prompt: prompt,
+		ctx:    context.WithoutCancel(ctx),
+		deliver: func(ctx context.Context, prompt string) (*agents.Turn, error) {
+			return r.runtime.Submit(ctx, agents.SendRequest{
+				SessionID: sessionID,
+				Message:   prompt,
+				Origin:    hooks.OriginScheduler,
+			})
+		},
+	}
+	if r.announcer != nil {
+		qf.after = func(ctx context.Context, turn *agents.Turn) {
+			go r.announceCompletion(ctx, sessionID, turn)
+		}
+	}
+	return qf
+}
+
+// turnFinished is the drain trigger Assemble wires into the runtime's
+// WithTurnFinished callback: every non-group turn terminal reports here —
+// foreign origins included, which is exactly what a queued fire on the
+// shared thread waits for.
+func (r *scheduleRuns) turnFinished(sessionID string) {
+	r.busy.drain(sessionID)
 }
 
 // announceCompletion waits for the run's terminal state and reports it to

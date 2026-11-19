@@ -24,19 +24,23 @@ import (
 // errInject is the marker error the fakes return.
 var errInject = errors.New("injected failure")
 
-// fakeAgentsManager is a tiny agents.Manager fake: only CreateSession and
-// Submit matter for the adapter; every other method is unexpected here.
+// fakeAgentsManager is a tiny agents.Manager fake: only SessionForInbound
+// and Submit matter for the adapters; every other method is unexpected here.
 type fakeAgentsManager struct {
 	sessions sessions.Service
 
 	createErr error
 	submitErr error
-	// skipPersist makes CreateSession return a session id that was never
+	// skipPersist makes the mint return a session id that was never
 	// registered with the sessions service, so the adapter's SetTitle fails.
 	skipPersist bool
 
 	created []string
 	submits []agents.SendRequest
+
+	// busy tracks the sessions holding a turn in flight — the queue tests
+	// arm and clear it to drive the busy-queue deterministically.
+	busy map[string]bool
 
 	// turn, when armed, is what Submit returns instead of the inert zero
 	// turn (whose done channel is nil and never resolves); announcer tests
@@ -44,6 +48,9 @@ type fakeAgentsManager struct {
 	turn *agents.Turn
 }
 
+// CreateSession keeps the raw mint (the groups service's member-session
+// path uses it through groups.Manager); the adapters themselves resolve
+// through SessionForInbound.
 func (m *fakeAgentsManager) CreateSession(ctx context.Context, agentID string) (sessions.Session, error) {
 	if m.createErr != nil {
 		return sessions.Session{}, m.createErr
@@ -59,11 +66,46 @@ func (m *fakeAgentsManager) CreateSession(ctx context.Context, agentID string) (
 	return sess, nil
 }
 
+// SessionForInbound mirrors the manager's live-thread seam (task 2.2): the
+// agent's live session returns as-is, a missing one mints (recorded in
+// created). ArchiveSession stays unexpected: the trigger adapters never
+// archive.
+func (m *fakeAgentsManager) SessionForInbound(ctx context.Context, agentID string) (sessions.Session, error) {
+	if m.createErr != nil {
+		return sessions.Session{}, m.createErr
+	}
+	if m.skipPersist {
+		return sessions.Session{ID: "ghost", AgentID: agentID}, nil
+	}
+	if sess, ok, err := m.sessions.LiveSession(ctx, agentID); err != nil {
+		return sessions.Session{}, err
+	} else if ok {
+		return sess, nil
+	}
+	sess, err := m.sessions.CreateSession(ctx, agentID, "")
+	if err != nil {
+		return sessions.Session{}, err
+	}
+	m.created = append(m.created, sess.ID)
+	return sess, nil
+}
+func (m *fakeAgentsManager) ArchiveSession(context.Context, string) (agents.ArchiveResult, error) {
+	return agents.ArchiveResult{}, panicUnexpected()
+}
+func (m *fakeAgentsManager) CompactSession(context.Context, string) (agents.CompactResult, error) {
+	return agents.CompactResult{}, panicUnexpected()
+}
+
 func (m *fakeAgentsManager) Submit(_ context.Context, req agents.SendRequest) (*agents.Turn, error) {
-	m.submits = append(m.submits, req)
 	if m.submitErr != nil {
 		return nil, m.submitErr
 	}
+	if m.busy[req.SessionID] {
+		return nil, agents.ErrTurnInProgress
+	}
+	// Accepted submits only: the log mirrors what production Submit
+	// accepts, so queue-drain assertions count real dispatches.
+	m.submits = append(m.submits, req)
 	if m.turn != nil {
 		return m.turn, nil
 	}
@@ -92,18 +134,30 @@ func (m *fakeAgentsManager) ResolveApproval(context.Context, string, string, boo
 func (m *fakeAgentsManager) ResolveInput(context.Context, string, string, string, string, bool, string) error {
 	return panicUnexpected()
 }
-func (m *fakeAgentsManager) BeginTakeover(context.Context, string, string) error {
+func (m *fakeAgentsManager) BeginTakeover(context.Context, string, string) (agents.BeginTakeoverResult, error) {
+	return agents.BeginTakeoverResult{}, panicUnexpected()
+}
+func (m *fakeAgentsManager) BeginTakeoverViaClient(context.Context, string, string) error {
 	return panicUnexpected()
 }
 func (m *fakeAgentsManager) ResolveAttention(context.Context, string, string, string) error {
 	return panicUnexpected()
 }
-func (m *fakeAgentsManager) Busy(context.Context, string) bool { panicUnexpected(); return false }
+
+// Busy reads the armed busy map: the busy-queue's lost-wakeup guard probes
+// it after an enqueue.
+func (m *fakeAgentsManager) Busy(_ context.Context, sessionID string) bool {
+	return m.busy[sessionID]
+}
 func (m *fakeAgentsManager) TurnState(context.Context, string) (bool, string) {
 	panicUnexpected()
 	return false, ""
 }
 func (m *fakeAgentsManager) RunningSessions(context.Context) []string {
+	panicUnexpected()
+	return nil
+}
+func (m *fakeAgentsManager) ParkedSessions(context.Context) []string {
 	panicUnexpected()
 	return nil
 }
@@ -213,7 +267,7 @@ func (a *fakeAnnouncer) waitCall(t *testing.T) announceCall {
 func newScheduleRuns(t *testing.T) (*scheduleRuns, *fakeAgentsManager) {
 	t.Helper()
 	svc := sessions.NewService(fake.New())
-	mgr := &fakeAgentsManager{sessions: svc}
+	mgr := &fakeAgentsManager{sessions: svc, busy: make(map[string]bool)}
 	return &scheduleRuns{runtime: mgr, sessions: svc}, mgr
 }
 
@@ -234,7 +288,7 @@ func TestScheduleRuns_Create_TitlesSessionAndReturnsID(t *testing.T) {
 
 	id, err := runs.Create(context.Background(), "agt-1", "Standup — 2026-10-21 09:00")
 	require.NoError(t, err)
-	require.Equal(t, id, mgr.created[0])
+	require.Equal(t, id, mgr.created[0], "an agent with no thread mints one")
 
 	// The title was set BEFORE returning (the runner only auto-titles
 	// untitled sessions), so the persisted session carries it.
@@ -242,6 +296,103 @@ func TestScheduleRuns_Create_TitlesSessionAndReturnsID(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "agt-1", sess.AgentID)
 	require.Equal(t, "Standup — 2026-10-21 09:00", sess.Title)
+}
+
+// TestScheduleRuns_Create_ExistingThreadKeepsTitle pins the task 2.2
+// re-point's title rule: a fire landing on the agent's existing live thread
+// adopts it — same session id, title untouched.
+func TestScheduleRuns_Create_ExistingThreadKeepsTitle(t *testing.T) {
+	runs, mgr := newScheduleRuns(t)
+	ctx := context.Background()
+
+	sess, err := mgr.sessions.CreateSession(ctx, "agt-1", "")
+	require.NoError(t, err)
+	require.NoError(t, mgr.sessions.SetTitle(ctx, sess.ID, "Daily chat"))
+
+	id, err := runs.Create(ctx, "agt-1", "Standup — 2026-10-21 09:00")
+	require.NoError(t, err)
+	require.Equal(t, sess.ID, id, "the fire lands in the live thread")
+	require.Empty(t, mgr.created, "no mint for an existing thread")
+
+	got, err := runs.sessions.Session(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, "Daily chat", got.Title, "an existing thread is never retitled")
+}
+
+// TestScheduleRuns_Submit_BusyThreadQueuesInArrivalOrder pins the task 2.2
+// queueing rule: an overlapping fire's prompt queues while the shared
+// thread is busy — lost nothing, outcome still ran — and submits in
+// arrival order when the in-flight turn's terminal triggers the drain.
+func TestScheduleRuns_Submit_BusyThreadQueuesInArrivalOrder(t *testing.T) {
+	runs, mgr := newScheduleRuns(t)
+	ctx := context.Background()
+
+	id, err := runs.Create(ctx, "agt-1", "Standup — 09:00")
+	require.NoError(t, err)
+
+	require.NoError(t, runs.Submit(ctx, id, "first fire"))
+	require.Len(t, mgr.submits, 1)
+	mgr.busy[id] = true // the submitted turn holds the thread's busy slot
+
+	require.NoError(t, runs.Submit(ctx, id, "overlapping fire"),
+		"queueing never fails the fire")
+	require.Len(t, mgr.submits, 1, "a busy thread defers the fire")
+
+	// The runtime's turn-finished trigger (Assemble wires it) drains
+	// deterministically — no sleeps.
+	mgr.busy[id] = false
+	runs.turnFinished(id)
+
+	require.Len(t, mgr.submits, 2)
+	require.Equal(t, "first fire", mgr.submits[0].Message)
+	require.Equal(t, "overlapping fire", mgr.submits[1].Message, "FIFO order")
+	require.Equal(t, id, mgr.submits[1].SessionID, "the queued fire lands in the same thread")
+	require.Equal(t, hooks.OriginScheduler, mgr.submits[1].Origin)
+}
+
+// TestScheduleRuns_Submit_QueuedFireWaitsOutAForeignTurn pins the
+// busy-again path: a drain trigger landing while the thread is claimed
+// again (a foreign turn raced in) returns the entry to the head; the next
+// trigger retries it.
+func TestScheduleRuns_Submit_QueuedFireWaitsOutAForeignTurn(t *testing.T) {
+	runs, mgr := newScheduleRuns(t)
+	ctx := context.Background()
+
+	id, err := runs.Create(ctx, "agt-1", "Standup — 09:00")
+	require.NoError(t, err)
+	require.NoError(t, runs.Submit(ctx, id, "first fire"))
+	mgr.busy[id] = true
+	require.NoError(t, runs.Submit(ctx, id, "second fire"))
+
+	runs.turnFinished(id) // the thread was claimed again: retry on the next trigger
+	require.Len(t, mgr.submits, 1, "the queued fire waits out the foreign turn")
+
+	mgr.busy[id] = false
+	runs.turnFinished(id)
+	require.Len(t, mgr.submits, 2)
+	require.Equal(t, "second fire", mgr.submits[1].Message, "the queued prompt was not lost")
+}
+
+// TestScheduleRuns_Submit_QueuedFireAnnouncesCompletion pins the announce
+// parity: a queued run's completion announces exactly like a direct one —
+// the drain's submit arms the same background announcement.
+func TestScheduleRuns_Submit_QueuedFireAnnouncesCompletion(t *testing.T) {
+	runs, mgr, ann, id := newAnnouncingScheduleRuns(t)
+	finish := mgr.armTurn(t, "turn-1")
+	ctx := context.Background()
+
+	require.NoError(t, runs.Submit(ctx, id, "first fire"))
+	mgr.busy[id] = true
+	require.NoError(t, runs.Submit(ctx, id, "queued fire"))
+	mgr.busy[id] = false
+	runs.turnFinished(id)
+	finish(nil)
+
+	// Both fires announce through the one armed turn's terminal.
+	c1 := ann.waitCall(t)
+	require.Equal(t, "completed", c1.outcome)
+	c2 := ann.waitCall(t)
+	require.Equal(t, "completed", c2.outcome)
 }
 
 func TestScheduleRuns_Create_WrapsErrors(t *testing.T) {

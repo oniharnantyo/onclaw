@@ -7,18 +7,25 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"embed"
 	"fmt"
+	"io"
 	"log"
 	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
+	"github.com/oniharnantyo/buddies/internal/browseruse"
 	"github.com/oniharnantyo/buddies/internal/cli"
+	"github.com/oniharnantyo/buddies/internal/clientbridge"
 	"github.com/oniharnantyo/buddies/internal/desktop"
 	"github.com/oniharnantyo/buddies/internal/gateway"
 	"github.com/oniharnantyo/buddies/internal/notifications"
@@ -62,6 +69,10 @@ func init() {
 	application.RegisterEvent[services.GroupEvent]("group:<id>:event")
 	application.RegisterEvent[services.NotificationOpenEvent](services.EventNotificationOpen)
 	application.RegisterEvent[services.WebhooksChangedEvent](services.EventWebhooksChanged)
+	application.RegisterEvent[services.ConnectLinkEvent](services.EventServersConnect)
+	application.RegisterEvent[services.ClientBridgeAnnounceEvent](services.EventClientBridgeAnnounce)
+	application.RegisterEvent[services.ClientBridgeResultEvent](services.EventClientBridgeResult)
+	application.RegisterEvent[services.ClientPresenceEvent](services.EventClientPresence)
 }
 
 // wailsEmitter adapts services.Emitter onto the Wails event bus. The app
@@ -92,6 +103,132 @@ func (o *wailsURLOpener) Open(url string) error {
 		return fmt.Errorf("open %s: application not started", url)
 	}
 	return a.Browser.OpenURL(url)
+}
+
+// The client-action bridge seams (add-client-takeover task 1.3): thin
+// adapters closing the shell's concrete handles onto the bridge package's
+// narrow interfaces, constructed in runDesktop where everything is in hand.
+
+// serversRegistry adapts the gateway registry onto
+// clientbridge.GatewayRegistry: the registry — never the message — decides
+// who is a paired caller and where a jar may be delivered. Local never
+// matches (it has no URL), so Local pages are unpaired by construction.
+type serversRegistry struct {
+	servers *services.ServersService
+}
+
+// ClientActionsEnabled reads the per-gateway master switch through the
+// service (Local and unknown ids read false).
+func (r serversRegistry) ClientActionsEnabled(id string) bool {
+	return r.servers.ClientActionsEnabled(id)
+}
+
+// EntryByOrigin resolves a normalized origin against the stored entries.
+// Add stores entries normalized and the normalization is idempotent, but
+// both sides go through it here anyway, so a hand-edited gateways.json
+// cannot fork the match.
+func (r serversRegistry) EntryByOrigin(origin string) (string, string, string, bool) {
+	entries, err := r.servers.List(context.Background())
+	if err != nil {
+		return "", "", "", false
+	}
+	for _, entry := range entries {
+		if entry.ID == services.LocalID || entry.URL == "" {
+			continue
+		}
+		normalized, err := services.NormalizeGatewayOrigin(entry.URL)
+		if err != nil || normalized != origin {
+			continue
+		}
+		return entry.ID, entry.Name, entry.URL, true
+	}
+	return "", "", "", false
+}
+
+// consentTimeout bounds one consent dialog wait: a dialog ignored forever
+// must not hold the bridge's single takeover slot forever, so silence reads
+// as a declined consent (the same answer as pressing Cancel).
+const consentTimeout = 2 * time.Minute
+
+// dialogConsenter implements clientbridge.Consenter over the native question
+// dialog (design D2 — the consent card is shell chrome above any workspace
+// UI, naming both parties). Consent is only requested after a page message
+// arrived, so the application is running and the window exists; the handle
+// is read per request so a pre-window request still shows as a modal.
+type dialogConsenter struct {
+	window *atomic.Pointer[application.WebviewWindow]
+}
+
+// RequestConsent shows the question dialog and blocks on the person's
+// answer; true means approved. Both parties are named — which gateway, and
+// that a sign-in window opens and its cookies will be sent to that gateway.
+func (c dialogConsenter) RequestConsent(gatewayName, action string) bool {
+	answer := make(chan bool, 1) // buffered: the button callback must not block
+	dialog := application.Get().Dialog.Question()
+	dialog.Title = "Allow client action?"
+	dialog.Message = fmt.Sprintf("The gateway %q requests %q on this computer: a browser window will open for you to sign in, and its cookies for that site will be sent to the gateway. Allow?", gatewayName, action)
+	// macOS shows the last-added button in the primary (right) position and
+	// maps the pressed index back to the right Button, so Allow is added last
+	// and Cancel first.
+	cancel := dialog.AddButton("Cancel")
+	allow := dialog.AddButton("Allow")
+	cancel.SetAsCancel()
+	allow.SetAsDefault()
+	allow.OnClick(func() { answer <- true })
+	cancel.OnClick(func() { answer <- false })
+	if w := c.window.Load(); w != nil {
+		dialog.AttachToWindow(w)
+	}
+	dialog.Show()
+	select {
+	case ok := <-answer:
+		return ok
+	case <-time.After(consentTimeout):
+		slog.Debug("clientbridge: consent dialog timed out")
+		return false
+	}
+}
+
+// clientTakeoverLauncher adapts browseruse.LaunchClientTakeover onto
+// clientbridge.Launcher. The stored browser settings decide nothing here:
+// the window must be headed (the person signs in by hand) and the scratch
+// profile ignores the browser root (the binary comes from CHROME_PATH or
+// PATH, never from the directory), so the defaults with Headless off are
+// the whole configuration.
+type clientTakeoverLauncher struct{}
+
+// Launch opens one headed scratch-profile Chromium and returns once its page
+// has landed.
+func (clientTakeoverLauncher) Launch(ctx context.Context, url string, onDone func(browseruse.CookieJarFile, error)) (clientbridge.ClientSession, error) {
+	cfg := browseruse.DefaultConfig()
+	cfg.Headless = false
+	return browseruse.LaunchClientTakeover(ctx, cfg, url, onDone)
+}
+
+// deliverTimeout bounds one bridge POST (jar delivery or announce beat).
+const deliverTimeout = 15 * time.Second
+
+// httpDeliverer implements clientbridge.Deliverer over a per-call HTTP
+// client with no cookie jar — the servers probe's discipline, so no state
+// can leak between calls.
+type httpDeliverer struct{}
+
+// PostJSON posts one authenticated JSON body and returns the HTTP status.
+func (httpDeliverer) PostJSON(ctx context.Context, url, token string, body []byte) (int, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return 0, fmt.Errorf("clientbridge: build request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+token)
+	client := &http.Client{Timeout: deliverTimeout}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, fmt.Errorf("clientbridge: post: %w", err)
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	return resp.StatusCode, nil
 }
 
 // wailsNotifier implements cli.Notifier over Wails' notifications service
@@ -263,6 +400,22 @@ const (
 	minWindowHeight = 600
 )
 
+// The visible-workspace markers the navigator seam records (add-server-
+// switcher task 4.1): "/" is the Local entry's home, anything else a remote
+// gateway origin. The deep-link handler reads the recorded state to decide
+// whether a navigate-home must precede the connect prefill.
+var (
+	workspaceLocal  = "local"
+	workspaceRemote = "remote"
+
+	// visibleWorkspace answers "is a remote workspace on screen?" for the
+	// second-instance callback, which fires on an arbitrary goroutine —
+	// hence the atomic pointer, like the other late-bound handles in this
+	// file. Nil until the navigator first runs; nil reads as local (the
+	// window boots at "/", so nothing has been navigated away from).
+	visibleWorkspace atomic.Pointer[string]
+)
+
 // runDesktop builds the Wails app: bound services, the main window
 // (hide-on-close), and the system tray. It returns when the application
 // quits; the assembled app is closed by the CLI action's defer.
@@ -279,23 +432,87 @@ func runDesktop(ctx context.Context, app *cli.App, emitter *wailsEmitter, opener
 	// filled once the window is created; the callback re-shows it (D1).
 	var windowHandle atomic.Pointer[application.WebviewWindow]
 
+	// The client-action bridge (add-client-takeover task 1.3): built after
+	// the services it reads and before the application, whose RawMessageHandler
+	// option closes over it. The consent dialog resolves the window handle per
+	// request, which is filled once the window exists below.
 	windowTheme := NewWindowThemeService()
+	bridge := clientbridge.NewBridge(
+		serversRegistry{servers: app.Services.Servers},
+		dialogConsenter{window: &windowHandle},
+		clientTakeoverLauncher{},
+		httpDeliverer{},
+		emitter,
+	)
+	// A switch flip must reach the bridge the moment it happens (design D2:
+	// withdrawal is immediate — presence stops and even an in-flight takeover
+	// is cancelled). Fired outside the service lock, so no deadlock.
+	app.Services.Servers.SetOnClientActionsChanged(bridge.ClientActionsChanged)
+
 	wailsApp := application.New(application.Options{
 		Name:        services.AppName,
 		Description: "A local agent gateway that keeps running in the background",
 		// A second launch must surface the running window, not start a
-		// second gateway against the same store (D1).
+		// second gateway against the same store (D1). A launch carrying a
+		// buddies://connect deep link additionally prefills the connect form
+		// (add-server-switcher task 3.1).
 		SingleInstance: &application.SingleInstanceOptions{
 			UniqueID: "com.oniharnantyo.buddies",
-			OnSecondInstanceLaunch: func(application.SecondInstanceData) {
+			OnSecondInstanceLaunch: func(data application.SecondInstanceData) {
 				if w := windowHandle.Load(); w != nil {
 					w.Show()
+				}
+				// The deep-link intake (add-server-switcher design D4/D7):
+				// Wails delivers the URL in Args on every platform (macOS
+				// appends the kAEGetURL capture; Windows/Linux carry it in
+				// argv). Only the first buddies:// argument is considered;
+				// ParseConnectLink validates strictly, and a malformed link
+				// never navigates or prefills — the launch stays a plain
+				// window reveal.
+				for _, arg := range data.Args {
+					if !strings.Contains(strings.ToLower(arg), "buddies://") {
+						continue
+					}
+					link, ok := desktop.ParseConnectLink(arg)
+					if !ok {
+						slog.Debug("second instance: malformed connect link dropped", "arg", arg)
+						return
+					}
+					// The pending slot is the authoritative handoff: the
+					// frontend fetches it on init, so the prefill survives
+					// the navigation below.
+					app.Services.Servers.SetPendingConnect(services.ConnectLink{URL: link.URL, Name: link.Name})
+					// A remote workspace on screen must go home first — the
+					// connect form lives in the local bundle (design D7.4).
+					// Open routes through the navigator seam so arriving home
+					// also records the visible workspace as local; a direct
+					// SetURL here would leave the marker stuck on "remote".
+					if cur := visibleWorkspace.Load(); cur != nil && *cur == workspaceRemote {
+						if err := app.Services.Servers.Open(context.Background(), services.LocalID); err != nil {
+							log.Printf("open local workspace: %v", err)
+						}
+					}
+					// Fast path: emit for instant prefill when the local
+					// bundle is already on screen. Emission routes through
+					// the emitter's atomic app handle because this closure
+					// is an argument to the very call that creates
+					// wailsApp. Race: when a navigate-home was issued, the
+					// event may reach a reloading webview and be lost — the
+					// pending-connect fetch on init above is the reliable
+					// path; the event is the fast path.
+					emitter.Emit(services.EventServersConnect, services.ConnectLinkEvent{URL: link.URL, Name: link.Name})
+					return
 				}
 			},
 		},
 		Assets: application.AssetOptions{
 			Handler: application.AssetFileServerFS(assets),
 		},
+		// The client-action bridge's raw-message intake (add-client-takeover
+		// task 1.3): messages not starting with "wails:" reach it together
+		// with the posting origin — the only caller identity the bridge
+		// trusts. The handler itself never blocks the message pump.
+		RawMessageHandler: bridge.HandleRawMessage,
 		Services: []application.Service{
 			application.NewService(app.Services.AppInfo),
 			application.NewService(app.Services.Agents),
@@ -314,6 +531,15 @@ func runDesktop(ctx context.Context, app *cli.App, emitter *wailsEmitter, opener
 			// platform startup installs the UNUserNotificationCenter delegate
 			// and the click-response plumbing).
 			application.NewService(app.Services.Notifications),
+			// The device-management service (add-device-pairing tasks 3.1):
+			// the Devices pane's enrolled-device listing and revoke action.
+			application.NewService(app.Services.Devices),
+			// The gateway-registry service (add-server-switcher tasks 1.3,
+			// design D7.1): the workspace picker's list/add/remove, probe,
+			// and deep-link pending-connect slot, bound in Go because a
+			// remote workspace's bundle can reach only its own origin's
+			// bindings — the registry must survive navigation.
+			application.NewService(app.Services.Servers),
 			application.NewService(notifier.svc),
 			application.NewService(services.NewClipboardService()),
 			application.NewService(windowTheme),
@@ -328,8 +554,12 @@ func runDesktop(ctx context.Context, app *cli.App, emitter *wailsEmitter, opener
 	opener.app.Store(wailsApp)
 
 	// Quit (tray, dock, or signal) is the only full exit: stop the gateway
-	// and close the store while the application shuts down.
+	// and close the store while the application shuts down. The bridge dies
+	// first so an in-flight takeover window is torn down (nothing exported,
+	// nothing delivered) and the presence heartbeat stops before the
+	// services close.
 	wailsApp.OnShutdown(func() {
+		bridge.Shutdown()
 		if err := app.Close(); err != nil {
 			log.Printf("shutdown: %v", err)
 		}
@@ -396,6 +626,29 @@ func runDesktop(ctx context.Context, app *cli.App, emitter *wailsEmitter, opener
 	// visibility query (add-desktop-notifications design D3/D5).
 	notifier.bindWindow(window)
 
+	// The navigator seam (add-server-switcher design D7.4, task 1.3): Open
+	// hands its target to the webview; every navigation also records the
+	// visible workspace for the deep-link handler. Navigation never touches
+	// the gateway lifecycle — switching the visible workspace never pauses,
+	// resumes, or restarts local services (spec: "Tray lifetime is
+	// independent of the visible workspace", task 4.1).
+	visibleWorkspace.Store(&workspaceLocal)
+	app.Services.Servers.SetNavigator(func(target string) {
+		if target == "/" {
+			visibleWorkspace.Store(&workspaceLocal)
+			// Leaving a remote workspace withdraws the client bridge's
+			// presence heartbeat and its announce (add-client-takeover
+			// task 1.3).
+			bridge.SetActiveOrigin("")
+		} else {
+			visibleWorkspace.Store(&workspaceRemote)
+			// The workspace on screen is the bridge's only heartbeat target
+			// and the only caller origin it accepts as active.
+			bridge.SetActiveOrigin(target)
+		}
+		window.SetURL(target)
+	})
+
 	// Closing the window hides it; the process keeps running.
 	window.RegisterHook(events.Common.WindowClosing, func(e *application.WindowEvent) {
 		window.Hide()
@@ -427,7 +680,12 @@ func runDesktop(ctx context.Context, app *cli.App, emitter *wailsEmitter, opener
 
 	setupTray(wailsApp, window, app)
 
-	setupMenu(wailsApp, window)
+	buildMenu(wailsApp, window, app)
+	// Adds and removes from the web picker rebuild the native Servers
+	// submenu (add-server-switcher design D7.4): subscribers fire on the
+	// service caller's goroutine, and Menu.Set marshals the replacement to
+	// the main thread.
+	app.Services.Servers.Subscribe(func() { buildMenu(wailsApp, window, app) })
 
 	// The gateway starts with the app and keeps running regardless of
 	// window visibility (spec: background lifecycle).
@@ -476,12 +734,20 @@ func windowFramePath(app *cli.App) string {
 	return filepath.Join(app.Layout.Root, "window.json")
 }
 
-// setupMenu installs the application menu (design D5): the app submenu gains
-// a "Settings…" entry (⌘,) directly below About, and the standard File, Edit,
-// and Window menus keep the native shortcuts; the default Help and View menus
-// are dropped. "Settings…" reveals the window and signals the frontend shell
-// to navigate to settings.
-func setupMenu(wailsApp *application.App, window *application.WebviewWindow) {
+// buildMenu constructs the full application menu and installs it (design
+// D5): the app submenu gains a "Settings…" entry (⌘,) directly below About,
+// the Servers submenu lists the workspace picker's entries (add-server-
+// switcher design D7.4 — native chrome survives any navigation, so the
+// picker stays reachable while a remote workspace is on screen), and the
+// standard File, Edit, and Window menus keep the native shortcuts; the
+// default Help and View menus are dropped. "Settings…" reveals the window
+// and signals the frontend shell to navigate to settings.
+//
+// Safe to call again after startup: Wails' Menu.Set replaces the native
+// menu wholesale (the darwin implementation marshals [NSApp setMainMenu:]
+// to the main thread), and the registry Subscribe hook in runDesktop
+// re-calls it so adds and removes from the web picker are reflected.
+func buildMenu(wailsApp *application.App, window *application.WebviewWindow, app *cli.App) {
 	menu := wailsApp.NewMenu()
 	appSubmenu := menu.AddSubmenu(services.AppName)
 	appSubmenu.AddRole(application.About)
@@ -499,6 +765,44 @@ func setupMenu(wailsApp *application.App, window *application.WebviewWindow) {
 	appSubmenu.AddRole(application.UnHide)
 	appSubmenu.AddSeparator()
 	appSubmenu.AddRole(application.Quit)
+
+	// The Servers submenu (add-server-switcher design D7.4): Local first and
+	// always, one item per registered gateway, then the blank connect form.
+	// A List failure degrades to Local + Add — a broken read must not take
+	// the whole menu down.
+	serversSubmenu := menu.AddSubmenu("Servers")
+	serversSubmenu.Add("Local").OnClick(func(*application.Context) {
+		window.Show()
+		if err := app.Services.Servers.Open(context.Background(), services.LocalID); err != nil {
+			log.Printf("open local workspace: %v", err)
+		}
+	})
+	entries, err := app.Services.Servers.List(context.Background())
+	if err != nil {
+		log.Printf("list gateways for menu: %v", err)
+	}
+	for _, entry := range entries {
+		if entry.ID == services.LocalID {
+			continue // synthesized first by List; already added above
+		}
+		serversSubmenu.Add(entry.Name).OnClick(func(*application.Context) {
+			window.Show()
+			if err := app.Services.Servers.Open(context.Background(), entry.ID); err != nil {
+				log.Printf("open gateway %s: %v", entry.ID, err)
+			}
+		})
+	}
+	serversSubmenu.AddSeparator()
+	serversSubmenu.Add("Add Gateway…").OnClick(func(*application.Context) {
+		window.Show()
+		// Navigate home, then open the connect form blank: an empty
+		// ConnectLinkEvent URL is the "blank form" convention the frontend
+		// picker builds against (add-server-switcher tasks 3.1).
+		if err := app.Services.Servers.Open(context.Background(), services.LocalID); err != nil {
+			log.Printf("open local workspace: %v", err)
+		}
+		wailsApp.Event.Emit(services.EventServersConnect, services.ConnectLinkEvent{})
+	})
 
 	// File's Close item calls window.Close(), which the WindowClosing hook
 	// above turns into hide-on-close; Edit keeps clipboard/undo alive in

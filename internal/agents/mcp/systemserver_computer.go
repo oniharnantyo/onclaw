@@ -75,10 +75,13 @@ func WithSystemComputerUse(config func(ctx context.Context) (ComputerServerConfi
 // systemComputerUseRef synthesizes the computer-use system server's
 // definition (the coordination contract's exact argv):
 //
-//	<own binary> computer-mcp --socket <path> --computer-dir <dir> --ready <bool>
+//	<own binary> computer-mcp --socket <path> --computer-dir <dir> --ready=<bool>
 //
-// Every flag is always passed, including the boolean in explicit
-// space-separated form.
+// Every flag is always passed; the boolean rides the attached "--flag=value"
+// form (the browser-use ref's contract, add-client-takeover 5.3 smoke
+// finding): urfave/cli v3 bools never consume a following token, so a
+// space-separated "--ready false" parses as ready=true with "false" leaking
+// in as a stray argument.
 func systemComputerUseRef(exe string, cfg ComputerServerConfig) Ref {
 	return Ref{
 		ServerID: ComputerUseServerID,
@@ -90,7 +93,7 @@ func systemComputerUseRef(exe string, cfg ComputerServerConfig) Ref {
 				ComputerUseSubcommand,
 				"--socket", cfg.SocketPath,
 				"--computer-dir", cfg.ComputerDir,
-				"--ready", strconv.FormatBool(cfg.Ready),
+				"--ready=" + strconv.FormatBool(cfg.Ready),
 			},
 		},
 	}

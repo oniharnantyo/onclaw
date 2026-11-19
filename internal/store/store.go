@@ -49,6 +49,11 @@ type Store interface {
 	// the bounded per-endpoint delivery log. The listener address rides
 	// GatewaySettings.
 	Webhooks() WebhookStore
+	// Devices returns the device-pairing aggregate store
+	// (add-device-pairing design D1–D3): the server identity key, enrolled
+	// client devices, hash-only pairing codes, and per-device session
+	// tokens.
+	Devices() DeviceStore
 	// WithTx runs fn atomically: every write fn makes through the Store it
 	// receives commits together, or — when fn returns an error — rolls
 	// back, leaving no partial rows.

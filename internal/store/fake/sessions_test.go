@@ -2,6 +2,8 @@ package fake_test
 
 import (
 	"context"
+	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -89,4 +91,65 @@ func TestSessions_ListAcrossAgents(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, list)
 	require.Empty(t, list)
+}
+
+// messagePayload builds a persisted message event's payload in the sessions
+// layer's shape: {"text": ...}, omitted when empty.
+func messagePayload(t *testing.T, text string) []byte {
+	t.Helper()
+	payload, err := json.Marshal(struct {
+		Text string `json:"text,omitempty"`
+	}{Text: text})
+	require.NoError(t, err)
+	return payload
+}
+
+// TestSessions_PreviewDerivedFromEventLog pins the fake's preview parity with
+// the sqlite adapter (chat-session-previews design D2): the latest
+// user_message/assistant_message text, whitespace-collapsed and cut at 200
+// runes, is derived on every read and never stored — clearing the log clears
+// the preview.
+func TestSessions_PreviewDerivedFromEventLog(t *testing.T) {
+	ctx := context.Background()
+	s := fake.New()
+
+	session := &store.Session{AgentID: "agent-1"}
+	require.NoError(t, s.Sessions().Create(ctx, session))
+
+	// An empty log reads an empty preview.
+	got, err := s.Sessions().ByID(ctx, session.ID)
+	require.NoError(t, err)
+	require.Empty(t, got.Preview)
+
+	// The latest message wins regardless of author; whitespace collapses;
+	// long text cuts at 200 runes with an ellipsis, rune-safely.
+	long := strings.Repeat("héllo ", 60) // 360 runes, the é is two bytes
+	require.NoError(t, s.SessionEvents().AppendEvents(ctx, session.ID, []store.SessionEvent{
+		{EventID: "u1", TurnID: "turn-1", Kind: "user_message",
+			Payload: messagePayload(t, "  line one\n\nline\ttwo  ")},
+		{EventID: "a1", TurnID: "turn-1", Kind: "assistant_message",
+			Payload: messagePayload(t, long)},
+	}))
+	expected := string([]rune(long)[:200]) + "…"
+	got, err = s.Sessions().ByID(ctx, session.ID)
+	require.NoError(t, err)
+	require.Len(t, []rune(got.Preview), 201, "exactly 200 runes plus the ellipsis")
+	require.Equal(t, expected, got.Preview)
+	live, err := s.Sessions().LiveByAgent(ctx, "agent-1")
+	require.NoError(t, err)
+	require.Equal(t, expected, live.Preview)
+	list, err := s.Sessions().ListByAgent(ctx, "agent-1")
+	require.NoError(t, err)
+	require.Len(t, list, 1)
+	require.Equal(t, expected, list[0].Preview)
+	all, err := s.Sessions().List(ctx)
+	require.NoError(t, err)
+	require.Len(t, all, 1)
+	require.Equal(t, expected, all[0].Preview)
+
+	// Derived, not stored: deleting the session's events clears the preview.
+	require.NoError(t, s.SessionEvents().DeleteAll(ctx, session.ID))
+	got, err = s.Sessions().ByID(ctx, session.ID)
+	require.NoError(t, err)
+	require.Empty(t, got.Preview)
 }

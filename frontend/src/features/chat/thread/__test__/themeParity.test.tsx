@@ -147,7 +147,14 @@ describe("theme parity (task 6.3)", () => {
   it("renders the SAME structure in both themes", async () => {
     document.documentElement.setAttribute("data-theme", "light");
 
-    const light = await renderThread(mixedTurn());
+    // The SAME transcript under both themes: one fold, rendered twice — a
+    // re-fold would mint fresh entry ids, and the paused-step pairing (task
+    // 3.3) puts the approval part's entry id on the paused step card's
+    // testids, which would drift between independent folds and shadow the
+    // structural parity this test asserts.
+    const entries = mixedTurn();
+
+    const light = await renderThread(entries);
 
     await light.settle();
 
@@ -161,7 +168,7 @@ describe("theme parity (task 6.3)", () => {
 
     document.documentElement.setAttribute("data-theme", "dark");
 
-    const dark = await renderThread(mixedTurn());
+    const dark = await renderThread(entries);
 
     await dark.settle();
 

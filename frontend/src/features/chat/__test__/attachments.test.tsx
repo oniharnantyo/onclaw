@@ -1,7 +1,11 @@
 /**
  * Attachment store tests (task 5.4, design D5): the lane caps reject with
  * the reason before any round trip, uploads land as capability keys, and a
- * failed upload retries.
+ * failed upload retries. The transport switch (add-remote-file-transfer
+ * task 2.4): the chunked route drives the same chip state with per-chunk
+ * percent progress and never touches the binding, the binding keeps the
+ * indeterminate chip and never reaches the routes, and both paths land the
+ * identical downstream shape (status ready + capability key).
  *
  * The composer-side scenarios (the send gate, the capability warning) and
  * the transcript-side ones (the image thumbnail, the document chip, the
@@ -11,7 +15,14 @@
  */
 import { mockedSurface } from "./mockedSurface";
 import { waitFor } from "@testing-library/dom";
-import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vite-plus/test";
 
 import type {
   AttachmentContent,
@@ -21,7 +32,9 @@ import type {
   Agent,
   Session,
 } from "../../../../bindings/github.com/oniharnantyo/buddies/internal/store/models";
+import { setCapabilitySnapshot } from "../../../lib/capabilities";
 import type { Client } from "../../../lib/client";
+import { resetFileTransportForTests } from "../../../lib/files";
 import {
   laneRejection,
   MAX_FILE_BYTES,
@@ -64,6 +77,8 @@ const session: Session = {
   Effort: "",
   CreatedAt: "2026-01-01T00:00:00Z",
   LastActivityAt: "2026-01-01T00:00:00Z",
+  ArchivedAt: "0001-01-01T00:00:00Z",
+  Preview: "",
 };
 
 const capabilities: ModelCapability[] = [
@@ -149,10 +164,29 @@ const createObjectURL = vi.fn<(obj: Blob | MediaSource) => string>(
 
 const revokeObjectURL = vi.fn<(fileURL: string) => void>((): void => undefined);
 
+/** The global fetch stub the chunked-transport scenarios route through
+ * (the lib/files suite's pattern); the binding scenarios never reach it. */
+const fetchMock =
+  vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>();
+
+/** A JSON 2xx response (the routes' success shapes). */
+function jsonResponse(payload: unknown): Response {
+  return new Response(JSON.stringify(payload), {
+    status: 200,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
   window.URL.createObjectURL = createObjectURL;
   window.URL.revokeObjectURL = revokeObjectURL;
+  // The per-session transport decision resets per scenario; the null
+  // snapshot selects the binding default the legacy scenarios expect.
+  setCapabilitySnapshot(null);
+  resetFileTransportForTests();
+  fetchMock.mockReset();
+  vi.stubGlobal("fetch", fetchMock);
   useAttachmentStore.setState({ chips: [] });
   useChatStore.setState({
     agents: [agent],
@@ -166,6 +200,12 @@ beforeEach(() => {
     busy: false,
     error: null,
   });
+});
+
+afterEach((): void => {
+  vi.unstubAllGlobals();
+  setCapabilitySnapshot(null);
+  resetFileTransportForTests();
 });
 
 describe("lane caps (task 5.4)", () => {
@@ -450,5 +490,177 @@ describe("the chip store (task 5.4)", () => {
     await Promise.resolve();
 
     expect(useAttachmentStore.getState().chips).toHaveLength(0);
+  });
+});
+
+describe("the transport switch (add-remote-file-transfer task 2.4)", () => {
+  /** Drives the chunked route for one 4-byte attachment: init, one chunk
+   * PUT, then a commit the scenario releases (so progress is observable
+   * while the upload is still in flight). Returns the commit releaser; it
+   * answers the commit fetch with the given stored shape as a Response. */
+  function routeChunkedUpload(): (stored: {
+    key: string;
+    name: string;
+    mime: string;
+    size: number;
+  }) => void {
+    let releaseCommit: ((value: Response) => void) | null = null;
+
+    const unblock = (stored: {
+      key: string;
+      name: string;
+      mime: string;
+      size: number;
+    }): void => {
+      releaseCommit?.(jsonResponse(stored));
+    };
+
+    fetchMock.mockImplementation(
+      async (
+        input: RequestInfo | URL,
+        init?: RequestInit
+      ): Promise<Response> => {
+        const url = String(input);
+
+        if (url === "/v1/files/uploads" && init?.method === "POST") {
+          // The upload declares the file and its session placement — the
+          // same layout the binding call folders by.
+          expect(JSON.parse(String(init.body))).toEqual({
+            name: "shot.png",
+            mime: "image/png",
+            size: 4,
+            target: "attachment",
+            sessionID: "s1",
+          });
+
+          return jsonResponse({ uploadId: "up-1" });
+        }
+
+        if (url === "/v1/files/uploads/up-1/chunks/0") {
+          return jsonResponse({ received: 4 });
+        }
+
+        if (url === "/v1/files/uploads/up-1/commit") {
+          return new Promise((resolve: (value: Response) => void) => {
+            releaseCommit = resolve;
+          }) as unknown as Promise<Response>;
+        }
+
+        throw new Error(`unexpected fetch: ${init?.method ?? "GET"} ${url}`);
+      }
+    );
+
+    return unblock;
+  }
+
+  it("the chunked route feeds the same chip state with percent progress, never the binding", async () => {
+    setCapabilitySnapshot(["files-v1"]);
+    const unblock = routeChunkedUpload();
+
+    await useAttachmentStore
+      .getState()
+      .addFiles([new File(["data"], "shot.png", { type: "image/png" })]);
+
+    // Per-chunk progress landed on the chip as a percent while the upload
+    // is still in flight (spec: "progress surfaced on the same attachment
+    // chips") — the commit stays held below.
+    await waitFor(() =>
+      expect(useAttachmentStore.getState().chips[0]?.progress).toBe(100)
+    );
+    expect(useAttachmentStore.getState().chips[0]?.status).toBe("uploading");
+
+    // The wire saw the init and the chunk PUT, in order (the third call,
+    // when polled late, is the held commit itself).
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("/v1/files/uploads");
+    expect(fetchMock.mock.calls[1]?.[0]).toBe(
+      "/v1/files/uploads/up-1/chunks/0"
+    );
+
+    // The binding lane was never reached.
+    expect(mockedClient.chat.saveAttachment).not.toHaveBeenCalled();
+
+    unblock({
+      key: "cap-key-route",
+      name: "shot.png",
+      mime: "image/png",
+      size: 4,
+    });
+
+    await waitFor(() =>
+      expect(useAttachmentStore.getState().chips[0]?.status).toBe("ready")
+    );
+
+    // Fallback equality (design D4): the downstream shape the chips store
+    // is byte-identical to the binding path's — status ready + capability
+    // key, nothing else added.
+    expect(useAttachmentStore.getState().chips[0]).toMatchObject({
+      status: "ready",
+      key: "cap-key-route",
+      name: "shot.png",
+      mime: "image/png",
+      size: 4,
+    });
+  });
+
+  it("the binding path keeps the indeterminate chip and never reaches the routes", async () => {
+    let release: ((value: Stored) => void) | null = null;
+
+    const unblock = (value: Stored): void => {
+      release?.(value);
+    };
+
+    mockedClient.chat.saveAttachment.mockImplementationOnce(
+      () =>
+        new Promise((resolve: (value: Stored) => void) => {
+          release = resolve;
+        })
+    );
+
+    await useAttachmentStore
+      .getState()
+      .addFiles([new File(["data"], "shot.png", { type: "image/png" })]);
+
+    await waitFor(() =>
+      expect(mockedClient.chat.saveAttachment).toHaveBeenCalled()
+    );
+
+    // No percent: the binding cannot report chunk progress, so the chip
+    // stays indeterminate (no progress field at all).
+    expect(useAttachmentStore.getState().chips[0]?.status).toBe("uploading");
+    expect(useAttachmentStore.getState().chips[0]?.progress).toBeUndefined();
+
+    // Selection drove the switch: binding selected → binding call, NO fetch
+    // (spec "Desktop host keeps the binding path").
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    unblock({ key: "cap-key-1", name: "shot", mime: "image/png", size: 4 });
+
+    await waitFor(() =>
+      expect(useAttachmentStore.getState().chips[0]?.status).toBe("ready")
+    );
+    expect(useAttachmentStore.getState().chips[0]?.key).toBe("cap-key-1");
+    expect(useAttachmentStore.getState().chips[0]?.progress).toBeUndefined();
+  });
+
+  it("a chunked refusal lands as a retryable rejected chip with the fixed body", async () => {
+    setCapabilitySnapshot(["files-v1"]);
+
+    fetchMock.mockImplementation(
+      async (): Promise<Response> =>
+        new Response("upload lanes busy", { status: 429 })
+    );
+
+    await useAttachmentStore
+      .getState()
+      .addFiles([new File(["data"], "shot.png", { type: "image/png" })]);
+
+    await waitFor(() =>
+      expect(useAttachmentStore.getState().chips[0]?.status).toBe("rejected")
+    );
+    expect(useAttachmentStore.getState().chips[0]?.retryable).toBe(true);
+    expect(useAttachmentStore.getState().chips[0]?.reason).toBe(
+      "upload lanes busy"
+    );
+    expect(mockedClient.chat.saveAttachment).not.toHaveBeenCalled();
   });
 });

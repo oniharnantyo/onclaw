@@ -9,14 +9,21 @@
  * (design D6), text 1 MB, office documents 20 MB, and a catch-all file lane
  * at 20 MB). The client-side check runs BEFORE the upload so an over-cap
  * file rejects with the reason without a round trip; the backend stays the
- * authority. Upload progress rides the base64 binding
- * call, which exposes no progress callback — the chip shows an honest
- * indeterminate uploading state, with cancel (drop before resolution) and
- * retry (re-attempt after failure).
+ * authority. Uploads ride the transport-agnostic file transfer (add-remote-
+ * file-transfer design D4): the chunked route when the host advertises
+ * `files-v1` — its per-chunk progress lands on the chip as a percent — and
+ * the base64 binding call otherwise, which exposes no progress, so the chip
+ * keeps the honest indeterminate uploading state. Cancel (drop before
+ * resolution) and retry (re-attempt after failure) work on both paths.
  */
 import { create, type StoreApi } from "zustand";
 
 import { client } from "../../lib/client";
+import {
+  fileTransport,
+  uploadFile,
+  type UploadProgress,
+} from "../../lib/files";
 
 import { useChatStore } from "./store";
 
@@ -30,6 +37,10 @@ export interface AttachmentChip {
   status: "uploading" | "ready" | "rejected";
   /** The backend's rejection or failure reason (rejected only). */
   reason?: string;
+  /** Cumulative upload percent (0–100) once the chunked transport reports
+   * progress; undefined keeps the indeterminate uploading state (the
+   * binding path cannot report chunk progress). */
+  progress?: number;
   /** The capability key once stored — the send path's only handle. */
   key?: string;
   /** True when a retry can succeed: an upload failure, not a cap rejection
@@ -166,24 +177,131 @@ function fileToBase64(file: File): Promise<string> {
   );
 }
 
+/** File → raw bytes for the chunked upload (the same FileReader read the
+ * binding path's base64 helper rides). */
+function fileToBytes(file: File): Promise<ArrayBuffer> {
+  return new Promise(
+    (
+      resolve: (value: ArrayBuffer) => void,
+      reject: (cause: Error) => void
+    ): void => {
+      const reader = new FileReader();
+
+      reader.onload = (): void => {
+        // SAFETY: readAsArrayBuffer always resolves an ArrayBuffer (never a
+        // string); anything else means the read produced nothing.
+        const result = reader.result;
+
+        if (typeof result !== "object" || result === null) {
+          reject(new Error("Could not read the file"));
+
+          return;
+        }
+
+        resolve(result);
+      };
+
+      reader.onerror = (): void => reject(new Error("Could not read the file"));
+      reader.readAsArrayBuffer(file);
+    }
+  );
+}
+
+/** Cumulative upload percent (0–100) for the chip's progress readout. */
+function percentOf(p: UploadProgress): number {
+  if (p.total <= 0) return 0;
+
+  return Math.min(100, Math.round((p.loaded / p.total) * 100));
+}
+
+/** Marks a chip rejected with a read or upload failure (retryable only for
+ * upload failures — a re-read of the same File can still succeed, but the
+ * cap rejections below never reach this helper). */
+function reject(id: string, reason: string, retryable: boolean): void {
+  useAttachmentStore.setState((prev: AttachmentChipState) => ({
+    chips: prev.chips.map((c: AttachmentChip): AttachmentChip =>
+      c.id === id
+        ? {
+            ...c,
+            status: "rejected",
+            ...(retryable ? { retryable: true } : {}),
+            reason,
+          }
+        : c
+    ),
+  }));
+}
+
 async function upload(id: string, file: File): Promise<void> {
+  // The chunked transport (design D4): the file rides the /v1/files/* route
+  // as raw bytes, with per-chunk progress landing on the chip as a percent.
+  if (fileTransport() === "chunked") {
+    let bytes: ArrayBuffer;
+
+    try {
+      bytes = await fileToBytes(file);
+    } catch (err: unknown) {
+      reject(
+        id,
+        err instanceof Error ? err.message : "Could not read the file",
+        false
+      );
+
+      return;
+    }
+
+    // A chip cancelled (removed) or re-queued (retry) while reading must
+    // not upload its result.
+    const current = useAttachmentStore
+      .getState()
+      .chips.find((c: AttachmentChip): boolean => c.id === id);
+
+    if (!current || current.status !== "uploading") return;
+
+    try {
+      // The session open at upload time folders the file on the backend
+      // (attachments/<sessionID>/<key>, schema v19); an upload in a fresh
+      // chat — the + flow, where the send path creates the session — sends
+      // the empty id and keeps the flat layout. Read resolves either from
+      // the key alone.
+      const sessionID = useChatStore.getState().activeSessionID ?? "";
+
+      const stored = await uploadFile(
+        { name: file.name, mime: file.type, size: file.size, sessionID },
+        bytes,
+        (p: UploadProgress): void => {
+          useAttachmentStore.setState((prev: AttachmentChipState) => ({
+            chips: prev.chips.map((c: AttachmentChip): AttachmentChip =>
+              c.id === id ? { ...c, progress: percentOf(p) } : c
+            ),
+          }));
+        }
+      );
+
+      useAttachmentStore.setState((prev: AttachmentChipState) => ({
+        chips: prev.chips.map((c: AttachmentChip): AttachmentChip =>
+          c.id === id && stored.kind === "attachment"
+            ? { ...c, status: "ready", key: stored.key }
+            : c
+        ),
+      }));
+    } catch (err: unknown) {
+      reject(id, err instanceof Error ? err.message : "Upload failed", true);
+    }
+
+    return;
+  }
+
   let base64: string;
 
   try {
     base64 = await fileToBase64(file);
   } catch (err: unknown) {
-    useAttachmentStore.setState((prev: AttachmentChipState) => ({
-      chips: prev.chips.map((c: AttachmentChip): AttachmentChip =>
-        c.id === id
-          ? {
-              ...c,
-              status: "rejected",
-              reason:
-                err instanceof Error ? err.message : "Could not read the file",
-            }
-          : c
-      ),
-    }));
+    reject(
+      id,
+      err instanceof Error ? err.message : "Could not read the file",
+      false
+    );
 
     return;
   }
@@ -197,7 +315,8 @@ async function upload(id: string, file: File): Promise<void> {
   if (!current || current.status !== "uploading") return;
 
   try {
-    // The session open at upload time folders the file on the backend
+    // The binding fallback, byte-identical to the pre-chunked flow: the
+    // session open at upload time folders the file on the backend
     // (attachments/<sessionID>/<key>, schema v19); an upload in a fresh
     // chat — the + flow, where the send path creates the session — sends
     // the empty id and keeps the flat layout. Read resolves either from
@@ -217,18 +336,7 @@ async function upload(id: string, file: File): Promise<void> {
       ),
     }));
   } catch (err: unknown) {
-    useAttachmentStore.setState((prev: AttachmentChipState) => ({
-      chips: prev.chips.map((c: AttachmentChip): AttachmentChip =>
-        c.id === id
-          ? {
-              ...c,
-              status: "rejected",
-              retryable: true,
-              reason: err instanceof Error ? err.message : "Upload failed",
-            }
-          : c
-      ),
-    }));
+    reject(id, err instanceof Error ? err.message : "Upload failed", true);
   }
 }
 

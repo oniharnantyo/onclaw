@@ -67,12 +67,27 @@ type fakeAgentManager struct {
 	resolveErr       error
 	resyncErr        error
 
-	resolveInputErr     error
-	beginTakeoverErr    error
-	resolveAttentionErr error
+	resolveInputErr       error
+	beginTakeoverErr      error
+	beginTakeoverStreamID string
+	resolveAttentionErr   error
 
 	contextUsage    agents.ContextUsage
 	contextUsageErr error
+
+	// inboundSession is what SessionForInbound resolves (the live-thread
+	// seam); archiveResult and archiveErr back the ArchiveSession mapping,
+	// and archived records the agents whose thread archived.
+	inboundSession sessions.Session
+	archiveResult  agents.ArchiveResult
+	archiveErr     error
+	archived       []string
+
+	// compactResult and compactErr back the CompactSession mapping, and
+	// compacted records the sessions whose compaction was requested.
+	compactResult agents.CompactResult
+	compactErr    error
+	compacted     []string
 
 	cancelled         []string
 	resolvedApprove   []string
@@ -85,6 +100,7 @@ type fakeAgentManager struct {
 	resynced          []string // session ids, in call order
 	busy              map[string]bool
 	running           []string
+	parked            []string
 }
 
 func newFakeAgentManager() *fakeAgentManager {
@@ -96,6 +112,48 @@ func (m *fakeAgentManager) CreateSession(_ context.Context, agentID string) (ses
 		return sessions.Session{}, m.createSessionErr
 	}
 	return sessions.Session{ID: "session-" + agentID, AgentID: agentID}, nil
+}
+
+// SessionForInbound answers the fake's resolved live thread: when
+// inboundSession carries one, CreateSession must adopt it as-is (the
+// desktop joins the thread another surface minted); otherwise it mirrors
+// CreateSession's shape so the existing session-registry tests read
+// unchanged.
+func (m *fakeAgentManager) SessionForInbound(_ context.Context, agentID string) (sessions.Session, error) {
+	if m.createSessionErr != nil {
+		return sessions.Session{}, m.createSessionErr
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.inboundSession.ID != "" {
+		return m.inboundSession, nil
+	}
+	return sessions.Session{ID: "session-" + agentID, AgentID: agentID}, nil
+}
+
+// ArchiveSession records the archived agent and answers the fake's archive
+// result; archiveErr injects the guarded refusals.
+func (m *fakeAgentManager) ArchiveSession(_ context.Context, agentID string) (agents.ArchiveResult, error) {
+	if m.archiveErr != nil {
+		return agents.ArchiveResult{}, m.archiveErr
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.archived = append(m.archived, agentID)
+	return m.archiveResult, nil
+}
+
+// CompactSession records the compacted session and answers the fake's
+// compact result; compactErr injects the guarded refusals and summarizer
+// failures.
+func (m *fakeAgentManager) CompactSession(_ context.Context, sessionID string) (agents.CompactResult, error) {
+	if m.compactErr != nil {
+		return agents.CompactResult{}, m.compactErr
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.compacted = append(m.compacted, sessionID)
+	return m.compactResult, nil
 }
 
 func (m *fakeAgentManager) Send(_ context.Context, _, _ string, _ ...string) (*agents.Turn, error) {
@@ -152,6 +210,12 @@ func (m *fakeAgentManager) RunningSessions(_ context.Context) []string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return append([]string(nil), m.running...)
+}
+
+func (m *fakeAgentManager) ParkedSessions(_ context.Context) []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]string(nil), m.parked...)
 }
 
 func (m *fakeAgentManager) Subscribe(_ context.Context, sessionID string) (agents.Subscription, error) {
@@ -215,13 +279,23 @@ func (m *fakeAgentManager) ResolveInput(_ context.Context, sessionID, interruptI
 	return nil
 }
 
-func (m *fakeAgentManager) BeginTakeover(_ context.Context, sessionID, interruptID string) error {
+func (m *fakeAgentManager) BeginTakeover(_ context.Context, sessionID, interruptID string) (agents.BeginTakeoverResult, error) {
+	if m.beginTakeoverErr != nil {
+		return agents.BeginTakeoverResult{}, m.beginTakeoverErr
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.begunTakeovers = append(m.begunTakeovers, sessionID+"|"+interruptID)
+	return agents.BeginTakeoverResult{StreamSessionID: m.beginTakeoverStreamID}, nil
+}
+
+func (m *fakeAgentManager) BeginTakeoverViaClient(_ context.Context, sessionID, interruptID string) error {
 	if m.beginTakeoverErr != nil {
 		return m.beginTakeoverErr
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.begunTakeovers = append(m.begunTakeovers, sessionID+"|"+interruptID)
+	m.begunTakeovers = append(m.begunTakeovers, "client|"+sessionID+"|"+interruptID)
 	return nil
 }
 
@@ -296,6 +370,21 @@ func (s *fakeSessionsService) AllSessions(ctx context.Context) ([]sessions.Sessi
 	return out, nil
 }
 
+func (s *fakeSessionsService) LiveSession(ctx context.Context, agentID string) (sessions.Session, bool, error) {
+	row, err := s.store.Sessions().LiveByAgent(ctx, agentID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return sessions.Session{}, false, nil
+		}
+		return sessions.Session{}, false, err
+	}
+	return *row, true, nil
+}
+
+func (s *fakeSessionsService) Archive(ctx context.Context, id string) error {
+	return s.store.Sessions().Archive(ctx, id, time.Time{})
+}
+
 func (s *fakeSessionsService) SetTitle(ctx context.Context, id, title string) error {
 	return s.store.Sessions().SetTitle(ctx, id, title)
 }
@@ -364,6 +453,131 @@ func TestChatService_CreateSession_DelegatesError(t *testing.T) {
 
 	_, err := svc.CreateSession(context.Background(), "missing")
 	require.ErrorIs(t, err, store.ErrNotFound)
+}
+
+// TestChatService_CreateSession_AdoptsLiveThread pins the desktop send
+// path's re-point (adopt-single-thread-per-agent design D3): when another
+// surface — a telegram message, a scheduled fire — minted first, the
+// resolved live thread returns as-is and no second session races in.
+func TestChatService_CreateSession_AdoptsLiveThread(t *testing.T) {
+	turns := newFakeAgentManager()
+	turns.inboundSession = sessions.Session{ID: "live-thread", AgentID: "agent1"}
+	svc := newTestChatService(t, turns, &fakeSessionsService{store: fake.New()}, &recordingEmitter{})
+
+	session, err := svc.CreateSession(context.Background(), "agent1")
+	require.NoError(t, err)
+	require.Equal(t, "live-thread", session.ID)
+	require.Equal(t, "agent1", session.AgentID)
+}
+
+// TestChatService_ArchiveSession_MapsResult pins the desktop /new surface
+// (adopt-single-thread-per-agent design D5): the runtime's archive result —
+// the tidy flush's outcome and its note — maps onto the frontend's render
+// shape.
+func TestChatService_ArchiveSession_MapsResult(t *testing.T) {
+	turns := newFakeAgentManager()
+	turns.archiveResult = agents.ArchiveResult{
+		Flushed: true,
+		Note:    "tidied: the conversation was summarized before archiving",
+	}
+	svc := newTestChatService(t, turns, &fakeSessionsService{store: fake.New()}, &recordingEmitter{})
+
+	res, err := svc.ArchiveSession(context.Background(), "agent1")
+	require.NoError(t, err)
+	require.True(t, res.Flushed)
+	require.Equal(t, "tidied: the conversation was summarized before archiving", res.Note)
+	require.Equal(t, []string{"agent1"}, turns.archived)
+}
+
+// TestChatService_ArchiveSession_BusyRefusal pins the guard mapping: the
+// busy refusal surfaces as its sentinel (the delete guard's precedent) so
+// the frontend can distinguish it and render the reason.
+func TestChatService_ArchiveSession_BusyRefusal(t *testing.T) {
+	turns := newFakeAgentManager()
+	turns.archiveErr = fmt.Errorf("archive session: %w", agents.ErrArchiveBusy)
+	svc := newTestChatService(t, turns, &fakeSessionsService{store: fake.New()}, &recordingEmitter{})
+
+	_, err := svc.ArchiveSession(context.Background(), "agent1")
+	require.ErrorIs(t, err, agents.ErrArchiveBusy)
+	require.Empty(t, turns.archived, "a refusal archives nothing")
+}
+
+// TestChatService_ArchiveSession_ApprovalPendingRefusal pins the distinct
+// "waiting on you" refusal: the sentinel carries through and the wrapped
+// text names the parked approval's command.
+func TestChatService_ArchiveSession_ApprovalPendingRefusal(t *testing.T) {
+	turns := newFakeAgentManager()
+	turns.archiveErr = fmt.Errorf("archive session: %w: awaiting approval of %q",
+		agents.ErrArchiveApprovalPending, "rm -rf /tmp/scratch")
+	svc := newTestChatService(t, turns, &fakeSessionsService{store: fake.New()}, &recordingEmitter{})
+
+	_, err := svc.ArchiveSession(context.Background(), "agent1")
+	require.ErrorIs(t, err, agents.ErrArchiveApprovalPending)
+	require.Contains(t, err.Error(), "rm -rf /tmp/scratch", "the refusal names the pending approval")
+	require.Empty(t, turns.archived, "a refusal archives nothing")
+}
+
+// TestChatService_CompactSession_MapsResult pins the /compact surface
+// (add-manual-compaction task 1.2): the runtime's compact result — whether
+// it ran and its note — maps onto the frontend's render shape.
+func TestChatService_CompactSession_MapsResult(t *testing.T) {
+	turns := newFakeAgentManager()
+	turns.compactResult = agents.CompactResult{
+		Compacted: true,
+		Note:      "compacted: the conversation was summarized",
+	}
+	svc := newTestChatService(t, turns, &fakeSessionsService{store: fake.New()}, &recordingEmitter{})
+
+	res, err := svc.CompactSession(context.Background(), "s1")
+	require.NoError(t, err)
+	require.True(t, res.Compacted)
+	require.Equal(t, "compacted: the conversation was summarized", res.Note)
+	require.Equal(t, []string{"s1"}, turns.compacted)
+}
+
+// TestChatService_CompactSession_BusyRefusal pins the guard mapping: the
+// busy refusal surfaces as its sentinel (the archive guard's precedent) so
+// the frontend can distinguish it and render the reason.
+func TestChatService_CompactSession_BusyRefusal(t *testing.T) {
+	turns := newFakeAgentManager()
+	turns.compactErr = fmt.Errorf("compact session: %w", agents.ErrCompactBusy)
+	svc := newTestChatService(t, turns, &fakeSessionsService{store: fake.New()}, &recordingEmitter{})
+
+	_, err := svc.CompactSession(context.Background(), "s1")
+	require.ErrorIs(t, err, agents.ErrCompactBusy)
+	require.Contains(t, err.Error(), "the session has a turn in flight")
+	require.Empty(t, turns.compacted, "a refusal compacts nothing")
+}
+
+// TestChatService_CompactSession_ApprovalPendingRefusal pins the distinct
+// "waiting on you" refusal: the sentinel carries through and the wrapped
+// text names the parked approval's command.
+func TestChatService_CompactSession_ApprovalPendingRefusal(t *testing.T) {
+	turns := newFakeAgentManager()
+	turns.compactErr = fmt.Errorf("compact session: %w: awaiting approval of %q",
+		agents.ErrCompactApprovalPending, "rm -rf /tmp/scratch")
+	svc := newTestChatService(t, turns, &fakeSessionsService{store: fake.New()}, &recordingEmitter{})
+
+	_, err := svc.CompactSession(context.Background(), "s1")
+	require.ErrorIs(t, err, agents.ErrCompactApprovalPending)
+	require.Contains(t, err.Error(), "the session is waiting on a pending approval")
+	require.Contains(t, err.Error(), "rm -rf /tmp/scratch", "the refusal names the pending approval")
+	require.Empty(t, turns.compacted, "a refusal compacts nothing")
+}
+
+// TestChatService_CompactSession_QuietNoOp pins the quiet no-op mapping:
+// Compacted false with the runtime's note returns as a nil-error result
+// (add-manual-compaction spec "Nothing to compact").
+func TestChatService_CompactSession_QuietNoOp(t *testing.T) {
+	turns := newFakeAgentManager()
+	turns.compactResult = agents.CompactResult{Compacted: false, Note: "nothing to compact yet"}
+	svc := newTestChatService(t, turns, &fakeSessionsService{store: fake.New()}, &recordingEmitter{})
+
+	res, err := svc.CompactSession(context.Background(), "s1")
+	require.NoError(t, err)
+	require.False(t, res.Compacted)
+	require.Equal(t, "nothing to compact yet", res.Note)
+	require.Equal(t, []string{"s1"}, turns.compacted)
 }
 
 func TestChatService_Sessions_ReturnsAgentSessions(t *testing.T) {
@@ -603,4 +817,14 @@ func TestChatService_RunningSessions_ReturnsBusySet(t *testing.T) {
 	running, err := svc.RunningSessions(context.Background())
 	require.NoError(t, err)
 	require.ElementsMatch(t, []string{"s1", "s2"}, running)
+}
+
+func TestChatService_ParkedSessions_ReturnsParkedSet(t *testing.T) {
+	turns := newFakeAgentManager()
+	turns.parked = []string{"s9"}
+	svc := newTestChatService(t, turns, &fakeSessionsService{store: fake.New()}, &recordingEmitter{})
+
+	parked, err := svc.ParkedSessions(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, []string{"s9"}, parked)
 }

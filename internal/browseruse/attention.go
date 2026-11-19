@@ -202,9 +202,12 @@ func (s *profileSession) guardNavigation(rawURL string) error {
 }
 
 // beginProtection arms the strong protection freeze for a prepared request.
-// Caller holds s.mu.
+// The freeze extends to the streamed takeover (add-remote-takeover-viewer,
+// design D4): the screen must not stream while the secret is in play, so the
+// hold's engage suspends the profile's live stream. Caller holds s.mu.
 func (s *profileSession) beginProtection(requestID string) {
 	s.protection = &protectionState{requestID: requestID}
+	s.streamProtect(true)
 }
 
 // sealProtectionValue brings the delivered value into the fill frame; the
@@ -226,19 +229,22 @@ func (s *profileSession) dropProtectionValue() {
 }
 
 // weakenProtection releases the freeze to the weaker SPA-keep state: the
-// value is gone, only the evaluate hold remains until a real navigation.
-// Caller holds s.mu.
+// value is gone, only the evaluate hold remains until a real navigation. The
+// stream resumes (design D4): the screen may stream again once the value has
+// left child memory. Caller holds s.mu.
 func (s *profileSession) weakenProtection() {
 	if s.protection != nil {
 		s.protection.value = ""
 		s.protection.weak = true
 	}
+	s.streamProtect(false)
 }
 
-// releaseProtection ends the protection freeze entirely.
+// releaseProtection ends the protection freeze entirely; the stream resumes.
 // Caller holds s.mu.
 func (s *profileSession) releaseProtection() {
 	s.protection = nil
+	s.streamProtect(false)
 }
 
 // releaseWeakProtection ends the SPA-keep evaluate hold at the next real
@@ -268,6 +274,35 @@ func (s *profileSession) holdSession(requestID string) {
 func (s *profileSession) releaseSessionHold() {
 	s.held = false
 	s.heldRequestID = ""
+}
+
+// streamProtect forwards the protection hold's engage/release to the
+// profile's live takeover stream (add-remote-takeover-viewer, design D4):
+// engage suspends it — screencast stops, the frames channel closes, lane
+// input is refused — and release resumes it on the same session id. A no-op
+// on every non-streamed path. Caller holds s.mu.
+func (s *profileSession) streamProtect(hold bool) {
+	if s.stream == nil {
+		return
+	}
+	if hold {
+		s.stream.suspend()
+		return
+	}
+	s.stream.resume()
+}
+
+// teardownStream ends the profile's live takeover stream, if any, and clears
+// the session's stream binding — the resolution path's deterministic
+// teardown (the takeover ended; the lane must close). A no-op on every
+// non-streamed path. Caller holds s.mu.
+func (s *profileSession) teardownStream() {
+	if s.stream == nil {
+		return
+	}
+	st := s.stream
+	s.stream = nil
+	st.teardown()
 }
 
 // urlCarriesSecret reports whether a URL would carry the secret value (plain
@@ -380,6 +415,10 @@ func (m *manager) resolveAttention(id string) bool {
 	}
 	s.protection = nil
 	s.releaseSessionHold()
+	// The takeover's stream dies with its resolution (add-remote-takeover-
+	// viewer, design D6): the frames channel closes — the lane's teardown
+	// signal — and the screencast detaches with no residual debugger state.
+	s.teardownStream()
 	s.mu.Unlock()
 	return ok
 }

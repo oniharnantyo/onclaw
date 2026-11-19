@@ -56,6 +56,24 @@ const (
 	// session or group the notification concerned. The payload is a
 	// NotificationOpenEvent.
 	EventNotificationOpen = "notifications:open"
+	// EventServersConnect announces a buddies://connect deep link accepted by
+	// the desktop (add-server-switcher tasks 3.1): the frontend opens its
+	// connect form prefilled. The payload is a ConnectLinkEvent.
+	EventServersConnect = "servers:connect"
+	// EventClientBridgeAnnounce is emitted by the desktop shell's client
+	// action bridge (add-client-takeover task 1.3) and is delivered into
+	// every window — remote gateway workspaces included — so the viewer's
+	// takeover card learns which client actions the shell hosting it
+	// supports. The payload is a ClientBridgeAnnounceEvent.
+	EventClientBridgeAnnounce = "client-bridge:announce"
+	// EventClientBridgeResult is the shell's answer to one bridge request
+	// (add-client-takeover task 1.3): launch accepted, or the fixed reason
+	// it was refused. The payload is a ClientBridgeResultEvent.
+	EventClientBridgeResult = "client-bridge:result"
+	// EventClientPresence announces that a gateway gained or lost a capable
+	// connected client (add-client-takeover task 4.1): workspaces gate the
+	// client takeover path on it. The payload is a ClientPresenceEvent.
+	EventClientPresence = "client:presence"
 )
 
 // GatewayStateEvent is the payload of EventGatewayState. State mirrors
@@ -90,10 +108,16 @@ type KnowledgeChangedEvent struct{}
 // TurnsChangedEvent is the payload of EventTurnsChanged: SessionID names the
 // session whose in-flight state flipped and Busy reports the new state —
 // true when a turn claimed the session, false when it reached a terminal
-// outcome (add-grouped-session-rail design D2).
+// outcome (add-grouped-session-rail design D2). Parked carries the app-wide
+// set of sessions parked on a pending approval at emit time
+// (adopt-single-thread-per-agent) so the roster reads who is waiting without
+// a per-session subscription: park installs and approval resolutions fire no
+// in-flight transition, so they emit the event too, carrying the recomputed
+// set. Empty when nothing is parked.
 type TurnsChangedEvent struct {
-	SessionID string `json:"sessionId"`
-	Busy      bool   `json:"busy"`
+	SessionID string   `json:"sessionId"`
+	Busy      bool     `json:"busy"`
+	Parked    []string `json:"parked,omitempty"`
 }
 
 // Channel connection states — the ChannelStateEvent.State vocabulary
@@ -194,4 +218,43 @@ func GroupEventName(groupID string) string {
 type NotificationOpenEvent struct {
 	Kind string `json:"kind"`
 	ID   string `json:"id"`
+}
+
+// ConnectLinkEvent is the payload of EventServersConnect: the url and name
+// parsed from a buddies://connect deep link (add-server-switcher design
+// D4 — links carry no secrets, so there is no credential field to prefill;
+// the pairing code stays typed by hand on the remote origin).
+type ConnectLinkEvent struct {
+	URL  string `json:"url"`
+	Name string `json:"name"`
+}
+
+// ClientBridgeAnnounceEvent is the payload of EventClientBridgeAnnounce.
+// Actions lists the enumerated client action names the shell's bridge
+// supports (add-client-takeover design D1 — the enumeration is the security
+// model); Available is false when the bridge withdraws (switch turned off,
+// workspace navigated away) so a takeover card stops offering the client
+// path immediately (spec: disconnect removes the path).
+type ClientBridgeAnnounceEvent struct {
+	Available bool     `json:"available"`
+	Actions   []string `json:"actions"`
+}
+
+// ClientBridgeResultEvent is the payload of EventClientBridgeResult. RequestID
+// echoes the takeover request the result concerns; ReasonCode is empty on
+// success and otherwise one of the bridge's fixed refusal reasons
+// (add-client-takeover design D1/D2 — never free-form text, never secrets).
+type ClientBridgeResultEvent struct {
+	RequestID  string `json:"requestId"`
+	OK         bool   `json:"ok"`
+	ReasonCode string `json:"reasonCode,omitempty"`
+}
+
+// ClientPresenceEvent is the payload of EventClientPresence. Available says
+// whether a capable client is currently announced to this gateway, and
+// Capabilities lists the kebab capability strings it declared
+// (add-client-takeover task 4.1; e.g. "client-takeover").
+type ClientPresenceEvent struct {
+	Available    bool     `json:"available"`
+	Capabilities []string `json:"capabilities"`
 }

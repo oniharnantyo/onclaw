@@ -230,6 +230,18 @@ func laneOf(mime string) (lane string, limit int64, err error) {
 	return LaneFile, MaxFileBytes, nil
 }
 
+// LimitForMime reports the lane size cap for mime, in bytes (add-remote-file-
+// transfer design D3): the same classification laneOf applies on the save
+// path, exported so the chunked upload route can reserve a declared size
+// against the lane cap before any byte arrives. Unknown mimes — the empty
+// mime included — take the catch-all file lane.
+func LimitForMime(mime string) int64 {
+	if _, limit, err := laneOf(mime); err == nil {
+		return limit
+	}
+	return MaxFileBytes
+}
+
 // mimePrefix splits "type/subtype" at the slash.
 func mimePrefix(mime string) (string, bool) {
 	for i := 0; i < len(mime); i++ {

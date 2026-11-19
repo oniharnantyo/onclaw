@@ -24,6 +24,7 @@ import {
   type TaskActivity,
 } from "../../../../../bindings/github.com/oniharnantyo/buddies/internal/sessions/models";
 import { applyEvent, type Entry } from "../../entries";
+import { usePanelStore } from "../../../panel/store";
 import { useChatStore } from "../../store";
 import { renderThread } from "../../thread/__test__/harness";
 import { RunSurfaces } from "../RunSurfaces";
@@ -106,8 +107,10 @@ beforeEach(() => {
   useChatStore.setState({
     entries: [],
     activeAgentID: null,
-    panelTabs: [],
   });
+  // The trajectory opener writes the panel kit's store (add-panel-host D3);
+  // clear the tabs it left between tests.
+  usePanelStore.setState({ tabs: [], activeID: null });
 });
 
 describe("RunSurfaces (task 3.5)", () => {
@@ -476,7 +479,7 @@ describe("RunSurfaces (task 3.5)", () => {
       fireEvent.click(screen.getByTestId("run-agent-row-0"));
     });
 
-    const tabs = useChatStore.getState().panelTabs;
+    const tabs = usePanelStore.getState().tabs;
 
     expect(tabs).toHaveLength(1);
     expect(tabs[0]?.identity).toBe("trajectory:agent-7:task-9");
@@ -488,7 +491,7 @@ describe("RunSurfaces (task 3.5)", () => {
       fireEvent.click(screen.getByTestId("run-agent-row-0"));
     });
 
-    expect(useChatStore.getState().panelTabs).toHaveLength(1);
+    expect(usePanelStore.getState().tabs).toHaveLength(1);
 
     await unmount();
   });
@@ -510,7 +513,7 @@ describe("RunSurfaces (task 3.5)", () => {
       fireEvent.click(screen.getByTestId("run-agent-row-0"));
     });
 
-    expect(useChatStore.getState().panelTabs).toEqual([]);
+    expect(usePanelStore.getState().tabs).toEqual([]);
 
     await unmount();
   });

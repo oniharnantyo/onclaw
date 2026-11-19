@@ -48,7 +48,7 @@ function MobileSessionBar(): ReactElement {
   const activeAgentID = useChatStore((s: ChatStore) => s.activeAgentID);
   const activeSessionID = useChatStore((s: ChatStore) => s.activeSessionID);
   const selectSession = useChatStore((s: ChatStore) => s.selectSession);
-  const newSession = useChatStore((s: ChatStore) => s.newSession);
+  const newChat = useChatStore((s: ChatStore) => s.newChat);
 
   return (
     <div
@@ -76,11 +76,11 @@ function MobileSessionBar(): ReactElement {
         ))}
       </select>
       <IconButton
-        label="New session"
+        label="New chat"
         size="sm"
         icon={<Plus aria-hidden="true" className="size-4" />}
         disabled={!activeAgentID}
-        onClick={() => void newSession()}
+        onClick={() => void newChat()}
       />
     </div>
   );

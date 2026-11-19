@@ -124,3 +124,71 @@ describe("SideRow", () => {
     await unmount();
   });
 });
+
+describe("SideRow two-line variant (chat-session-previews design D1)", () => {
+  it("stacks a muted truncated description and grows the row py-wise", async () => {
+    const twoLine = await renderUI(
+      <SideRow label="Scout" description="here is the plan" />
+    );
+
+    const single = await renderUI(<SideRow label="Quiet" />);
+
+    const grown = rowEl(twoLine.container);
+
+    // The row swaps its fixed 30px for the py-based height; the tint
+    // grammar is untouched.
+    expect(grown.className).not.toContain("h-[30px]");
+    expect(grown.className).toContain("py-1");
+    expect(grown.className).toContain("items-center");
+    expect(grown.className).toContain("gap-2");
+    expect(grown.className).toContain("transition-colors");
+
+    // The description stacks as the second line: its own muted, truncated
+    // block inside the same min-w-0 flex-1 column, so both lines truncate
+    // independently.
+    const description = twoLine.getByText("here is the plan");
+
+    expect(description.className).toContain("text-[12px]");
+    expect(description.className).toContain("text-muted");
+    expect(description.className).toContain("truncate");
+    expect(description.parentElement!.className).toContain("min-w-0");
+    expect(description.parentElement!.className).toContain("flex-1");
+
+    // Rows without a description render exactly the single-line grammar.
+    expect(rowEl(single.container).className).toContain("h-[30px]");
+    expect(rowEl(single.container).className).not.toContain("py-1");
+
+    await twoLine.unmount();
+    await single.unmount();
+  });
+
+  it("keeps the fallback title text-agnostic; an explicit title wins", async () => {
+    // The variant stays text-agnostic (no runtime node inspection): the
+    // fallback stays the label for ANY description — the caller wanting
+    // the snippet in the tooltip composes `title` itself (the rail's
+    // preview rows do).
+    const stringy = await renderUI(
+      <SideRow label="Scout" description="here is the plan" />
+    );
+
+    const node = await renderUI(
+      <SideRow
+        label="Scout"
+        description={<span data-testid="presence-word">working…</span>}
+      />
+    );
+
+    const explicit = await renderUI(
+      <SideRow label="Scout" description="here is the plan" title="Open" />
+    );
+
+    expect(rowEl(stringy.container).title).toBe("Scout");
+    expect(rowEl(node.container).title).toBe("Scout");
+    // An explicit title wins on a two-line row too.
+    expect(rowEl(explicit.container).title).toBe("Open");
+
+    await stringy.unmount();
+    await node.unmount();
+    await explicit.unmount();
+  });
+});

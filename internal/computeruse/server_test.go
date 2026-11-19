@@ -125,14 +125,12 @@ func decodeResult(t *testing.T, res mcp.CallToolResult, out any) {
 func newTestTools(t *testing.T, driver *stubDriver) *computerTools {
 	t.Helper()
 	t.Setenv(EnvDriversRoot, t.TempDir())
-	releaseDispatch() // the process-wide lease is free before the first call
 	tools := &computerTools{cfg: ServerConfig{
 		SocketPath:  "/tmp/cua-test.sock",
 		ComputerDir: t.TempDir(),
 		Ready:       true,
-	}}
+	}, lease: NewLease()}
 	tools.driver = driver
-	t.Cleanup(func() { releaseDispatch() })
 	return tools
 }
 
@@ -179,7 +177,7 @@ func TestNewMCPServerCuratedSurface(t *testing.T) {
 func TestBusyRefusalVerbatim(t *testing.T) {
 	driver := newStubDriver()
 	tools := newTestTools(t, driver)
-	require.NoError(t, acquireDispatch()) // hold the lease "another agent" holds
+	require.NoError(t, tools.lease.Acquire()) // hold the lease "another agent" holds
 
 	for _, name := range []string{"list_apps", "click", "stop"} {
 		res := callTool(t, tools.serve(tools.handleList), name, nil, nil)

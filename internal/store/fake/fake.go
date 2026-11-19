@@ -66,6 +66,13 @@ type Store struct {
 	webhookEndpoints    map[string]store.WebhookEndpoint   // key: endpoint id
 	webhookVerifiers    map[string][]store.WebhookVerifier // key: endpoint id, kept in Position order
 	webhookDeliveries   map[string][]store.WebhookDelivery // key: endpoint id, kept newest-first
+	// identityPEM is the lazily generated server identity key
+	// (add-device-pairing design D2); empty until first ensured.
+	identityPEM    string
+	pairingCodes   map[string]fakePairingCode // key: code hash (plaintext never held)
+	devices        map[int64]store.Device     // key: device id
+	nextDeviceID   int64
+	deviceSessions map[string]fakeDeviceSession // key: session token hash
 	// templateDir is the lazily created directory the filesystem-backed
 	// template store roots at (see documenttemplates.go); empty until a
 	// template is first stored or looked up through the aggregate.
@@ -112,6 +119,10 @@ func New() *Store {
 		webhookEndpoints:    make(map[string]store.WebhookEndpoint),
 		webhookVerifiers:    make(map[string][]store.WebhookVerifier),
 		webhookDeliveries:   make(map[string][]store.WebhookDelivery),
+		pairingCodes:        make(map[string]fakePairingCode),
+		devices:             make(map[int64]store.Device),
+		nextDeviceID:        1,
+		deviceSessions:      make(map[string]fakeDeviceSession),
 	}
 }
 
@@ -142,6 +153,7 @@ func (s *Store) Memory() store.MemoryStore                  { return &memoryStor
 func (s *Store) Groups() store.AgentGroupStore              { return &agentGroupStore{s} }
 func (s *Store) VaultItems() store.VaultItemStore           { return &vaultItemStore{s} }
 func (s *Store) Webhooks() store.WebhookStore               { return &webhookStore{s} }
+func (s *Store) Devices() store.DeviceStore                 { return &deviceStore{s} }
 
 func (s *Store) Create(ctx context.Context, model *store.ProviderModel) error {
 	return (&providerModelStore{s}).Create(ctx, model)

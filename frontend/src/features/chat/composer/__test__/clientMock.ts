@@ -98,6 +98,8 @@ export const session: Session = {
   Effort: "",
   CreatedAt: "2026-01-01T00:00:00Z",
   LastActivityAt: "2026-01-01T00:00:00Z",
+  ArchivedAt: "0001-01-01T00:00:00Z",
+  Preview: "",
 };
 
 /** The skills the composer's `$` menu lists; the store keeps the enabled ones

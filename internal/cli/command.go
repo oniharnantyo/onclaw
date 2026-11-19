@@ -15,8 +15,9 @@ import (
 type GUIRunner func(ctx context.Context, app *App) error
 
 // NewRootCommand returns the "buddies" root command: the default action
-// (no subcommand) runs the GUI through run, "serve" starts server mode, and
-// "version" prints the application version (design D4). emitter receives
+// (no subcommand) runs the GUI through run, "serve" starts server mode,
+// "pair" mints a device pairing code (server mode), and "version" prints
+// the application version (design D4). emitter receives
 // the services' events and opener launches their system-browser flows
 // inside both the GUI and serve actions; entrypoints supply their host
 // adapters (the desktop main wires the Wails event bus and browser).
@@ -38,6 +39,7 @@ func NewRootCommand(emitter services.Emitter, opener services.URLOpener, run GUI
 		},
 		Commands: []*cli.Command{
 			newServeCommand(emitter, opener, notifier, opts...),
+			newPairCommand(emitter, opener, notifier, opts...),
 			newBrowserMCPCommand(),
 			newComputerMCPCommand(),
 			newVersionCommand(),
@@ -59,6 +61,25 @@ func newServeCommand(emitter services.Emitter, opener services.URLOpener, notifi
 			}
 			defer app.Close()
 			return serveAction(ctx, app)
+		},
+	}
+}
+
+// newPairCommand returns the "pair" subcommand (add-device-pairing task
+// 2.1): it assembles the application and hands it to the build-specific pair
+// action (build-tag seam; see pair.go / pair_server.go) — the server build
+// mints and prints a fresh one-time pairing code, the desktop build refuses.
+func newPairCommand(emitter services.Emitter, opener services.URLOpener, notifier Notifier, opts ...AssembleOption) *cli.Command {
+	return &cli.Command{
+		Name:  "pair",
+		Usage: "Mint a one-time device pairing code (server mode)",
+		Action: func(ctx context.Context, cmd *cli.Command) error {
+			app, err := Assemble(ctx, emitter, opener, notifier, opts...)
+			if err != nil {
+				return err
+			}
+			defer app.Close()
+			return pairAction(ctx, app, cmd)
 		},
 	}
 }

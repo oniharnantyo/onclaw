@@ -58,7 +58,7 @@ func newTestNotifAgentEngine(agent *fakeNativeNotifier) *notifications.Engine {
 func newWebhookRuns(t *testing.T) (*webhookRuns, *fakeAgentsManager) {
 	t.Helper()
 	svc := sessions.NewService(fake.New())
-	mgr := &fakeAgentsManager{sessions: svc}
+	mgr := &fakeAgentsManager{sessions: svc, busy: make(map[string]bool)}
 	return &webhookRuns{runtime: mgr, sessions: svc}, mgr
 }
 
@@ -89,7 +89,7 @@ func TestWebhookRuns_Create_TitlesSessionAndReturnsID(t *testing.T) {
 
 	id, err := runs.Create(context.Background(), "agt-1", "CI — 2026-11-09 12:00")
 	require.NoError(t, err)
-	require.Equal(t, id, mgr.created[0])
+	require.Equal(t, id, mgr.created[0], "a first delivery mints the thread")
 
 	// The title was set BEFORE returning (the receiver builds the URL and
 	// answers 202 right after Submit), so the persisted session carries it.
@@ -97,6 +97,26 @@ func TestWebhookRuns_Create_TitlesSessionAndReturnsID(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "agt-1", sess.AgentID)
 	require.Equal(t, "CI — 2026-11-09 12:00", sess.Title)
+}
+
+// TestWebhookRuns_Create_NoNewSessionPerDelivery pins the task 2.3 re-point:
+// two deliveries resolve the same live thread — the second keeps its id and
+// never retitles it.
+func TestWebhookRuns_Create_NoNewSessionPerDelivery(t *testing.T) {
+	runs, mgr := newWebhookRuns(t)
+	ctx := context.Background()
+
+	id1, err := runs.Create(ctx, "agt-1", "CI — 2026-11-09 12:00")
+	require.NoError(t, err)
+	id2, err := runs.Create(ctx, "agt-1", "CI — 2026-11-09 13:00")
+	require.NoError(t, err)
+
+	require.Equal(t, id1, id2, "the delivery log's id is the shared live thread")
+	require.Len(t, mgr.created, 1, "no mint past the first delivery")
+
+	sess, err := runs.sessions.Session(ctx, id1)
+	require.NoError(t, err)
+	require.Equal(t, "CI — 2026-11-09 12:00", sess.Title, "an existing thread keeps its title")
 }
 
 func TestWebhookRuns_Submit_StampsWebhookOrigin(t *testing.T) {
@@ -110,6 +130,42 @@ func TestWebhookRuns_Submit_StampsWebhookOrigin(t *testing.T) {
 	require.Equal(t, "sess-1", req.SessionID)
 	require.Equal(t, "build finished, deploy it", req.Message)
 	require.Equal(t, hooks.OriginWebhook, req.Origin, "the receiver's origin rides the send request")
+}
+
+// TestWebhookRuns_Submit_QueuedDeliverySubmitsAfterBusyEnds pins the task
+// 2.3 queueing rule (the scheduler adapter's): an overlapping delivery's
+// prompt queues while the shared thread is busy and submits — same thread,
+// origin intact — when the in-flight turn's terminal triggers the drain;
+// the queued fire notifies like a direct one.
+func TestWebhookRuns_Submit_QueuedDeliverySubmitsAfterBusyEnds(t *testing.T) {
+	runs, mgr, notifier, id := newNotifyingWebhookRuns(t)
+	ctx := context.Background()
+	finish := mgr.armTurn(t, "turn-1")
+	require.NoError(t, runs.sessions.Append(ctx, id, []sessions.Event{
+		{TurnID: "turn-1", Kind: sessions.KindAssistantMessage, Text: "queued fire done"},
+	}))
+
+	_, err := runs.Submit(ctx, id, "first delivery", hooks.OriginWebhook)
+	require.NoError(t, err)
+	mgr.busy[id] = true // the first delivery's turn holds the thread
+
+	turn, err := runs.Submit(ctx, id, "second delivery", hooks.OriginWebhook)
+	require.NoError(t, err, "queueing never fails the delivery")
+	require.Nil(t, turn, "a queued delivery has no turn handle yet")
+	require.Len(t, mgr.submits, 1, "a busy thread defers the delivery")
+
+	mgr.busy[id] = false
+	runs.turnFinished(id) // the runtime's turn-finished trigger drains
+
+	require.Len(t, mgr.submits, 2)
+	require.Equal(t, "second delivery", mgr.submits[1].Message)
+	require.Equal(t, id, mgr.submits[1].SessionID, "the delivery log records the thread's session id")
+	require.Equal(t, hooks.OriginWebhook, mgr.submits[1].Origin)
+
+	// The queued fire's completion notifies like a direct one.
+	finish(nil)
+	p := awaitPayload(t, notifier)
+	require.Equal(t, "completed\nqueued fire done", p.Body)
 }
 
 func TestWebhookRuns_Submit_WrapsErrors(t *testing.T) {

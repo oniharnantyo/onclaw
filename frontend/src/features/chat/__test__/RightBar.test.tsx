@@ -34,9 +34,12 @@ import type {
 } from "../../../../bindings/github.com/oniharnantyo/buddies/internal/store/models";
 import type { ProviderView } from "../../../../bindings/github.com/oniharnantyo/buddies/internal/services/models";
 import type { Client, KnowledgeDocument } from "../../../lib/client";
+import { usePanelStore } from "../../panel/store";
 import { applyEvent } from "../entries";
 import { RightBar } from "../components/RightBar";
+import { ChatHeader } from "../components/ChatHeader";
 import { workspaceFileTab } from "../components/panelRenderers";
+import { FileChip } from "../tools/primitives/FileChip";
 import { type ChatStore } from "../types";
 import { TRANSCRIPT_PAGE_SIZE, useChatStore } from "../store";
 import { renderUI } from "./test-utils";
@@ -72,6 +75,8 @@ const session: Session = {
   Effort: "",
   CreatedAt: "2026-01-01T00:00:00Z",
   LastActivityAt: "2026-01-01T00:00:00Z",
+  ArchivedAt: "0001-01-01T00:00:00Z",
+  Preview: "",
 };
 
 const provider: ProviderView = {
@@ -153,6 +158,9 @@ vi.mock("../../../lib/client", () => ({
           () =>
             undefined
       ),
+      // The takeover availability store registers its gateway-presence
+      // subscription at import time (add-client-takeover task 4.1).
+      onClientPresence: vi.fn((): (() => void) => () => undefined),
     },
   },
 }));
@@ -178,10 +186,11 @@ function stubLocalStorage(initial: Record<string, string> = {}): void {
   });
 }
 
-/** Opens a workspace file preview tab through the store's public action. */
+/** Opens a workspace file preview tab through the panel store's public
+ * action (add-panel-host D3: the tab state lives in the panel kit). */
 async function openFileTab(relPath: string): Promise<void> {
   await act(async () => {
-    useChatStore.getState().openPanelTab(workspaceFileTab("a1", relPath));
+    usePanelStore.getState().open(workspaceFileTab("a1", relPath));
   });
 }
 
@@ -189,7 +198,7 @@ async function openFileTab(relPath: string): Promise<void> {
  * stale tab would re-mount and fetch in the next render. */
 async function clearTabs(): Promise<void> {
   await act(async () => {
-    useChatStore.setState({ panelTabs: [], activePanelTabID: null });
+    usePanelStore.setState({ tabs: [], activeID: null });
   });
 }
 
@@ -228,6 +237,15 @@ beforeEach(() => {
   vi.clearAllMocks();
   stubLocalStorage();
 
+  // The panel kit's store outlives a test like the chat store does; reset
+  // the tab/collapse/scope state the bar and the host render from.
+  usePanelStore.setState({
+    tabs: [],
+    activeID: null,
+    collapsed: false,
+    scopeKey: null,
+  });
+
   return act(async () => {
     useChatStore.setState({
       agents: [agent],
@@ -236,9 +254,6 @@ beforeEach(() => {
       activeAgentID: "a1",
       activeSessionID: "s1",
       entries: [],
-      panelTabs: [],
-      activePanelTabID: null,
-      sidebarCollapsed: false,
       loadingSession: false,
       error: null,
       busy: false,
@@ -492,7 +507,7 @@ describe("RightBar", () => {
     const bar = screen.getByTestId("chat-right-bar");
 
     await act(async () => {
-      useChatStore.setState({ sidebarCollapsed: true });
+      usePanelStore.getState().setCollapsed(true);
     });
 
     // Keep-mounted fold (refine-chat-surface-identity D8): the SAME aside
@@ -507,7 +522,7 @@ describe("RightBar", () => {
     expect(screen.getByTestId("sidebar-agent-name").textContent).toBe("Scout");
 
     await act(async () => {
-      useChatStore.setState({ sidebarCollapsed: false });
+      usePanelStore.getState().setCollapsed(false);
     });
 
     // Restored from the same nodes — not a remount.
@@ -521,7 +536,7 @@ describe("RightBar", () => {
     await openFileTab("notes.md");
 
     await act(async () => {
-      useChatStore.setState({ sidebarCollapsed: true });
+      usePanelStore.getState().setCollapsed(true);
     });
 
     const second = await renderUI(<RightBar />);
@@ -544,7 +559,7 @@ describe("RightBar", () => {
     expect(bar.hasAttribute("inert")).toBe(false);
 
     await act(async () => {
-      useChatStore.setState({ sidebarCollapsed: true });
+      usePanelStore.getState().setCollapsed(true);
     });
 
     // Keep-mounted fold (refine-chat-surface-identity D8): the same aside
@@ -554,7 +569,7 @@ describe("RightBar", () => {
     expect(bar.hasAttribute("inert")).toBe(true);
 
     await act(async () => {
-      useChatStore.setState({ sidebarCollapsed: false });
+      usePanelStore.getState().setCollapsed(false);
     });
 
     // Restored from the same nodes — inert drops, and the controls are
@@ -788,8 +803,8 @@ describe("RightBar", () => {
 
     // Closing again changes nothing about the turn either.
     await act(async () => {
-      const tabs = useChatStore.getState().panelTabs;
-      useChatStore.getState().closePanelTab(tabs[0]!.id);
+      const tabs = usePanelStore.getState().tabs;
+      usePanelStore.getState().close(tabs[0]!.id);
     });
 
     expect(useChatStore.getState().busy).toBe(true);
@@ -821,9 +836,9 @@ describe("RightBar", () => {
       )
     );
     // Raised, not duplicated.
-    expect(useChatStore.getState().panelTabs).toHaveLength(2);
-    expect(useChatStore.getState().activePanelTabID).toBe(
-      useChatStore.getState().panelTabs[0]?.id
+    expect(usePanelStore.getState().tabs).toHaveLength(2);
+    expect(usePanelStore.getState().activeID).toBe(
+      usePanelStore.getState().tabs[0]?.id
     );
 
     await unmount();
@@ -920,11 +935,9 @@ describe("RightBar — knowledge panel (add-knowledge-corpus)", () => {
     // knowledge-doc tab built from the catalog row.
     expect(screen.getByTestId("panel-tabs")).toBeTruthy();
     expect(screen.queryByTestId("knowledge-panel")).toBeNull();
-    expect(useChatStore.getState().panelTabs).toHaveLength(1);
-    expect(useChatStore.getState().panelTabs[0]?.kind).toBe("knowledge-doc");
-    expect(useChatStore.getState().panelTabs[0]?.identity).toBe(
-      "knowledge-doc:d1"
-    );
+    expect(usePanelStore.getState().tabs).toHaveLength(1);
+    expect(usePanelStore.getState().tabs[0]?.kind).toBe("knowledge-doc");
+    expect(usePanelStore.getState().tabs[0]?.identity).toBe("knowledge-doc:d1");
 
     // The renderer decoded the document's bytes into the tab body.
     await waitFor(() =>
@@ -1156,8 +1169,8 @@ describe("RightBar — pinned identity tab (add-pinned-identity-tab)", () => {
         "knowledge body of d1"
       )
     );
-    expect(useChatStore.getState().panelTabs).toHaveLength(2);
-    expect(useChatStore.getState().panelTabs[1]?.kind).toBe("knowledge-doc");
+    expect(usePanelStore.getState().tabs).toHaveLength(2);
+    expect(usePanelStore.getState().tabs[1]?.kind).toBe("knowledge-doc");
 
     // Returning via the pinned tab shows the identity content, never the
     // browser (the browsing state does not survive leaving the surface).
@@ -1202,5 +1215,58 @@ describe("RightBar — pinned identity tab (add-pinned-identity-tab)", () => {
     }
 
     delete document.documentElement.dataset.theme;
+  });
+});
+
+describe("RightBar — collapsed-bar restore (add-panel-host 3.1)", () => {
+  it("a file-chip click while collapsed restores the bar and shows the tab", async () => {
+    // The header hosts the collapsed bar's only affordance; the chip rides
+    // the transcript side. One harness mounts the three parties the scenario
+    // spans (chat-panels delta "Opening a preview restores a collapsed bar").
+    const { unmount } = await renderUI(
+      <>
+        <ChatHeader />
+        <RightBar />
+        <FileChip path="/workspace/notes.md" />
+      </>
+    );
+
+    // Collapse through the header toggle: the bar folds to zero size and
+    // stays mounted (inert).
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("btn-toggle-sidebar"));
+    });
+
+    const bar = screen.getByTestId("chat-right-bar");
+
+    expect(usePanelStore.getState().collapsed).toBe(true);
+    expect(bar.style.width).toBe("0px");
+    expect(bar.hasAttribute("inert")).toBe(true);
+
+    // Opening a preview from the transcript side is a user gesture: the
+    // panel store's open() un-collapses the host (design D5) instead of
+    // silently updating invisible state behind the fold.
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("file-chip-/workspace/notes.md"));
+    });
+
+    expect(usePanelStore.getState().collapsed).toBe(false);
+    expect(screen.getByTestId("chat-right-bar").style.width).toBe("");
+    expect(screen.getByTestId("panel-tabs")).toBeTruthy();
+    expect(screen.queryByTestId("sidebar-agent-name")).toBeNull();
+
+    // The chip's tab mounted and fetched through the jailed reader.
+    await waitFor(() =>
+      expect(screen.getByTestId("panel-content").textContent).toContain(
+        "content of notes.md"
+      )
+    );
+    expect(mockedClient.chat.workspaceFile).toHaveBeenCalledWith(
+      "a1",
+      "notes.md"
+    );
+
+    await unmount();
+    await clearTabs();
   });
 });

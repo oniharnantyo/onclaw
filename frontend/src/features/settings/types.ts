@@ -22,7 +22,8 @@ export type PaneKey =
   | "tools"
   | "hooks"
   | "mcp"
-  | "notifications";
+  | "notifications"
+  | "devices";
 
 /**
  * One static sidebar entry of the settings nav: which pane it opens plus

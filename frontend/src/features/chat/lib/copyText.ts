@@ -8,8 +8,21 @@
  * the write through the ClipboardService backend, whose OS write does not
  * depend on the webview's permission surface. When the backend refuses too,
  * the caller surfaces the danger toast.
+ *
+ * The fallback is capability-gated (add-host-capabilities task 3.4): the
+ * write goes through only where the host advertises `clipboard`. On server
+ * hosts the bound ClipboardService refuses immediately
+ * (internal/services/clipboard_server.go), so a doomed binding round-trip
+ * buys nothing but the 1.5 s timeout stall — the gate skips it and the
+ * copy resolves false, the caller's danger toast remaining the outcome.
+ * The primary path stays un-gated: the webview API is host-shape-
+ * independent and works on every host. The gate reads the module-level
+ * capability snapshot (lib/capabilities) because this module cannot use
+ * hooks.
  */
 import * as clipboardBindings from "../../../../bindings/github.com/oniharnantyo/buddies/internal/services/clipboardservice";
+
+import { hasCapability } from "../../../lib/capabilities";
 
 /**
  * How long the binding fallback may take before it counts as refused. A bound
@@ -73,6 +86,14 @@ export async function copyText(
 
     return true;
   } catch {
+    // The clipboard capability gate (add-host-capabilities task 3.4): on a
+    // host without `clipboard` the bound service refuses immediately, so
+    // skip the doomed round-trip — with its 1.5 s timeout stall — and
+    // resolve false; the caller's danger toast stays the outcome. The
+    // snapshot's null default reads false too, so a copy made before the
+    // provider's probe settles also skips the binding (the safe default).
+    if (!hasCapability("clipboard")) return false;
+
     return bindingCopy(
       text,
       setText,

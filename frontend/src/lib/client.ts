@@ -20,18 +20,24 @@ import type {
   BrowserConfig,
   BrowserProfile,
   BrowserScreenshotContent,
+  ChatArchiveResult,
+  ChatCompactResult,
   ChannelChangedEvent,
   ChannelChatView,
   ChannelInput,
   ChannelStateEvent,
   ChannelView,
   ChromeProfileCandidate,
+  ClientPresenceEvent,
   ComputerConfigView,
   ComputerDriverState,
   ComputerPermission,
   ComputerStatus,
+  ConnectLink,
   CreateAgentInput,
+  DeviceView,
   DocumentPresetEntry,
+  GatewayEntry,
   GatewayStateEvent,
   GeneratedDocumentContent,
   GroupEvent,
@@ -41,6 +47,7 @@ import type {
   MCPServerView,
   Metadata,
   ModelCapability,
+  ProbeResult,
   PromptDocuments,
   ProviderInput,
   ProviderModelInput,
@@ -84,21 +91,26 @@ import type {
   Attachment as SessionAttachment,
   Event as SessionEvent,
 } from "../../bindings/github.com/oniharnantyo/buddies/internal/sessions/models";
+import * as devicesBindings from "../../bindings/github.com/oniharnantyo/buddies/internal/services/devicesservice";
+import * as serversBindings from "../../bindings/github.com/oniharnantyo/buddies/internal/services/serversservice";
 
 import {
   CHANNELS_CHANGED_EVENT,
   CHANNELS_STATE_EVENT,
+  CLIENT_PRESENCE_EVENT,
   GATEWAY_STATE_EVENT,
   GROUPS_CHANGED_EVENT,
   KNOWLEDGE_CHANGED_EVENT,
   MCP_OAUTH_COMPLETED_EVENT,
   NOTIFICATIONS_OPEN_EVENT,
   SCHEDULES_CHANGED_EVENT,
+  SERVERS_CONNECT_EVENT,
   SETTINGS_OPEN_EVENT,
   TURNS_CHANGED_EVENT,
   WEBHOOKS_CHANGED_EVENT,
   groupEventName,
   sessionEventName,
+  type ConnectLinkEvent,
   type KnowledgeChangedEvent,
   type MCPOAuthCompletedEvent,
   type NotificationOpenEvent,
@@ -107,6 +119,7 @@ import {
 } from "./events";
 import {
   wailsTransport,
+  type BeginBrowserTakeoverResult,
   type EventPayload,
   type Transport,
   type Unsubscribe,
@@ -168,6 +181,10 @@ export type { DocumentPresetEntry };
 export type { ProviderModelInput, ProviderModelView };
 
 export type { TurnStateResult };
+
+/** The begin-takeover result's streamed-session field (add-remote-takeover-viewer),
+ * re-exported so the takeover card imports one surface. */
+export type { BeginBrowserTakeoverResult };
 
 /** The generated scheduler binding types (add-scheduler D13), re-exported so
  * feature code imports one surface. */
@@ -246,10 +263,25 @@ export type NotificationOpenHandler = (event: NotificationOpenEvent) => void;
  * task 7.1): the payload names the endpoint that changed. */
 export type WebhooksChangedHandler = (event: WebhooksChangedEvent) => void;
 
+/** Handler receiving one connect-form request (add-server-switcher design
+ * D7.4): a non-empty url prefills the form, an empty url opens it blank. */
+export type ServersConnectHandler = (event: ConnectLinkEvent) => void;
+
+/** Handler receiving one capable-client presence flip (add-client-takeover
+ * task 4.1): the gateway announces whether a client takeover path exists. */
+export type ClientPresenceHandler = (event: ClientPresenceEvent) => void;
+
 export interface Client {
   appInfo: {
     /** Application name and version. */
     get(): Promise<Metadata>;
+    /**
+     * The host's sorted capability set (add-host-capabilities): clients gate
+     * host-absent actions on it, unknown strings are ignored. Stable for the
+     * session — the backend derives it once at construction and never
+     * re-derives it.
+     */
+    capabilities(): Promise<string[]>;
   };
   agents: {
     list(): Promise<Agent[]>;
@@ -257,6 +289,13 @@ export interface Client {
     create(input: CreateAgentInput): Promise<Agent>;
     update(agent: Agent): Promise<Agent>;
     delete(id: string): Promise<void>;
+    /**
+     * Destroys the agent's machine and its disk (add-machine-sandbox task
+     * 2.3): the explicit confirmed step of agent deletion — the machine disk
+     * keeps its logins and files unless this runs. Call it BEFORE delete and
+     * abort the flow on failure: the agent still exists then.
+     */
+    deleteMachine(agentID: string): Promise<void>;
     /**
      * Reads the agent's three workspace prompt documents; a missing file
      * comes back with empty content and Exists=false (the normal state of a
@@ -312,7 +351,33 @@ export interface Client {
      * boot-time and focus-time sync of the rail's running dots.
      */
     runningSessions(): Promise<string[]>;
+    /**
+     * The sessions whose in-flight turn is parked on a pending approval
+     * (adopt-single-thread-per-agent): the roster's app-wide waiting source,
+     * synced beside runningSessions by the same boot/focus paths.
+     */
+    parkedSessions(): Promise<string[]>;
     createSession(agentID: string): Promise<Session>;
+    /**
+     * Archives the agent's live thread — the desktop's /new (adopt-single-
+     * thread-per-agent design D4/D5): the row is marked archived (hidden
+     * from the live-only listings) and the best-effort tidy flush's outcome
+     * rides the result's note. Refused while a turn is in flight or parked
+     * on a pending approval — the delete guard's two messages — with the
+     * archived state left intact.
+     */
+    archiveSession(agentID: string): Promise<ChatArchiveResult>;
+    /**
+     * Compacts one session on the user's explicit /compact (add-manual-
+     * compaction design D1): the runtime resolves the session's effective
+     * model, summarizes the history up to the last turn edge, and persists
+     * the checkpoint — the transcript shows the compaction marker as for an
+     * automatic compaction. Refused while a turn is in flight or parked on a
+     * pending approval (the archive guard's precedent, two messages) with
+     * the log and the checkpoint left intact; a session with nothing
+     * compactable resolves Compacted false with a note.
+     */
+    compactSession(sessionID: string): Promise<ChatCompactResult>;
     /**
      * Submits one user message and resolves with the turn's ID promptly
      * (D7). attachmentKeys names uploads made through saveAttachment; a
@@ -363,8 +428,29 @@ export interface Client {
      * "Cancelled".
      */
     cancelInput(sessionID: string, interruptID: string): Promise<void>;
-    /** Approves the session's pending browser takeover (headed relaunch). */
-    beginBrowserTakeover(sessionID: string, interruptID: string): Promise<void>;
+    /**
+     * Approves the session's pending browser takeover: the profile's
+     * browser relaunches headed and focused and the agent's tools hold
+     * (design D8) — or, when the host advertises `takeover-remote`, the
+     * result carries the stream session id the card's canvas mode rides
+     * (add-remote-takeover-viewer). The result resolves the struct on every
+     * begin; an empty `streamSessionID` means no stream.
+     */
+    beginBrowserTakeover(
+      sessionID: string,
+      interruptID: string
+    ): Promise<BeginBrowserTakeoverResult>;
+    /**
+     * Approves the session's pending browser takeover through the connected
+     * client (add-client-takeover): the child holds the session without the
+     * headed relaunch and the harvested cookie jar returns through the
+     * client delivery route — the gateway then resolves the attention
+     * itself, so the card never calls resolveTakeover for this completion.
+     */
+    beginBrowserTakeoverViaClient(
+      sessionID: string,
+      interruptID: string
+    ): Promise<void>;
     /** Ends the session's pending browser takeover (completed/cancelled). */
     resolveTakeover(
       sessionID: string,
@@ -943,36 +1029,93 @@ export interface Client {
     ): Promise<KnowledgeDocument>;
     /** Rewrites one document's description. */
     setDescription(id: string, description: string): Promise<KnowledgeDocument>;
-      /** One document's base64-encoded bytes, for previews. */
-      content(id: string): Promise<string>;
-    };
-    notifications: {
-      /**
-       * The desktop-notification settings singleton (add-desktop-
-       * notifications design D4); when nothing was ever saved the backend
-       * answers the defaults — notifications on, every category on.
-       */
-      getNotificationSettings(): Promise<NotificationSettings>;
-      /**
-       * Create-or-replaces the settings singleton; the save path refreshes
-       * the engine's cache, so changes apply immediately without a restart.
-       */
-      saveNotificationSettings(settings: NotificationSettings): Promise<void>;
-      /**
-       * Mirrors the currently viewed context for foreground suppression
-       * (design D3): kind is "session" or "group" and id names the
-       * conversation on screen; an empty id or unknown kind clears the
-       * mirror, so an uninformative report just delivers.
-       */
-      reportFocus(kind: string, id: string): Promise<void>;
-      /**
-       * Subscribes to clicked-notification deep links (`notifications:open`,
-       * design D5): emitted when the user clicks a notification, with the
-       * session or group that notification concerned.
-       */
-      onNotificationOpen(handler: NotificationOpenHandler): Unsubscribe;
-    };
-    events: {
+    /** One document's base64-encoded bytes, for previews. */
+    content(id: string): Promise<string>;
+  };
+  notifications: {
+    /**
+     * The desktop-notification settings singleton (add-desktop-
+     * notifications design D4); when nothing was ever saved the backend
+     * answers the defaults — notifications on, every category on.
+     */
+    getNotificationSettings(): Promise<NotificationSettings>;
+    /**
+     * Create-or-replaces the settings singleton; the save path refreshes
+     * the engine's cache, so changes apply immediately without a restart.
+     */
+    saveNotificationSettings(settings: NotificationSettings): Promise<void>;
+    /**
+     * Mirrors the currently viewed context for foreground suppression
+     * (design D3): kind is "session" or "group" and id names the
+     * conversation on screen; an empty id or unknown kind clears the
+     * mirror, so an uninformative report just delivers.
+     */
+    reportFocus(kind: string, id: string): Promise<void>;
+    /**
+     * Subscribes to clicked-notification deep links (`notifications:open`,
+     * design D5): emitted when the user clicks a notification, with the
+     * session or group that notification concerned.
+     */
+    onNotificationOpen(handler: NotificationOpenHandler): Unsubscribe;
+  };
+  /**
+   * The settings UI's Devices pane (add-device-pairing tasks 3.1, spec
+   * settings "Devices pane"): the enrolled devices' secret-free listing —
+   * name, curve, enrollment date, last-seen only — and the revoke action.
+   * Revoking deletes the device; its sessions die with it and other devices
+   * are untouched.
+   */
+  devices: {
+    /** Every enrolled device's secret-free view, in enrollment order. */
+    list(): Promise<DeviceView[]>;
+    /** Removes one device (its sessions die with it); an unknown id rejects. */
+    revoke(deviceID: number): Promise<void>;
+  };
+  /**
+   * The workspace switcher's gateway registry (add-server-switcher tasks
+   * 1.2/2.1, design D7): the picker's list with the synthesized Local first,
+   * the pre-save reachability probe, add/remove, the navigator's open, and
+   * the deep link's pending-connect slot. There is deliberately no
+   * credential/code call in this group (design D4, D7.2): links carry only
+   * {url, name}, and the one-time pairing code is typed in-page on the
+   * remote origin's own ConnectGate after navigation.
+   */
+  servers: {
+    /** Every picker entry, Local first (the backend synthesizes it; it is
+     * never stored and the backend refuses to remove it). */
+    list(): Promise<GatewayEntry[]>;
+    /**
+     * Saves one gateway: the name is trimmed and required, the URL is
+     * normalized to its origin, and duplicates by origin are refused.
+     * Resolves with the stored entry.
+     */
+    add(name: string, url: string): Promise<GatewayEntry>;
+    /** Removes one stored entry; the backend refuses the Local id. */
+    remove(id: string): Promise<void>;
+    /**
+     * The pre-save reachability probe (design D7.3): alive with the HTTP
+     * status when a buddies pairing surface answers, dead otherwise —
+     * unreachable is a result the form renders, not a rejected promise.
+     */
+    probe(url: string): Promise<ProbeResult>;
+    /**
+     * Switches the visible workspace (design D7.4): Local navigates home,
+     * a stored entry navigates to its origin. The navigation reloads the
+     * page, so the store re-initializes on the other side.
+     */
+    open(id: string): Promise<void>;
+    /** Fetch-and-clears the deep link's pending prefill; null when the
+     * slot is empty. */
+    takePendingConnect(): Promise<ConnectLink | null>;
+    /**
+     * Flips one gateway's client-actions master switch (add-client-takeover
+     * design D2): when on, the shell accepts that gateway's enumerated
+     * client actions after per-action consent. The Local id and unknown ids
+     * refuse.
+     */
+    setClientActions(id: string, on: boolean): Promise<void>;
+  };
+  events: {
     /**
      * Subscribes to the native menu's Settings… signal (`settings:open`,
      * design D5). The event carries no payload.
@@ -1028,6 +1171,19 @@ export interface Client {
      * refetches.
      */
     onWebhooksChanged(handler: WebhooksChangedHandler): Unsubscribe;
+    /**
+     * Subscribes to connect-form requests (`servers:connect`,
+     * add-server-switcher design D7.4): emitted by the buddies://connect
+     * deep-link intake with the parsed {url, name}, and by the native
+     * menu's Add Gateway… item with an empty url (open the form blank).
+     */
+    onServersConnect(handler: ServersConnectHandler): Unsubscribe;
+    /**
+     * Subscribes to capable-client presence flips (`client:presence`,
+     * add-client-takeover task 4.1): emitted by the gateway when a client
+     * takeover path appears or disappears, so pages gate the client path.
+     */
+    onClientPresence(handler: ClientPresenceHandler): Unsubscribe;
   };
   windowTheme: {
     /** Forces the native window appearance to match the app theme. */
@@ -1045,6 +1201,8 @@ export function createClient(transport: Transport = wailsTransport): Client {
   return {
     appInfo: {
       get: (): Promise<Metadata> => transport.appInfo.Get(),
+      capabilities: async (): Promise<string[]> =>
+        unwrap(await transport.appInfo.Capabilities()),
     },
     agents: {
       list: async (): Promise<Agent[]> => unwrap(await transport.agents.List()),
@@ -1053,6 +1211,8 @@ export function createClient(transport: Transport = wailsTransport): Client {
         transport.agents.Create(input),
       update: (agent: Agent): Promise<Agent> => transport.agents.Update(agent),
       delete: (id: string): Promise<void> => transport.agents.Delete(id),
+      deleteMachine: (agentID: string): Promise<void> =>
+        transport.agents.DeleteAgentMachine(agentID),
       getPromptDocuments: (agentID: string): Promise<PromptDocuments> =>
         transport.agents.GetPromptDocuments(agentID),
       savePromptDocument: (
@@ -1080,8 +1240,14 @@ export function createClient(transport: Transport = wailsTransport): Client {
         unwrap(await transport.chat.AllSessions()),
       runningSessions: async (): Promise<string[]> =>
         unwrap(await transport.chat.RunningSessions()),
+      parkedSessions: async (): Promise<string[]> =>
+        unwrap(await transport.chat.ParkedSessions()),
       createSession: (agentID: string): Promise<Session> =>
         transport.chat.CreateSession(agentID),
+      archiveSession: (agentID: string): Promise<ChatArchiveResult> =>
+        transport.chat.ArchiveSession(agentID),
+      compactSession: (sessionID: string): Promise<ChatCompactResult> =>
+        transport.chat.CompactSession(sessionID),
       send: (
         sessionID: string,
         message: string,
@@ -1129,13 +1295,27 @@ export function createClient(transport: Transport = wailsTransport): Client {
       /**
        * Approves the session's pending browser takeover: the profile's
        * browser relaunches headed and focused and the agent's tools hold
-       * (design D8). The card flips active when this resolves.
+       * (design D8) — or, on a host advertising `takeover-remote`, the held
+       * session streams and the result carries its stream session id
+       * (add-remote-takeover-viewer). The result resolves the struct on
+       * every begin; an empty `streamSessionID` means no stream.
        */
       beginBrowserTakeover: (
         sessionID: string,
         interruptID: string
-      ): Promise<void> =>
+      ): Promise<BeginBrowserTakeoverResult> =>
         transport.chat.BeginBrowserTakeover(sessionID, interruptID),
+      /**
+       * Approves the session's pending browser takeover through the
+       * connected client (add-client-takeover): the child holds the session
+       * without the headed relaunch. The card flips active when this
+       * resolves, exactly like the host-path Approve.
+       */
+      beginBrowserTakeoverViaClient: (
+        sessionID: string,
+        interruptID: string
+      ): Promise<void> =>
+        transport.chat.BeginBrowserTakeoverViaClient(sessionID, interruptID),
       /** Ends the session's pending browser takeover (completed/cancelled). */
       resolveTakeover: (
         sessionID: string,
@@ -1623,7 +1803,10 @@ export function createClient(transport: Transport = wailsTransport): Client {
         transport.webhooks.UpdateEndpoint(id, input),
       delete: (id: string): Promise<void> =>
         transport.webhooks.DeleteEndpoint(id),
-      setEnabled: (id: string, enabled: boolean): Promise<WebhookEndpointView> =>
+      setEnabled: (
+        id: string,
+        enabled: boolean
+      ): Promise<WebhookEndpointView> =>
         transport.webhooks.SetEnabled(id, enabled),
       deliveries: async (endpointID: string): Promise<WebhookDeliveryView[]> =>
         unwrap(await transport.webhooks.Deliveries(endpointID)),
@@ -1688,6 +1871,49 @@ export function createClient(transport: Transport = wailsTransport): Client {
           }
         ),
     },
+    // The devices section rides the generated binding module directly (the
+    // HooksPane TestHook precedent): transport.ts is reserved for the
+    // client-pairing wave, so no `devices` member exists on the Transport
+    // seam. The pane's tests mock this client module wholesale, and the
+    // surface above is identical to a transport-routed section.
+    devices: {
+      list: async (): Promise<DeviceView[]> =>
+        unwrap(await devicesBindings.List()),
+      revoke: (deviceID: number): Promise<void> =>
+        devicesBindings.Revoke(deviceID),
+    },
+    // The servers section rides the generated binding module directly (the
+    // devices precedent, add-server-switcher tasks 1.2/2.1): transport.ts
+    // is read-only for this change, so no `servers` member exists on the
+    // Transport seam. The picker's tests mock this client module wholesale,
+    // and the surface is identical to a transport-routed section.
+    servers: {
+      list: async (): Promise<GatewayEntry[]> => {
+        const entries = unwrap(await serversBindings.List());
+
+        // The bridge maps an empty Go slice to null; the picker iterates
+        // the list, so normalize it once here.
+        return Array.isArray(entries) ? entries : [];
+      },
+      add: (name: string, url: string): Promise<GatewayEntry> =>
+        serversBindings.Add(name, url),
+      remove: (id: string): Promise<void> => serversBindings.Remove(id),
+      probe: (url: string): Promise<ProbeResult> => serversBindings.Probe(url),
+      open: (id: string): Promise<void> => serversBindings.Open(id),
+      // The Go method returns (link, ok); the bridge flattens the pair to
+      // a tuple, and an empty slot reads as ok=false with the zero link —
+      // normalized to null once here so callers branch on null alone.
+      takePendingConnect: async (): Promise<ConnectLink | null> => {
+        const [link, ok] = await serversBindings.TakePendingConnect();
+
+        return ok ? link : null;
+      },
+      // The per-gateway client-actions master switch (add-client-takeover
+      // design D2), riding the generated binding directly like the rest of
+      // this group.
+      setClientActions: (id: string, on: boolean): Promise<void> =>
+        serversBindings.SetClientActions(id, on),
+    },
     events: {
       onSettingsOpen: (handler: () => void): Unsubscribe =>
         transport.onEvent(SETTINGS_OPEN_EVENT, (): void => {
@@ -1750,9 +1976,22 @@ export function createClient(transport: Transport = wailsTransport): Client {
        * refetches.
        */
       onWebhooksChanged: (handler: WebhooksChangedHandler): Unsubscribe =>
-        transport.onEvent(WEBHOOKS_CHANGED_EVENT, (data: EventPayload): void => {
-          // SAFETY: WEBHOOKS_CHANGED_EVENT only carries WebhooksChangedEvents.
-          handler(data as WebhooksChangedEvent);
+        transport.onEvent(
+          WEBHOOKS_CHANGED_EVENT,
+          (data: EventPayload): void => {
+            // SAFETY: WEBHOOKS_CHANGED_EVENT only carries WebhooksChangedEvents.
+            handler(data as WebhooksChangedEvent);
+          }
+        ),
+      onServersConnect: (handler: ServersConnectHandler): Unsubscribe =>
+        transport.onEvent(SERVERS_CONNECT_EVENT, (data: EventPayload): void => {
+          // SAFETY: SERVERS_CONNECT_EVENT only carries ConnectLinkEvents.
+          handler(data as ConnectLinkEvent);
+        }),
+      onClientPresence: (handler: ClientPresenceHandler): Unsubscribe =>
+        transport.onEvent(CLIENT_PRESENCE_EVENT, (data: EventPayload): void => {
+          // SAFETY: CLIENT_PRESENCE_EVENT only carries ClientPresenceEvents.
+          handler(data as ClientPresenceEvent);
         }),
     },
     windowTheme: {

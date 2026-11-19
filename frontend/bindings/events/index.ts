@@ -19,6 +19,21 @@ export const ChannelsChanged = "channels:changed";
 export const ChannelsState = "channels:state";
 
 /**
+ * Name of the custom event "client-bridge:announce".
+ */
+export const ClientBridgeAnnounce = "client-bridge:announce";
+
+/**
+ * Name of the custom event "client-bridge:result".
+ */
+export const ClientBridgeResult = "client-bridge:result";
+
+/**
+ * Name of the custom event "client:presence".
+ */
+export const ClientPresence = "client:presence";
+
+/**
  * Name of the custom event "gateway:state".
  */
 export const GatewayState = "gateway:state";
@@ -52,6 +67,11 @@ export const NotificationsOpen = "notifications:open";
  * Name of the custom event "schedules:changed".
  */
 export const SchedulesChanged = "schedules:changed";
+
+/**
+ * Name of the custom event "servers:connect".
+ */
+export const ServersConnect = "servers:connect";
 
 /**
  * Name of the custom event "turns:changed".

@@ -206,6 +206,7 @@ export function verifierSummary(draft: VerifierDraft): string {
   const parts: string[] = [];
 
   if (draft.kind === "header") parts.push(draft.headerName);
+
   if (draft.kind === "raw-hmac")
     parts.push(
       draft.headerName,
@@ -213,6 +214,7 @@ export function verifierSummary(draft: VerifierDraft): string {
       draft.encoding,
       ...(draft.prefix !== "" ? [draft.prefix] : [])
     );
+
   if (draft.kind === "ts-hmac")
     parts.push(
       draft.headerName,

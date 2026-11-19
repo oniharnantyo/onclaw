@@ -24,8 +24,11 @@ import type {
 } from "../../../bindings/github.com/oniharnantyo/buddies/internal/store/models";
 import type { SendRequest as GroupSendRequest } from "../../../bindings/github.com/oniharnantyo/buddies/internal/groups/models";
 import type {
+  ConnectLink,
+  GatewayEntry,
   GroupEvent,
   MCPServerView,
+  ProbeResult,
 } from "../../../bindings/github.com/oniharnantyo/buddies/internal/services/models";
 import type {
   AgentHookAssignment,
@@ -54,9 +57,11 @@ import {
   MCP_OAUTH_COMPLETED_EVENT,
   NOTIFICATIONS_OPEN_EVENT,
   SCHEDULES_CHANGED_EVENT,
+  SERVERS_CONNECT_EVENT,
   SETTINGS_OPEN_EVENT,
   groupEventName,
   sessionEventName,
+  type ConnectLinkEvent,
   type MCPOAuthCompletedEvent,
   type NotificationOpenEvent,
 } from "../events";
@@ -66,6 +71,36 @@ import type {
   Transport,
   Unsubscribe,
 } from "../transport";
+
+// The servers section rides the generated binding module directly (the
+// devices precedent), so its cases mock that module to pin the client
+// seam's routing and normalizations; every other section runs against the
+// mock transport below. vi.mock hoists above the imports, so the factory
+// touches nothing but vi.
+vi.mock(
+  "../../../bindings/github.com/oniharnantyo/buddies/internal/services/serversservice",
+  () => ({
+    List: vi.fn(async (): Promise<GatewayEntry[] | null> => null),
+    Add: vi.fn(async (name: string, rawURL: string): Promise<GatewayEntry> => ({
+      id: "gw-mock",
+      name,
+      url: rawURL,
+      addedAt: "",
+    })),
+    Remove: vi.fn(async (): Promise<void> => undefined),
+    Probe: vi.fn(async (): Promise<ProbeResult> => ({
+      alive: false,
+      status: 0,
+    })),
+    Open: vi.fn(async (): Promise<void> => undefined),
+    TakePendingConnect: vi.fn(async (): Promise<[ConnectLink, boolean]> => [
+      { url: "", name: "" },
+      false,
+    ]),
+  })
+);
+
+import * as serversBindings from "../../../bindings/github.com/oniharnantyo/buddies/internal/services/serversservice";
 
 function makeSessionEvent(
   kind: SessionEvent["kind"],
@@ -179,6 +214,24 @@ function makeScheduleView(): ScheduleView {
 }
 
 type MockFn = ReturnType<typeof vi.fn>;
+
+/**
+ * The sorted capability set the mock desktop host advertises
+ * (add-host-capabilities) — the lexicographic order the backend's derivation
+ * produces.
+ */
+function desktopCapabilities(): string[] {
+  return [
+    "clipboard",
+    "computer-use",
+    "files-v1",
+    "notifications",
+    "notifications-send",
+    "save-dialog",
+    "takeover",
+    "theme",
+  ];
+}
 
 /** The read shape the backend returns for one knowledge document
  * (add-knowledge-corpus D8). */
@@ -309,6 +362,8 @@ interface MockTransport {
   active(name: string): number;
   chat: {
     CreateSession: MockFn;
+    ArchiveSession: MockFn;
+    CompactSession: MockFn;
     Send: MockFn;
     Cancel: MockFn;
     Regenerate: MockFn;
@@ -316,11 +371,13 @@ interface MockTransport {
     Sessions: MockFn;
     AllSessions: MockFn;
     RunningSessions: MockFn;
+    ParkedSessions: MockFn;
     SetSessionOverrides: MockFn;
     ResolveApproval: MockFn;
     ResolveInput: MockFn;
     CancelInput: MockFn;
     BeginBrowserTakeover: MockFn;
+    BeginBrowserTakeoverViaClient: MockFn;
     ResolveTakeover: MockFn;
     Subscribe: MockFn;
     Transcript: MockFn;
@@ -339,7 +396,7 @@ interface MockTransport {
     GeneratedDocument: MockFn;
     SaveGeneratedDocumentAs: MockFn;
   };
-  appInfo: { Get: MockFn };
+  appInfo: { Get: MockFn; Capabilities: MockFn };
   settings: Transport["settings"];
   gateway: { State: MockFn; Start: MockFn; Pause: MockFn; Resume: MockFn };
   schedules: {
@@ -403,9 +460,19 @@ function makeTransport(): MockTransport {
         Effort: "",
         CreatedAt: new Date().toISOString(),
         LastActivityAt: new Date().toISOString(),
+        ArchivedAt: "0001-01-01T00:00:00Z",
+        Preview: "",
       };
 
       return session;
+    }),
+    ArchiveSession: vi.fn(async (agentID: string) => {
+      calls.push(`chat.ArchiveSession:${agentID}`);
+
+      return { flushed: true, note: "" };
+    }),
+    CompactSession: vi.fn(async (_sessionID: string) => {
+      return { compacted: true, note: "" };
     }),
     Send: vi.fn(async (sessionID: string, message: string) => {
       calls.push(`chat.Send:${sessionID}:${message}`);
@@ -426,6 +493,7 @@ function makeTransport(): MockTransport {
     Sessions: vi.fn(async () => []),
     AllSessions: vi.fn(async () => []),
     RunningSessions: vi.fn(async () => []),
+    ParkedSessions: vi.fn(async () => []),
     SetSessionOverrides: vi.fn(
       async (sessionID: string, model: string, effort: string) => {
         calls.push(`chat.SetSessionOverrides:${sessionID}:${model}:${effort}`);
@@ -457,6 +525,17 @@ function makeTransport(): MockTransport {
     BeginBrowserTakeover: vi.fn(
       async (sessionID: string, interruptID: string) => {
         calls.push(`chat.BeginBrowserTakeover:${sessionID}:${interruptID}`);
+
+        // The real transport shape (add-remote-takeover-viewer): the struct
+        // resolves on every begin; the headed path carries the empty id.
+        return { streamSessionID: "" };
+      }
+    ),
+    BeginBrowserTakeoverViaClient: vi.fn(
+      async (sessionID: string, interruptID: string) => {
+        calls.push(
+          `chat.BeginBrowserTakeoverViaClient:${sessionID}:${interruptID}`
+        );
       }
     ),
     ResolveTakeover: vi.fn(
@@ -556,6 +635,11 @@ function makeTransport(): MockTransport {
 
       return { name: "buddies", version: "0.0.0", nativeDialogs: true };
     }),
+    Capabilities: vi.fn(async (): Promise<string[]> => {
+      calls.push("appInfo.Capabilities");
+
+      return desktopCapabilities();
+    }),
   };
 
   // SAFETY: only the provider read and verify methods are stubbed with
@@ -615,7 +699,7 @@ function makeTransport(): MockTransport {
       unreachable("settings.CheckComputerPermissions"),
     PromptComputerPermissions: (): Promise<void> =>
       unreachable("settings.PromptComputerPermissions"),
-    OpenComputerManageURL: (url: string): Promise<void> =>
+    OpenComputerManageURL: (_url: string): Promise<void> =>
       unreachable("settings.OpenComputerManageURL"),
     BrowserProfiles: (): Promise<BrowserProfile[] | null> =>
       unreachable("settings.BrowserProfiles"),
@@ -835,8 +919,8 @@ function makeTransport(): MockTransport {
   // SAFETY: the notifications surface is fully stubbed with recording mocks;
   // the cases below drive every method, so no unreachable members exist here.
   const notifications = {
-    GetNotificationSettings: vi.fn(
-      async (): Promise<NotificationSettings> => makeNotificationSettings()
+    GetNotificationSettings: vi.fn(async (): Promise<NotificationSettings> =>
+      makeNotificationSettings()
     ),
     SaveNotificationSettings: vi.fn(
       async (_settings: NotificationSettings): Promise<void> => undefined
@@ -928,6 +1012,12 @@ describe("client wrapper", () => {
       nativeDialogs: true,
     });
     expect(t.calls).toContain("appInfo.Get");
+  });
+
+  it("routes capability discovery through the transport", async () => {
+    const caps = await client.appInfo.capabilities();
+    expect(caps).toEqual(desktopCapabilities());
+    expect(t.calls).toContain("appInfo.Capabilities");
   });
 
   it("routes chat.send and returns the turn id", async () => {
@@ -1092,12 +1182,14 @@ describe("client wrapper", () => {
       const events: SessionEvent[] = [];
       let resolveSubscribe: () => void = () => undefined;
       t.chat.Subscribe.mockImplementation((sessionID: string) => {
-        return new Promise<void>((resolve) => {
-          resolveSubscribe = (): void => {
-            t.calls.push(`chat.Subscribe:${sessionID}`);
-            resolve();
-          };
-        });
+        return new Promise<void>(
+          (resolve: (value: void | PromiseLike<void>) => void): void => {
+            resolveSubscribe = (): void => {
+              t.calls.push(`chat.Subscribe:${sessionID}`);
+              resolve();
+            };
+          }
+        );
       });
 
       const pending = client.chat.subscribe("sess-order", (e: SessionEvent) =>
@@ -1744,6 +1836,119 @@ describe("client wrapper", () => {
 
       off();
       expect(t.active(NOTIFICATIONS_OPEN_EVENT)).toBe(0);
+    });
+  });
+
+  // The servers surface rides the generated binding module directly (the
+  // devices precedent), so these cases assert against the mocked module —
+  // routing, the null-list normalization, and the (link, ok) tuple.
+  describe("servers surface (add-server-switcher tasks 1.2/2.1)", () => {
+    it("routes list through the binding module and normalizes a null list", async () => {
+      vi.mocked(serversBindings.List).mockResolvedValueOnce(null);
+
+      await expect(client.servers.list()).resolves.toEqual([]);
+      expect(serversBindings.List).toHaveBeenCalledOnce();
+
+      const entries: GatewayEntry[] = [
+        { id: "local", name: "Local", url: "", addedAt: "" },
+        {
+          id: "gw-1",
+          name: "VPS",
+          url: "https://gw.example.com",
+          addedAt: "2026-01-01T00:00:00Z",
+        },
+      ];
+
+      vi.mocked(serversBindings.List).mockResolvedValueOnce(entries);
+
+      await expect(client.servers.list()).resolves.toEqual(entries);
+    });
+
+    it("routes add, remove, probe, and open verbatim", async () => {
+      const saved: GatewayEntry = {
+        id: "gw-1",
+        name: "VPS",
+        url: "https://gw.example.com",
+        addedAt: "2026-01-01T00:00:00Z",
+      };
+
+      vi.mocked(serversBindings.Add).mockResolvedValueOnce(saved);
+
+      await expect(
+        client.servers.add("VPS", "https://gw.example.com")
+      ).resolves.toEqual(saved);
+      expect(serversBindings.Add).toHaveBeenCalledWith(
+        "VPS",
+        "https://gw.example.com"
+      );
+
+      await client.servers.remove("gw-1");
+      expect(serversBindings.Remove).toHaveBeenCalledWith("gw-1");
+
+      const probe: ProbeResult = { alive: true, status: 401 };
+      vi.mocked(serversBindings.Probe).mockResolvedValueOnce(probe);
+
+      await expect(
+        client.servers.probe("https://gw.example.com")
+      ).resolves.toEqual(probe);
+      expect(serversBindings.Probe).toHaveBeenCalledWith(
+        "https://gw.example.com"
+      );
+
+      await client.servers.open("local");
+      expect(serversBindings.Open).toHaveBeenCalledWith("local");
+    });
+
+    it("normalizes takePendingConnect's (link, ok) tuple to link-or-null", async () => {
+      vi.mocked(serversBindings.TakePendingConnect).mockResolvedValueOnce([
+        { url: "https://gw.example.com", name: "VPS" },
+        true,
+      ]);
+
+      await expect(client.servers.takePendingConnect()).resolves.toEqual({
+        url: "https://gw.example.com",
+        name: "VPS",
+      });
+
+      vi.mocked(serversBindings.TakePendingConnect).mockResolvedValueOnce([
+        { url: "", name: "" },
+        false,
+      ]);
+
+      await expect(client.servers.takePendingConnect()).resolves.toBeNull();
+    });
+  });
+
+  describe("servers:connect subscription (add-server-switcher design D7.4)", () => {
+    it("listens on the servers:connect channel and passes the typed payload", () => {
+      const got: ConnectLinkEvent[] = [];
+
+      const off = client.events.onServersConnect(
+        (ev: ConnectLinkEvent): void => {
+          got.push(ev);
+        }
+      );
+
+      expect(t.calls).toContain(`onEvent:${SERVERS_CONNECT_EVENT}`);
+
+      // SAFETY: the servers:connect channel carries ConnectLinkEvents; the
+      // payload type is outside this file's mock-transport union because
+      // transport.ts is read-only for this change.
+      const asPayload = (event: ConnectLinkEvent): EventPayload =>
+        event as EventPayload;
+
+      t.emit(
+        SERVERS_CONNECT_EVENT,
+        asPayload({ url: "https://gw.example.com", name: "VPS" })
+      );
+      t.emit(SERVERS_CONNECT_EVENT, asPayload({ url: "", name: "" }));
+      expect(got).toEqual([
+        { url: "https://gw.example.com", name: "VPS" },
+        { url: "", name: "" },
+      ]);
+
+      off();
+      expect(t.active(SERVERS_CONNECT_EVENT)).toBe(0);
     });
   });
 });

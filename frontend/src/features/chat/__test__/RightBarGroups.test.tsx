@@ -17,6 +17,7 @@ import type {
 } from "../../../../bindings/github.com/oniharnantyo/buddies/internal/store/models";
 import { mockedSurface } from "./mockedSurface";
 import type { Client } from "../../../lib/client";
+import { usePanelStore } from "../../panel/store";
 import { renderUI } from "./test-utils";
 import { useChatStore } from "../store";
 import { RightBar } from "../components/RightBar";
@@ -123,6 +124,14 @@ vi.mock("../../../lib/client", () => ({
 
 beforeEach(() => {
   vi.clearAllMocks();
+  // The panel kit's store outlives a test like the chat store does; reset
+  // the tab/collapse state the host renders from.
+  usePanelStore.setState({
+    tabs: [],
+    activeID: null,
+    collapsed: false,
+    scopeKey: null,
+  });
   // SAFETY: the seed writes exactly the surface the bar reads; the cast
   // relabels the partial record for setState's Partial parameter.
   useChatStore.setState({
@@ -136,8 +145,6 @@ beforeEach(() => {
     activeAgentID: null,
     activeSessionID: null,
     activeGroupID: "g1",
-    sidebarCollapsed: false,
-    panelTabs: [],
   } as Partial<ReturnType<typeof useChatStore.getState>>);
 });
 

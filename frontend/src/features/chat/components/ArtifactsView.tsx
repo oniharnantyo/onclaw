@@ -7,8 +7,9 @@
  * up to six chips render inline with a "+N more" disclosure expanding the
  * rest, and a backend-truncated list (the 50 cap) says so. Activation calls
  * `onOpen` with the artifact's full workspace-relative path — the caller
- * wires openPanelTab(workspaceFileTab(activeAgentID, path)); without an
- * onOpen the chips render non-interactive. Zero artifacts render nothing.
+ * opens a workspace-file preview tab through the panel store (design D3);
+ * without an onOpen the chips render non-interactive. Zero artifacts render
+ * nothing.
  */
 import { Fragment, useState } from "react";
 import type { ReactElement } from "react";

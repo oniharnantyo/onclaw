@@ -100,7 +100,7 @@ func readStubEnv(t *testing.T, socketPath string) map[string]string {
 func TestDriverManagerSpawnsStubWithEnvContract(t *testing.T) {
 	stub := compileDriverStub(t)
 	computerDir := t.TempDir()
-	mgr := NewManager(stub, computerDir)
+	mgr := NewManager(stub, computerDir, "", nil)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -136,7 +136,7 @@ func TestDriverManagerSpawnsStubWithEnvContract(t *testing.T) {
 func TestDriverManagerStartIdempotent(t *testing.T) {
 	stub := compileDriverStub(t)
 	computerDir := t.TempDir()
-	mgr := NewManager(stub, computerDir)
+	mgr := NewManager(stub, computerDir, "", nil)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -163,7 +163,7 @@ func TestDriverManagerStartIdempotent(t *testing.T) {
 func TestDriverManagerStopLeavesNoProcess(t *testing.T) {
 	stub := compileDriverStub(t)
 	computerDir := t.TempDir()
-	mgr := NewManager(stub, computerDir)
+	mgr := NewManager(stub, computerDir, "", nil)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -189,7 +189,7 @@ func TestDriverManagerStopLeavesNoProcess(t *testing.T) {
 func TestDriverManagerRestartHook(t *testing.T) {
 	stub := compileDriverStub(t)
 	computerDir := t.TempDir()
-	mgr := NewManager(stub, computerDir)
+	mgr := NewManager(stub, computerDir, "", nil)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -219,12 +219,12 @@ func TestDriverManagerRestartHook(t *testing.T) {
 // TestDriverManagerStartRequiresBinary: an unresolved binary is a startup
 // failure with a readable reason, not a spawn.
 func TestDriverManagerStartRequiresBinary(t *testing.T) {
-	mgr := NewManager("", t.TempDir())
+	mgr := NewManager("", t.TempDir(), "", nil)
 	err := mgr.Start(context.Background())
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "not resolved")
 
-	mgr = NewManager(filepath.Join(t.TempDir(), "missing-driver"), t.TempDir())
+	mgr = NewManager(filepath.Join(t.TempDir(), "missing-driver"), t.TempDir(), "", nil)
 	err = mgr.Start(context.Background())
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "driver binary")
@@ -240,7 +240,7 @@ func TestDriverManagerStaleSocketCleared(t *testing.T) {
 	require.NoError(t, os.MkdirAll(computerDir, 0o700))
 	require.NoError(t, os.WriteFile(stale, []byte("stale"), 0o600))
 
-	mgr := NewManager(stub, computerDir)
+	mgr := NewManager(stub, computerDir, "", nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	require.NoError(t, mgr.Start(ctx))
@@ -256,7 +256,7 @@ func TestDriverManagerStaleSocketCleared(t *testing.T) {
 func TestDriverManagerReplacesDeadGeneration(t *testing.T) {
 	stub := compileDriverStub(t)
 	computerDir := t.TempDir()
-	mgr := NewManager(stub, computerDir)
+	mgr := NewManager(stub, computerDir, "", nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 

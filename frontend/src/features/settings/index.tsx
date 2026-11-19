@@ -12,6 +12,7 @@ import { useTablist } from "../../lib/useTablist";
 import { useNavStore, type SettingsPaneRequest } from "../../stores/nav";
 import IntegrationsPane from "../integrations/IntegrationsPane";
 import ChannelsPane from "./components/ChannelsPane";
+import DevicesPane from "./components/DevicesPane";
 import HooksPane from "./components/HooksPane";
 import McpPane from "./components/McpPane";
 import NotificationsPane from "./components/NotificationsPane";
@@ -38,6 +39,13 @@ export const settingsPaneSections: SettingsPaneSection[] = [
         icon: "bell",
         description:
           "Desktop notifications for agent turns, attention requests, schedules, and groups.",
+      },
+      {
+        key: "devices",
+        label: "Devices",
+        icon: "shield",
+        description:
+          "Devices paired with this gateway — revoke one to end its sessions.",
       },
     ],
   },
@@ -139,6 +147,7 @@ const paneComponents: Record<
   hooks: HooksPane,
   mcp: McpPane,
   notifications: NotificationsPane,
+  devices: DevicesPane,
 };
 
 /**

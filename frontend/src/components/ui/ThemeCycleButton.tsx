@@ -3,8 +3,9 @@
  * tasks 2.1/2.5). The icon mirrors the CURRENT preference (sun/moon/monitor —
  * monitor for system regardless of which scheme the OS currently renders),
  * and the accessible name + tooltip carry the exact contract text
- * `Theme: <current> (click for <next>)` — visible label and aria-label always
- * describe the same thing (design D9 fixes the old label/aria mismatch).
+ * `Theme: <current> (click for <next>)` — the control is icon-only (design
+ * D9's label/aria agreement survives as tooltip = aria-label; compact-nav-
+ * rail design D1 retired the labeled rail row variant).
  *
  * Rewired for buddies: onclaw drove lib/theme directly from local state;
  * here the zustand store (stores/theme.ts) owns the preference and applies
@@ -12,7 +13,6 @@
  */
 import type { ReactElement } from "react";
 
-import { cn } from "../../lib/cn";
 import { cyclePreference, type ThemePreference } from "../../lib/theme";
 import { useThemeStore } from "../../stores/theme";
 
@@ -29,13 +29,9 @@ const contractText = (pref: ThemePreference): string =>
   `Theme: ${pref} (click for ${cyclePreference(pref)})`;
 
 export function ThemeCycleButton({
-  variant,
-  expanded = false,
   testId = "theme-cycle",
   odId,
 }: {
-  variant: "rail" | "icon";
-  expanded?: boolean;
   testId?: string;
   odId?: string;
 }): ReactElement {
@@ -53,45 +49,24 @@ export function ThemeCycleButton({
     setPreference(cyclePreference(preference));
   };
 
-  // Rail-expanded renders the full labeled row, so the tooltip would duplicate
-  // visible text — disabled there, exactly like the rail's own rows.
-  const showLabel = variant === "rail" && expanded;
-
+  // Icon-only (compact-nav-rail design D1 retired the labeled rail row):
+  // the contract text rides the aria-label + tooltip pair.
   return (
-    <Tooltip
-      content={text}
-      placement={variant === "rail" ? "right" : "bottom"}
-      disabled={showLabel}
-    >
+    <Tooltip content={text} placement="bottom">
       <button
         type="button"
         onClick={cycle}
         data-testid={testId}
         data-od-id={odId ?? testId}
         aria-label={text}
-        className={cn(
-          "flex items-center transition-colors",
-          showLabel
-            ? // SideRow parity (rail footer alignment): identical row
-              // geometry, icon column, and idle/hover colors as the
-              // Settings row rendered directly below it.
-              "h-[30px] w-full gap-2 rounded-md px-2.5 text-left text-fg2 hover:bg-[color-mix(in_oklab,var(--fg)_6%,transparent)] hover:text-fg"
-            : variant === "rail"
-              ? "h-11 w-11 justify-center rounded-[12px] text-muted hover:bg-[color-mix(in_oklab,var(--fg)_7%,transparent)] hover:text-fg2"
-              : "h-9 w-9 justify-center rounded-md text-muted hover:bg-[color-mix(in_oklab,var(--fg)_7%,transparent)] hover:text-fg"
-        )}
+        className="flex h-9 w-9 items-center justify-center rounded-md text-muted transition-colors hover:bg-[color-mix(in_oklab,var(--fg)_7%,transparent)] hover:text-fg"
       >
         <Icon
           name={ICON_FOR[preference]}
-          size={showLabel ? 16 : variant === "rail" ? 19 : 17}
+          size={17}
           sw={1.7}
           className="shrink-0"
         />
-        {showLabel && (
-          <span className="min-w-0 flex-1 truncate text-[13px]">
-            Theme: {preference}
-          </span>
-        )}
       </button>
     </Tooltip>
   );

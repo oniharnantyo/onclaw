@@ -151,7 +151,7 @@ func TestMCPManagerIdleExpiry(t *testing.T) {
 	// Backdate the entry so the sweep is deterministic regardless of ticker
 	// timing, then run one sweep.
 	m.mu.Lock()
-	m.entries[key{"srv-1"}].lastUsed = time.Now().Add(-time.Hour)
+	m.entries[key{serverID: "srv-1"}].lastUsed = time.Now().Add(-time.Hour)
 	m.mu.Unlock()
 	m.sweepIdle()
 
@@ -221,7 +221,7 @@ func TestMCPManagerDeadServerSkipsAndRetries(t *testing.T) {
 	}
 	// After the retry backoff the next use redials.
 	m.mu.Lock()
-	m.entries[key{"srv-1"}].lastUsed = time.Now().Add(-time.Hour)
+	m.entries[key{serverID: "srv-1"}].lastUsed = time.Now().Add(-time.Hour)
 	m.mu.Unlock()
 	conn.mu.Lock()
 	conn.fail = nil
@@ -290,7 +290,7 @@ func TestMCPManagerConnectTimeoutBoundsDialing(t *testing.T) {
 var _ ToolSource = (*MCPManager)(nil)
 
 func TestRefString(t *testing.T) {
-	if got := (key{"srv"}).String(); got != "srv" {
+	if got := (key{serverID: "srv"}).String(); got != "srv" {
 		t.Fatalf("key.String() = %q", got)
 	}
 }
@@ -328,7 +328,7 @@ func TestProbeAndManagerDialConstructIdenticalEnv(t *testing.T) {
 		t.Fatalf("manager Tools: %v", err)
 	}
 	m.mu.Lock()
-	cli := m.entries[key{"srv-2"}].conn.client
+	cli := m.entries[key{serverID: "srv-2"}].conn.client
 	m.mu.Unlock()
 
 	// A real tool call works through the constructed env.

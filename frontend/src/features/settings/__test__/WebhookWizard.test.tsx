@@ -257,6 +257,7 @@ describe("WebhookWizard", () => {
     await user.click(await findByTestId("btn-save-webhook"));
 
     expect(mockedClient.webhooks.create).toHaveBeenCalledTimes(1);
+
     const input = mockedClient.webhooks.create.mock
       .calls[0][0] as WebhookEndpointInput;
 
@@ -375,6 +376,7 @@ describe("WebhookWizard", () => {
       name: "GitHub pulls",
       verifiers: [{ ...GITHUB_ROW, secretSet: true, secretHint: "9f8e" }],
     });
+
     const user = makeUser();
     const { findByTestId } = await renderWizard(endpoint);
 
@@ -424,6 +426,7 @@ describe("WebhookWizard", () => {
       id: "w1",
       verifiers: [{ ...GITLAB_ROW, secretSet: true, secretHint: "abcd" }],
     });
+
     const user = makeUser();
     const { findByTestId } = await renderWizard(endpoint);
 

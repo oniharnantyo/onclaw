@@ -15,6 +15,7 @@ import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { renderUI } from "../../../__test__/test-utils";
 import { resetCollapseMap } from "../../collapse";
+import { usePanelStore } from "../../../../panel/store";
 import { useChatStore } from "../../../store";
 import { EditFileTool } from "../FileTools";
 import { ExecuteTool } from "../ExecuteTool";
@@ -35,6 +36,12 @@ vi.mock("../../../../../lib/client", () => ({
         throw new Error("no screenshots in tests");
       }),
     },
+    // The takeover availability store registers its gateway-presence
+    // subscription at import time (add-client-takeover task 4.1) whenever
+    // this suite pulls in the tool registry's takeover card.
+    events: {
+      onClientPresence: vi.fn((): (() => void) => () => undefined),
+    },
   },
 }));
 
@@ -49,10 +56,14 @@ beforeEach(async () => {
   vi.clearAllMocks();
   resetCollapseMap();
 
+  // The panel kit's store outlives a test like the chat store does; the
+  // file-chip/grep-match suites assert tab counts, so clear what earlier
+  // tests opened (add-panel-host D3).
+  usePanelStore.setState({ tabs: [], activeID: null });
+
   await act(async () => {
     useChatStore.setState({
       activeAgentID: "a1",
-      panelTabs: [],
       entries: [],
     });
   });
@@ -409,7 +420,7 @@ describe("path activation (spec: Path in a body opens the preview)", () => {
       fireEvent.click(screen.getByTestId("grep-match"));
     });
 
-    const tabs = useChatStore.getState().panelTabs;
+    const tabs = usePanelStore.getState().tabs;
 
     expect(tabs).toHaveLength(1);
     expect(tabs[0]?.kind).toBe("workspace-file");

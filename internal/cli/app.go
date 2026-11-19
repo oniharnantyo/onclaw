@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"path/filepath"
 	"sync"
 
 	"github.com/oniharnantyo/buddies/internal/agents"
@@ -13,6 +14,7 @@ import (
 	"github.com/oniharnantyo/buddies/internal/agents/tools/documents"
 	"github.com/oniharnantyo/buddies/internal/attachments"
 	"github.com/oniharnantyo/buddies/internal/browseruse"
+	"github.com/oniharnantyo/buddies/internal/capabilities"
 	"github.com/oniharnantyo/buddies/internal/channels/telegram"
 	"github.com/oniharnantyo/buddies/internal/computeruse"
 	"github.com/oniharnantyo/buddies/internal/config"
@@ -22,6 +24,7 @@ import (
 	"github.com/oniharnantyo/buddies/internal/memory"
 	"github.com/oniharnantyo/buddies/internal/notifications"
 	"github.com/oniharnantyo/buddies/internal/promptgen"
+	"github.com/oniharnantyo/buddies/internal/sandbox"
 	"github.com/oniharnantyo/buddies/internal/scheduler"
 	"github.com/oniharnantyo/buddies/internal/services"
 	"github.com/oniharnantyo/buddies/internal/sessions"
@@ -107,6 +110,25 @@ type ServiceSet struct {
 	// tasks 7.1): endpoint CRUD with write-only secrets, deliveries read,
 	// test, listener state and address.
 	Webhooks *services.WebhookService
+	// Devices is the bound device-management service (add-device-pairing
+	// tasks 3.1): the enrolled devices' secret-free listing and the revoke
+	// action behind the settings UI's Devices pane.
+	Devices *services.DevicesService
+	// Servers is the bound gateway-registry service (add-server-switcher
+	// tasks 1.1, design D7): the picker's list/add/remove over the layout's
+	// gateways.json, the pre-save reachability probe, the navigator seam,
+	// and the deep-link pending-connect slot. Desktop-only at the binding
+	// layer — the server host binds nothing here, and Open fails without an
+	// injected navigator — while the registry file itself lives in the
+	// shared layout root on both hosts.
+	Servers *services.ServersService
+	// ClientBridge is the connected-client presence service
+	// (add-client-takeover task 4.1): the server host's heartbeat route
+	// drives Announce, the Browser Use spawn-config provider reads
+	// HasClientTakeover, and transitions emit the client:presence event. The
+	// server host binds and sweeps it; the desktop build keeps the instance
+	// inert — no routes, nothing announces.
+	ClientBridge *services.ClientBridgeService
 }
 
 // AssembleOption customizes assembly. The production entrypoints (the root
@@ -171,11 +193,50 @@ func Assemble(ctx context.Context, emitter services.Emitter, opener services.URL
 		opt(&assembled)
 	}
 
+	// The machine-sandbox availability verdict (add-machine-sandbox task
+	// 4.1, spike.md §1.1): the engine's own pure local checks — never a
+	// download or an engine load — probed once at boot. The capability set
+	// below and the AppInfo service both read this verdict; the Computer Use
+	// lane probes it independently in its own composition seam.
+	machineAvailable := sandbox.ProbeMachineAvailability().Available
+
+	// The streamed-takeover verdict (add-remote-takeover-viewer tasks 4.1 +
+	// 4.2, design D5): the host selects the streamed resolution when it has
+	// NO usable display — the same display-vs-headless decision the sandbox
+	// composition (computer_server.go composeSandboxRegistry) reads from
+	// capabilities.HasDisplay(). A display host keeps the headed relaunch
+	// byte-identical; a display-less host streams the held session to the
+	// takeover card (the browser backend's stream support is compiled into
+	// every build of this binary, so the display probe is the whole
+	// derivation here).
+	takeoverRemote := !capabilities.HasDisplay()
+
+	// The host capability set (add-host-capabilities design D1): derived
+	// once here, read by both agent-toolset gates — the Computer Use lane's
+	// registration below and the Browser Use child's takeover flag (task 4.2).
+	// A toolset the host cannot back is never registered: no prompt fragment,
+	// no placeholder tool. Hosts do not change shape while running.
+	caps := capabilities.Host(machineAvailable, takeoverRemote)
+
+	// The connected-client presence service (add-client-takeover task 4.1):
+	// constructed on both hosts — it is inert without the server host's
+	// routes (nothing announces on the desktop), and the Browser Use spawn
+	// config below reads it at every spawn boundary. Transitions emit the
+	// client:presence event through the host emitter.
+	clientBridge := services.NewClientBridgeService(emitter)
+
 	// The Computer Use lane's composition state (add-computer-use design
-	// D6/D9): the pinned driver's acquisition, the parent-side daemon, and
-	// the settings hooks. Desktop wiring lives in computer_desktop.go; the
-	// server build's seam (computer_server.go) composes nothing.
-	computer := newComputerLane(st, layout, assembled.systemComputerUse)
+	// D6/D9; add-sandbox-seam tasks 3.1 + 4.2): the pinned driver's
+	// acquisition, the parent-side daemon, the settings hooks, and the
+	// sandbox composition. Desktop wiring lives in computer_desktop.go (the
+	// host implementation as the default and only one); the server build's
+	// seam (computer_server.go) joins the per-agent display implementation
+	// where the host can create virtual displays. The lane is gated on the
+	// capability set (add-host-capabilities task 4.1): without the
+	// computer-use capability — no display and no creatable virtual displays
+	// — enabled=false collapses every composition method to a no-op and the
+	// sandbox seam unregisters every agent (no prompt trace, design D5).
+	computer := newComputerLane(st, layout, assembled.systemComputerUse && caps.Has(capabilities.ComputerUse))
 
 	gw := gateway.NewManager()
 
@@ -202,7 +263,7 @@ func Assemble(ctx context.Context, emitter services.Emitter, opener services.URL
 	// re-read at every spawn boundary (design D8).
 	var mcpOpts []mcp.ManagerOption
 	if assembled.systemBrowserUse {
-		mcpOpts = append(mcpOpts, mcp.WithSystemBrowserUse(layout.Browser, browserUseSystemConfig(st)))
+		mcpOpts = append(mcpOpts, mcp.WithSystemBrowserUse(layout.Browser, browserUseSystemConfig(st, caps, clientBridge)))
 	}
 	// The computer-use system server (add-computer-use design D6): supervised
 	// exactly like browser-use, opt-in by registry policy (design D2). Its
@@ -234,8 +295,12 @@ func Assemble(ctx context.Context, emitter services.Emitter, opener services.URL
 	// The scheduler's cron brain (add-scheduler design D1). The construction
 	// cycle resolves late-bound: the runtime's scheduler tool needs this
 	// service, and this adapter needs the runtime, so the adapter's fields
-	// are filled in below — nothing calls it before Assemble returns.
+	// are filled in below — nothing calls it before Assemble returns. The
+	// webhook twin declares here too: the runtime's turn-finished callback
+	// below drains both adapters' busy-queues (adopt-single-thread-per-agent
+	// tasks 2.2/2.3), so both must exist before the runtime is built.
 	runs := &scheduleRuns{}
+	whRuns := &webhookRuns{}
 	sched := scheduler.New(st, runs, gw)
 	// Schedule misses and failed fires report through the Schedules
 	// category (add-desktop-notifications design D2's matrix): the listener
@@ -253,30 +318,66 @@ func Assemble(ctx context.Context, emitter services.Emitter, opener services.URL
 	// notifications candidates below (add-desktop-notifications design D2),
 	// so it is constructed before the runtime that consumes it.
 	sessionSvc := sessions.NewService(st)
-	runtime := agents.NewManager(st,
+	// The runtime's transition, park, and unpark callbacks below read its
+	// app-wide parked set at fire time (adopt-single-thread-per-agent), so
+	// the variable is declared ahead of the option wiring; the options only
+	// install fields, nothing fires before the assignment lands.
+	var runtime agents.Manager
+	runtime = agents.NewManager(st,
 		agents.WithPromptDocs(agents.NewWorkspacePromptDocs(wsMgr)),
 		agents.WithWorkspaces(wsMgr),
 		agents.WithSkills(layout.Skills),
 		agents.WithAttachments(layout.Attachments),
 		agents.WithKnowledge(layout.Knowledge),
 		agents.WithMCPManager(mcpMgr),
+		// The computer-use toolset registration consults the agent's sandbox
+		// resolution instead of the build tag (add-sandbox-seam design D5):
+		// registered only when a supported implementation can back the
+		// agent's resolution, the screen-level surface only on display
+		// sandboxes (design D6), and the sandbox display env rides the
+		// agent's processes (task 2.3). The lane-off posture unregisters
+		// everyone — no prompt trace.
+		agents.WithComputerSandbox(computer),
+		// The browser-use calls' machine-backed execution site
+		// (add-machine-sandbox task 2.4): machine-backed agents' browser
+		// calls stamp the guest CDP endpoint from the same registry the
+		// computer-use gate consults, so both tool families read one
+		// resolution per agent; every other agent's browser calls stay on
+		// the local paths byte-identical.
+		agents.WithBrowserSandbox(computer),
 		agents.WithHooks(hooksDispatcher),
 		agents.WithScheduler(sched),
 		agents.WithGroupTurns(ref),
 		// Turn transitions announce app-wide (add-grouped-session-rail
 		// design D2): the runtime core is where UI dispatch, scheduler fire,
-		// and gateway trigger converge.
+		// and gateway trigger converge. The payload carries the parked set
+		// recomputed at emit time (adopt-single-thread-per-agent) so one
+		// channel feeds the roster's working and waiting states alike.
 		agents.WithTurnTransition(func(sessionID string, busy bool) {
-			emitter.Emit(services.EventTurnsChanged, services.TurnsChangedEvent{SessionID: sessionID, Busy: busy})
+			emitter.Emit(services.EventTurnsChanged, services.TurnsChangedEvent{SessionID: sessionID, Busy: busy, Parked: runtime.ParkedSessions(ctx)})
 		}),
 		// Turn terminals and attention parks report to the notifications
 		// engine (add-desktop-notifications design D2): the callbacks are
-		// best-effort — a candidate build never breaks the turn path.
+		// best-effort — a candidate build never breaks the turn path. The
+		// terminal also drains the trigger adapters' busy-queues (tasks
+		// 2.2/2.3): a fire queued behind this very turn submits here.
 		agents.WithTurnFinished(func(sessionID string, origin hooks.Origin, outcome agents.TurnOutcome, turnID string) {
 			enqueueTurnFinished(notifEngine, sessionSvc, sessionID, origin, outcome, turnID)
+			runs.turnFinished(sessionID)
+			whRuns.turnFinished(sessionID)
 		}),
 		agents.WithSessionParked(func(sessionID string, kind agents.ParkKind, interruptID, detail string) {
 			enqueueSessionParked(notifEngine, sessionSvc, sessionID, kind, interruptID, detail)
+			// The park fires no transition, so the app-wide turn feed
+			// announces it here (adopt-single-thread-per-agent): the parked
+			// set is recomputed at emit time, after the record took it.
+			emitter.Emit(services.EventTurnsChanged, services.TurnsChangedEvent{SessionID: sessionID, Busy: true, Parked: runtime.ParkedSessions(ctx)})
+		}),
+		agents.WithSessionUnparked(func(sessionID string) {
+			// A live approval resolution is the parked set's other flip —
+			// the turn stays in flight, so no transition announces it: this
+			// emit carries the recomputed set, already without the session.
+			emitter.Emit(services.EventTurnsChanged, services.TurnsChangedEvent{SessionID: sessionID, Busy: true, Parked: runtime.ParkedSessions(ctx)})
 		}))
 	runs.runtime, runs.sessions, runs.notifEngine = runtime, sessionSvc, notifEngine
 	// The minute-aligned tick loop starts on the gateway's first Running
@@ -306,7 +407,20 @@ func Assemble(ctx context.Context, emitter services.Emitter, opener services.URL
 		}
 	}()
 
-	agentsSvc := services.NewAgentsService(st, promptGen, wsMgr, knowStore, layout.Skills, groupSvc)
+	// The sandbox-release hook rides the same constructor (add-sandbox-seam
+	// spec sandbox "Agent deletion tears down its display"): a deleted
+	// agent's sandbox instance — its per-agent driver daemon, its display,
+	// its runtime dir — is torn down through the lane's registry Release on
+	// both builds (the host implementation's Release is a no-op, so the
+	// desktop's shared daemon never moves). Best-effort on the service side:
+	// a teardown failure is logged and never fails the delete. The
+	// machine-deletion binding rides along (add-machine-sandbox task 2.3,
+	// spec machine-sandbox "Machine lifecycle bounds"): the delete dialog's
+	// confirmed machine option destroys the agent's machine and its disk
+	// through the lane's machine handle BEFORE the agent delete — the
+	// confirmed path surfaces its failure, the default delete keeps the disk.
+	agentsSvc := services.NewAgentsService(st, promptGen, wsMgr, knowStore, layout.Skills,
+		computer.releaseSandbox, computer.deleteMachine, groupSvc)
 	// Sweep crash-orphaned prompt generations before services accept calls
 	// (design D4): rows still in generating are moved to failed with the
 	// canonical interrupted reason. Cosmetic to startup — a sweep failure
@@ -464,7 +578,6 @@ func Assemble(ctx context.Context, emitter services.Emitter, opener services.URL
 	// Construction is wiring only — nothing binds until Attach below
 	// observes the gateway running, and both hosts start the gateway after
 	// Assemble.
-	whRuns := &webhookRuns{}
 	whRuns.runtime, whRuns.sessions, whRuns.notifEngine = runtime, sessionSvc, notifEngine
 	whsvc := webhooks.NewService(st, whRuns, groupSender{groups: groupSvc, msgs: st.Groups()})
 	// The listener address rides the gateway settings row (design D7);
@@ -493,7 +606,13 @@ func Assemble(ctx context.Context, emitter services.Emitter, opener services.URL
 		tg:        tg,
 		webhooks:  whsvc,
 		Services: ServiceSet{
-			AppInfo: services.NewAppInfo(),
+			// The machine verdict rides the boot-time probe above
+			// (add-machine-sandbox task 4.1): the service advertises
+			// machine-sandbox exactly when the engine's checks passed. The
+			// streaming verdict rides the display derivation above
+			// (add-remote-takeover-viewer task 4.2): takeover-remote is
+			// advertised exactly when the host has no usable display.
+			AppInfo: services.NewAppInfo(machineAvailable, takeoverRemote),
 			Agents:  agentsSvc,
 			Chat: services.NewChatService(runtime, sessionSvc, emitter, st, attStore, wsMgr,
 				// The generated-document Save As export opens the host's
@@ -518,6 +637,19 @@ func Assemble(ctx context.Context, emitter services.Emitter, opener services.URL
 			// the Channels pane's Webhooks section reads and writes through
 			// it on both hosts.
 			Webhooks: webhooksSvc,
+			// The device-management service (add-device-pairing tasks 3.1):
+			// the settings UI's Devices pane lists enrolled devices and
+			// revokes them on both hosts.
+			Devices: services.NewDevicesService(st.Devices()),
+			// The gateway-registry service (add-server-switcher tasks 1.1,
+			// design D7.1): the registry lives in Go because the webview can
+			// show a remote origin, whose bundle then reaches only that
+			// origin's bindings, so a localStorage registry would be
+			// unreadable exactly when the picker is needed. The file sits in
+			// the layout root beside the database; Local is synthesized at
+			// read time and never stored.
+			Servers:      services.NewServersService(filepath.Join(layout.Root, "gateways.json")),
+			ClientBridge: clientBridge,
 		},
 		NotificationsEngine: notifEngine,
 	}, nil
@@ -529,8 +661,20 @@ func Assemble(ctx context.Context, emitter services.Emitter, opener services.URL
 // pane writes — decoded through the server package's single decode site. A
 // missing row decodes to the defaults; the provider is called fresh at every
 // spawn boundary and supervision tick, so a settings save applies at the
-// next idle-boundary respawn without any push notification.
-func browserUseSystemConfig(st store.Store) func(ctx context.Context) (mcp.SystemServerConfig, error) {
+// next idle-boundary respawn without any push notification. The takeover
+// flags do not come from the stored document — they are resolved live: the
+// host capability decision (add-host-capabilities task 4.2) rides the caps
+// set captured at assembly, and the client resolution (add-client-takeover)
+// rides the presence service — an announced capable client also enables the
+// base takeover tools, so a headless gateway with a connected shell offers
+// the client path alone. The streamed resolution (add-remote-takeover-viewer
+// tasks 4.1/4.2, design D5) is the display-less leg of the two-gate rule: a
+// host advertising takeover-remote streams the held session, so the takeover
+// toolset registers on the streamed capability alone — the streamed begin
+// exists behind the filled selection seam (display-less begins stream instead
+// of falling through to relaunchHeaded), which is what makes the registration
+// flip safe.
+func browserUseSystemConfig(st store.Store, caps capabilities.Set, presence *services.ClientBridgeService) func(ctx context.Context) (mcp.SystemServerConfig, error) {
 	return func(ctx context.Context) (mcp.SystemServerConfig, error) {
 		raw, _, err := st.ToolSettings().Get(ctx, services.BrowserSettingsKey)
 		if err != nil {
@@ -540,12 +684,17 @@ func browserUseSystemConfig(st store.Store) func(ctx context.Context) (mcp.Syste
 		if err != nil {
 			return mcp.SystemServerConfig{}, err
 		}
+		viaClient := presence.HasClientTakeover()
+		streamSelected := caps.Has(capabilities.TakeoverRemote)
 		return mcp.SystemServerConfig{
 			DefaultProfile:       cfg.DefaultProfile,
 			Headless:             cfg.Headless,
 			IdleTimeoutSeconds:   cfg.IdleTimeoutSeconds,
 			ActionTimeoutSeconds: cfg.ActionTimeoutSeconds,
 			AllowPrivate:         cfg.AllowPrivate,
+			TakeoverAvailable:    caps.Has(capabilities.Takeover) || streamSelected || viaClient,
+			TakeoverViaClient:    viaClient,
+			StreamSelected:       streamSelected,
 		}, nil
 	}
 }

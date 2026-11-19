@@ -181,8 +181,8 @@ func (s *systemSupervisor) reapExits() {
 			if s.haveChild {
 				s.haveChild = false
 				s.gen++ // retire: later watchers of the dead generation are ignored
-				old = s.m.entries[key{s.spec.ID}]
-				s.m.entries[key{s.spec.ID}] = e
+				old = s.m.entries[key{serverID: s.spec.ID}]
+				s.m.entries[key{serverID: s.spec.ID}] = e
 			}
 			if failures >= SystemSpawnMaxFailures {
 				capped = true
@@ -196,7 +196,7 @@ func (s *systemSupervisor) reapExits() {
 			if old != nil {
 				// The child is already dead; the close just releases the
 				// client under the usual watchdog.
-				closeClient(key{s.spec.ID}, old)
+				closeClient(key{serverID: s.spec.ID}, old)
 			}
 			if capped {
 				slog.Warn("system server exits exceeded the supervision cap; respawning stopped",
@@ -246,14 +246,14 @@ func (s *systemSupervisor) checkConfig() {
 	// fresh spawn with the new snapshot.
 	s.haveChild = false
 	s.gen++
-	old := s.m.entries[key{s.spec.ID}]
-	delete(s.m.entries, key{s.spec.ID})
+	old := s.m.entries[key{serverID: s.spec.ID}]
+	delete(s.m.entries, key{serverID: s.spec.ID})
 	s.failCount = 0 // a deliberate restart is not a failure
 	s.backoff = SystemSpawnBackoffBase
 	s.nextAt = s.now()
 	s.m.mu.Unlock()
 	if old != nil {
-		closeClient(key{s.spec.ID}, old)
+		closeClient(key{serverID: s.spec.ID}, old)
 	}
 	slog.Info("system config changed; restarting at idle boundary",
 		"server", s.spec.ID)
@@ -314,7 +314,7 @@ func (s *systemSupervisor) spawnAttempt() {
 	s.spawnedCfg = cfg
 	s.failCount = 0 // a successful probe resets the count (spec browser-use "Supervision")
 	s.backoff = SystemSpawnBackoffBase
-	s.m.entries[key{s.spec.ID}] = &cacheEntry{
+	s.m.entries[key{serverID: s.spec.ID}] = &cacheEntry{
 		conn:      conn,
 		status:    StatusConnected,
 		toolCount: len(conn.tools),
@@ -339,7 +339,7 @@ func (s *systemSupervisor) hold(hold error) {
 		s.m.mu.Unlock()
 		return
 	}
-	s.m.entries[key{s.spec.ID}] = &cacheEntry{
+	s.m.entries[key{serverID: s.spec.ID}] = &cacheEntry{
 		err:       holdEntryErr(s.spec.ID, hold),
 		status:    StatusHeld,
 		statusErr: holdErrText(hold),
@@ -371,7 +371,7 @@ func (s *systemSupervisor) fail(err error) {
 	} else {
 		s.scheduleNextLocked()
 	}
-	s.m.entries[key{s.spec.ID}] = e
+	s.m.entries[key{serverID: s.spec.ID}] = e
 }
 
 // scheduleNextLocked sets the next spawn attempt time at the grown backoff:
@@ -406,13 +406,13 @@ func (s *systemSupervisor) restart() {
 	if s.haveChild {
 		s.haveChild = false
 		s.gen++ // retire: the deliberate close's exit event is ignored
-		old = s.m.entries[key{s.spec.ID}]
+		old = s.m.entries[key{serverID: s.spec.ID}]
 	}
-	delete(s.m.entries, key{s.spec.ID})
+	delete(s.m.entries, key{serverID: s.spec.ID})
 	s.nextAt = s.now()
 	s.m.mu.Unlock()
 	if old != nil {
-		closeClient(key{s.spec.ID}, old)
+		closeClient(key{serverID: s.spec.ID}, old)
 	}
 }
 

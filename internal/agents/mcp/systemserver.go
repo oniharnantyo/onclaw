@@ -59,6 +59,27 @@ type SystemServerConfig struct {
 	ActionTimeoutSeconds int
 	// AllowPrivate permits navigation to loopback/private network targets.
 	AllowPrivate bool
+	// TakeoverAvailable says whether the child may register the takeover
+	// tools (add-host-capabilities task 4.2, spec "Agent toolset gating
+	// rule"): resolved from the host capability set at every spawn boundary
+	// by the config provider — the child cannot consult the parent's
+	// derivation itself, so the decision rides the spawn flags.
+	TakeoverAvailable bool
+	// TakeoverViaClient says whether the child may resolve takeovers through
+	// the connected client (add-client-takeover): the client mode of
+	// __begin_takeover plus the __client_takeover_deliver jar channel.
+	// Resolved from the client presence at every spawn boundary, like
+	// TakeoverAvailable.
+	TakeoverViaClient bool
+	// StreamSelected says whether a begin selects the streamed takeover
+	// (add-remote-takeover-viewer, design D5): a display-less host advertising
+	// takeover-remote streams the held session instead of relaunching it
+	// headed, and the child serves the takeover-stream relay socket the host's
+	// lane adapter dials. Resolved from the host capability set at every spawn
+	// boundary, like TakeoverAvailable. Implies the takeover tools register
+	// (the streamed leg of the two-gate rule), so the provider sets
+	// TakeoverAvailable alongside it.
+	StreamSelected bool
 }
 
 // ServerState is one server's live connection view: the status vocabulary of
@@ -293,7 +314,7 @@ func (m *MCPManager) SystemServerState(id string) (ServerState, bool) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	e, ok := m.entries[key{id}]
+	e, ok := m.entries[key{serverID: id}]
 	if !ok {
 		return ServerState{Status: StatusUnknown, Capped: s.capped}, true
 	}
@@ -338,10 +359,12 @@ func (m *MCPManager) supervised(serverID string) bool {
 //
 //	<own binary> browser-mcp --browser-dir <path> --default-profile <name>
 //	    --headless <bool> --idle-timeout <secs> --action-timeout <secs>
-//	    --allow-private <bool>
+//	    --allow-private <bool> --takeover <bool>
+//	    --takeover-via-client <bool> --takeover-stream <bool>
 //
 // Every flag is always passed, including boolean values in explicit
-// space-separated form. The private-network env passthrough
+// space-separated form; new flags append at the end so existing positions
+// stay stable. The private-network env passthrough
 // (BUDDIES_BROWSER_ALLOW_PRIVATE) rides the child-env baseline, not argv.
 func systemBrowserUseRef(exe, browserDir string, cfg SystemServerConfig) Ref {
 	return Ref{
@@ -354,10 +377,20 @@ func systemBrowserUseRef(exe, browserDir string, cfg SystemServerConfig) Ref {
 				SystemServerSubcommand,
 				"--browser-dir", browserDir,
 				"--default-profile", cfg.DefaultProfile,
-				"--headless", strconv.FormatBool(cfg.Headless),
+				// Bool flags ride the attached "--flag=value" form: urfave/cli
+				// bools never consume a following token, so the separate
+				// "--takeover false" shape parses as "--takeover" (true) with
+				// a stray "false" positional — the child would register the
+				// takeover surface (and the client jar channel) no matter what
+				// the host capability set and the connected client's presence
+				// resolved (add-client-takeover task 5.3 live smoke, leg C).
+				"--headless=" + strconv.FormatBool(cfg.Headless),
 				"--idle-timeout", strconv.Itoa(cfg.IdleTimeoutSeconds),
 				"--action-timeout", strconv.Itoa(cfg.ActionTimeoutSeconds),
-				"--allow-private", strconv.FormatBool(cfg.AllowPrivate),
+				"--allow-private=" + strconv.FormatBool(cfg.AllowPrivate),
+				"--takeover=" + strconv.FormatBool(cfg.TakeoverAvailable),
+				"--takeover-via-client=" + strconv.FormatBool(cfg.TakeoverViaClient),
+				"--takeover-stream=" + strconv.FormatBool(cfg.StreamSelected),
 			},
 		},
 	}

@@ -13,6 +13,7 @@ import (
 	"github.com/cloudwego/eino/components/tool"
 
 	"github.com/oniharnantyo/buddies/internal/agents/mcp"
+	"github.com/oniharnantyo/buddies/internal/browseruse"
 	"github.com/oniharnantyo/buddies/internal/sessions"
 )
 
@@ -48,6 +49,13 @@ type attentionScope struct {
 	// own profile.
 	profileDir  string
 	profileName string
+	// cdp is the agent's lazy machine-backed CDP binding
+	// (add-machine-sandbox task 2.4): invoked when a prepare-class channel
+	// call fires, ok=true stamping MetaCDPURL so the child reaches the
+	// machine's own Chromium. The lazy shape keeps the boot cost inside the
+	// tool call that needs it — never at turn assembly. nil or ok=false
+	// leaves the binding meta exactly as before.
+	cdp func(context.Context) (string, bool)
 }
 
 // The child-side contract (design D2/D7 — the browser-use engine's reserved
@@ -60,7 +68,16 @@ const (
 	childRequestTakeover  = "__request_takeover"
 	childBeginTakeover    = "__begin_takeover"
 	childResolveAttention = "__resolve_attention"
+	// childClientTakeoverDeliver carries the connected client's harvested jar
+	// to the child (add-client-takeover): the child closes the held session
+	// and writes the fresh jar into the profile.
+	childClientTakeoverDeliver = "__client_takeover_deliver"
 )
+
+// takeoverResolutionClient is the __begin_takeover mode that resolves the
+// takeover through the connected client (add-client-takeover). The empty mode
+// stays the child's host relaunch — the pre-client wire shape.
+const takeoverResolutionClient = "client"
 
 // attentionReasonPhrases maps the fixed reason-code vocabulary of the child's
 // __request_secret / __request_takeover / __deliver_secret failures to short
@@ -96,6 +113,11 @@ const attentionReasonFallback = "the sign-in form could not be prepared"
 // ride the turn's context alone: the BeginTakeover handshake has to answer
 // the user's card even when the wedged child never answers the tool call.
 const childCallTimeout = 30 * time.Second
+
+// deliverChildCallTimeout bounds the client jar delivery (add-client-takeover):
+// the child closes the held browser before writing the jar, and the jar
+// itself is a large stdio payload — a wider budget than the begin ack's.
+const deliverChildCallTimeout = 60 * time.Second
 
 // unavailableAuthText renders the fixed model-facing tool text for an
 // unavailable secure-authentication path (design D2): takeover is named as
@@ -139,10 +161,20 @@ type pendingInput struct {
 	profileDir  string
 	profileName string
 
+	// ref is the MCP server the attention prepare call resolved through, set
+	// at install time: the client jar delivery (add-client-takeover) arrives
+	// outside the parked turn, so it needs the same channel address the
+	// begin call used.
+	ref mcp.Ref
+
 	// beginRequested reports whether BeginTakeover already fired for this
 	// entry — the active card must not flip twice. Guarded by the manager's
 	// mutex.
 	beginRequested bool
+	// deliverRequested reports whether the client jar delivery already fired
+	// (add-client-takeover): a failed delivery releases the claim so the
+	// person can retry. Guarded by the manager's mutex.
+	deliverRequested bool
 
 	// mu guards the delivery payload below.
 	mu           sync.Mutex
@@ -152,8 +184,19 @@ type pendingInput struct {
 	savedLoginID string
 
 	resolved    chan inputResolution // buffered 1: exactly one resolve lands
-	begin       chan struct{}        // buffered 1: BeginTakeover's signal
-	beginResult chan error           // buffered 1: the child ack's outcome
+	begin       chan string          // buffered 1: the begin signal, carrying the resolution mode ("" = host)
+	beginResult chan beginOutcome    // buffered 1: the child ack's outcome and stream session id
+}
+
+// beginOutcome is the begin handshake's answer the parked takeover call sends
+// back to BeginTakeover: the child call's error (nil = the takeover began)
+// and, when the resolution streamed (add-remote-takeover-viewer), the stream
+// session id the child's begin result carried — the id the WS lane opens
+// with. The headed and client begin results omit the field (the child's
+// omitempty), so it stays empty on those paths.
+type beginOutcome struct {
+	err             error
+	streamSessionID string
 }
 
 // inputResolution is what unblocks a parked attention tool call.
@@ -217,9 +260,10 @@ func (m *manager) installPendingInput(at attentionScope, kind attentionInstall) 
 		turnID:      at.turnID,
 		profileDir:  at.profileDir,
 		profileName: at.profileName,
+		ref:         kind.ref,
 		resolved:    make(chan inputResolution, 1),
-		begin:       make(chan struct{}, 1),
-		beginResult: make(chan error, 1),
+		begin:       make(chan string, 1),
+		beginResult: make(chan beginOutcome, 1),
 	}
 	m.mu.Lock()
 	m.pendingInputs[entry.interruptID] = entry
@@ -259,12 +303,15 @@ func (m *manager) installPendingInput(at attentionScope, kind attentionInstall) 
 type attentionInstall struct {
 	attention string
 	requestID string
-	prompt    string
-	method    string
-	digits    int
-	origin    string
-	username  string
-	loginID   string
+	// ref is the MCP server the prepare call resolved through — the channel
+	// address the resolution-path calls (begin, client jar delivery) reuse.
+	ref      mcp.Ref
+	prompt   string
+	method   string
+	digits   int
+	origin   string
+	username string
+	loginID  string
 	// identifier marks that the card also collects a username-or-email
 	// (the request declared an identifierTarget); the typed identifier
 	// itself rides the delivery, never the event.
@@ -356,55 +403,85 @@ func (m *manager) ResolveInput(ctx context.Context, sessionID, interruptID, text
 	return nil
 }
 
+// BeginTakeoverResult is the begin handshake's outcome (design D8,
+// add-remote-takeover-viewer): the takeover began and, when the resolution
+// streamed, the stream session id the takeover card's canvas mode and the WS
+// lane ride. StreamSessionID is empty on the headed and client paths — their
+// child begin results omit the field (the child's omitempty).
+type BeginTakeoverResult struct {
+	StreamSessionID string
+}
+
 // BeginTakeover approves the session's pending browser takeover request
 // (design D8): it signals the parked tool call to hand the profile's browser
-// over on the child (headed relaunch) and returns once the child acked — the
-// card flips active exactly when this returns nil. A failed ack releases the
-// begin claim so the user can retry.
-func (m *manager) BeginTakeover(ctx context.Context, sessionID, interruptID string) error {
+// over on the child (headed relaunch, or the streamed takeover when the host
+// advertises takeover-remote — the result then carries the stream session id)
+// and returns once the child acked — the card flips active exactly when this
+// returns nil. A failed ack releases the begin claim so the user can retry.
+func (m *manager) BeginTakeover(ctx context.Context, sessionID, interruptID string) (BeginTakeoverResult, error) {
+	return m.beginTakeover(ctx, sessionID, interruptID, "")
+}
+
+// BeginTakeoverViaClient approves the session's pending browser takeover
+// request through the connected client (add-client-takeover): the parked tool
+// call holds the session without the headed relaunch, the client completes
+// the sign-in on its own machine, and the harvested jar returns through
+// DeliverClientTakeoverJar. Same handshake and claim semantics as
+// BeginTakeover; the client resolution never streams, so the result carries
+// no stream session id.
+func (m *manager) BeginTakeoverViaClient(ctx context.Context, sessionID, interruptID string) error {
+	_, err := m.beginTakeover(ctx, sessionID, interruptID, takeoverResolutionClient)
+	return err
+}
+
+// beginTakeover is the shared begin handshake; mode rides the parked call's
+// begin channel into the child invocation (empty = the host relaunch). It
+// returns the child begin result's stream session id when the resolution
+// streamed (add-remote-takeover-viewer).
+func (m *manager) beginTakeover(ctx context.Context, sessionID, interruptID, mode string) (BeginTakeoverResult, error) {
 	events, err := m.sessions.Events(ctx, sessionID)
 	if err != nil {
-		return fmt.Errorf("begin takeover: %w", err)
+		return BeginTakeoverResult{}, fmt.Errorf("begin takeover: %w", err)
 	}
 	pend := pendingInputFromEvents(events)
 	if pend == nil || pend.interruptID != interruptID {
-		return fmt.Errorf("begin takeover: %w: %s", ErrInputNotPending, interruptID)
+		return BeginTakeoverResult{}, fmt.Errorf("begin takeover: %w: %s", ErrInputNotPending, interruptID)
 	}
 	if pend.attention != sessions.AttentionTakeover {
-		return fmt.Errorf("begin takeover: %w: %s is not a takeover request", ErrInputNotPending, interruptID)
+		return BeginTakeoverResult{}, fmt.Errorf("begin takeover: %w: %s is not a takeover request", ErrInputNotPending, interruptID)
 	}
 
 	m.mu.Lock()
 	entry := m.pendingInputs[interruptID]
 	if entry == nil {
 		m.mu.Unlock()
-		return fmt.Errorf("begin takeover: %w: %s (no live request)", ErrInputNotPending, interruptID)
+		return BeginTakeoverResult{}, fmt.Errorf("begin takeover: %w: %s (no live request)", ErrInputNotPending, interruptID)
 	}
 	if entry.beginRequested {
 		m.mu.Unlock()
-		return fmt.Errorf("begin takeover: %w: %s (already begun)", ErrInputNotPending, interruptID)
+		return BeginTakeoverResult{}, fmt.Errorf("begin takeover: %w: %s (already begun)", ErrInputNotPending, interruptID)
 	}
 	entry.beginRequested = true
 	m.mu.Unlock()
 
 	select {
-	case entry.begin <- struct{}{}:
+	case entry.begin <- mode:
 	default:
-		return fmt.Errorf("begin takeover: %w: %s (already begun)", ErrInputNotPending, interruptID)
+		return BeginTakeoverResult{}, fmt.Errorf("begin takeover: %w: %s (already begun)", ErrInputNotPending, interruptID)
 	}
 	select {
-	case err := <-entry.beginResult:
-		if err != nil {
+	case out := <-entry.beginResult:
+		if out.err != nil {
 			// The handover did not happen; the card stays pending. Release
 			// the begin claim so the user can retry.
 			m.mu.Lock()
 			entry.beginRequested = false
 			m.mu.Unlock()
-			return fmt.Errorf("begin takeover: %w", err)
+			return BeginTakeoverResult{}, fmt.Errorf("begin takeover: %w", out.err)
 		}
-		return nil
+		return BeginTakeoverResult{StreamSessionID: out.streamSessionID}, nil
 	case <-ctx.Done():
-		return fmt.Errorf("begin takeover: %w", ctx.Err())
+		return BeginTakeoverResult{}, fmt.Errorf("begin takeover: %w", ctx.Err())
 	}
 }
 
@@ -472,6 +549,65 @@ func (m *manager) ResolveAttention(ctx context.Context, sessionID, interruptID, 
 	return nil
 }
 
+// DeliverClientTakeoverJar hands the connected client's harvested cookie jar
+// to the parked takeover request (add-client-takeover): the child closes the
+// held session and writes the fresh jar into the profile, and on success the
+// takeover resolves completed — the card receipt and turn resume land exactly
+// like a person's Done. interruptID is the card's interrupt id — the only
+// request identity the KindInputRequired event carries, and the one the
+// shell's bridge message holds; the child call itself still addresses the
+// entry's child requestID. A refused or unreachable child surfaces the error
+// and leaves the takeover pending, so the person can retry the delivery or
+// cancel the card.
+func (m *manager) DeliverClientTakeoverJar(ctx context.Context, interruptID string, jar browseruse.CookieJarFile) error {
+	m.mu.Lock()
+	entry := m.pendingInputs[interruptID]
+	if entry == nil || entry.attention != sessions.AttentionTakeover {
+		m.mu.Unlock()
+		return fmt.Errorf("deliver client takeover: %w: %s", ErrInputNotPending, interruptID)
+	}
+	if entry.deliverRequested {
+		m.mu.Unlock()
+		return fmt.Errorf("deliver client takeover: %w: %s (already delivered)", ErrInputNotPending, interruptID)
+	}
+	entry.deliverRequested = true
+	sessionID, childRequestID := entry.sessionID, entry.requestID
+	channelRef, profileDir, profileName := entry.ref, entry.profileDir, entry.profileName
+	m.mu.Unlock()
+
+	args, err := json.Marshal(struct {
+		RequestID string                   `json:"requestID"`
+		Jar       browseruse.CookieJarFile `json:"jar"`
+	}{RequestID: childRequestID, Jar: jar})
+	if err != nil {
+		m.releaseDeliverClaim(entry)
+		return fmt.Errorf("deliver client takeover: %w", err)
+	}
+
+	dctx, cancel := context.WithTimeout(ctx, deliverChildCallTimeout)
+	out, err := m.invokeChildTool(dctx, channelRef, childClientTakeoverDeliver,
+		string(args), profileMeta(profileDir, profileName))
+	cancel()
+	if err != nil {
+		m.releaseDeliverClaim(entry)
+		return fmt.Errorf("deliver client takeover: %w", err)
+	}
+	var receipt childReceiptResponse
+	if jerr := json.Unmarshal([]byte(out), &receipt); jerr != nil || receipt.Status != "delivered" {
+		m.releaseDeliverClaim(entry)
+		return fmt.Errorf("deliver client takeover: the browser engine refused the jar")
+	}
+	return m.ResolveAttention(ctx, sessionID, interruptID, sessions.InputCompleted)
+}
+
+// releaseDeliverClaim lets a failed delivery retry: the takeover stays
+// pending, so the next jar POST (or the card's cancel) must be accepted.
+func (m *manager) releaseDeliverClaim(entry *pendingInput) {
+	m.mu.Lock()
+	entry.deliverRequested = false
+	m.mu.Unlock()
+}
+
 // profileMeta builds the reserved-channel call's binding meta
 // (add-per-agent-browser-profiles design D4): the agent's profile directory
 // and display name under MetaProfileDir/MetaProfileName. nil when the agent
@@ -485,6 +621,31 @@ func profileMeta(profileDir, profileName string) map[string]any {
 	if profileDir != "" {
 		meta[MetaProfileDir] = profileDir
 	}
+	if profileName != "" {
+		meta[MetaProfileName] = profileName
+	}
+	return meta
+}
+
+// channelBindingMeta builds the prepare-class channel call's binding meta
+// with the machine-backed CDP binding layered in (add-machine-sandbox task
+// 2.4): the CDP binding resolves lazily — a machine-backed agent's first
+// secret or takeover request may boot its machine — and wins over the
+// profile-dir binding, the guest profile inside the machine disk being the
+// state store (the parent stamps the state it means). ok=false leaves the
+// binding meta exactly as before. The delivery-class calls stay on
+// profileMeta: the child rebuilds the machine session from the key the
+// prepare call parked, and __resolve_attention addresses by request id
+// alone.
+func channelBindingMeta(ctx context.Context, profileDir, profileName string, cdp func(context.Context) (string, bool)) map[string]any {
+	if cdp == nil {
+		return profileMeta(profileDir, profileName)
+	}
+	url, ok := cdp(ctx)
+	if !ok || url == "" {
+		return profileMeta(profileDir, profileName)
+	}
+	meta := map[string]any{MetaCDPURL: url}
 	if profileName != "" {
 		meta[MetaProfileName] = profileName
 	}
@@ -611,6 +772,17 @@ type childReadyResponse struct {
 	Username   string `json:"username"`
 }
 
+// childBeginResponse is the child's __begin_takeover answer (design D8): the
+// active ack of the parked takeover. StreamSessionID is the streamed
+// resolution's lane session id (add-remote-takeover-viewer); the headed and
+// client results omit the field, leaving it empty.
+type childBeginResponse struct {
+	Status          string `json:"status"`
+	ReasonCode      string `json:"reasonCode"`
+	Resolution      string `json:"resolution"`
+	StreamSessionID string `json:"streamSessionID"`
+}
+
 // childReceiptResponse is the answer of the child's __deliver_secret.
 type childReceiptResponse struct {
 	Status     string `json:"status"`
@@ -650,7 +822,7 @@ func (m *manager) serveSubmitSecret(ref mcp.Ref, at attentionScope) func(context
 		_ = json.Unmarshal([]byte(args), &modelArgs)
 
 		out, err := m.invokeChildTool(ctx, ref, childRequestSecret, args,
-			profileMeta(at.profileDir, at.profileName))
+			channelBindingMeta(ctx, at.profileDir, at.profileName, at.cdp))
 		if err != nil {
 			// The child is unreachable: the fixed unavailable text, never the
 			// transport error (design D1 — fixed reason phrases only).
@@ -683,6 +855,7 @@ func (m *manager) serveSubmitSecret(ref mcp.Ref, at attentionScope) func(context
 		entry, err := m.installPendingInput(at, attentionInstall{
 			attention:  sessions.AttentionSecret,
 			requestID:  ready.RequestID,
+			ref:        ref,
 			prompt:     prompt,
 			method:     method,
 			digits:     digits,
@@ -791,7 +964,7 @@ func (m *manager) releaseChildAttention(ctx context.Context, ref mcp.Ref, entry 
 func (m *manager) serveTakeover(ref mcp.Ref, at attentionScope) func(context.Context, string) (string, error) {
 	return func(ctx context.Context, args string) (string, error) {
 		out, err := m.invokeChildTool(ctx, ref, childRequestTakeover, args,
-			profileMeta(at.profileDir, at.profileName))
+			channelBindingMeta(ctx, at.profileDir, at.profileName, at.cdp))
 		if err != nil {
 			return unavailableAuthText(""), nil
 		}
@@ -820,6 +993,7 @@ func (m *manager) serveTakeover(ref mcp.Ref, at attentionScope) func(context.Con
 		entry, err := m.installPendingInput(at, attentionInstall{
 			attention: sessions.AttentionTakeover,
 			requestID: ready.RequestID,
+			ref:       ref,
 			prompt:    prompt,
 			origin:    ready.Origin,
 		})
@@ -838,14 +1012,31 @@ func (m *manager) serveTakeover(ref mcp.Ref, at attentionScope) func(context.Con
 				default:
 					return m.cancelAttention(ctx, ref, entry), nil
 				}
-			case <-entry.begin:
+			case mode := <-entry.begin:
+				beginPairs := []string{"requestID", entry.requestID}
+				if mode == takeoverResolutionClient {
+					// The client resolution (add-client-takeover): the child
+					// holds without the headed relaunch. The empty/host mode
+					// keeps the pre-client wire shape byte-identical.
+					beginPairs = append(beginPairs, "mode", mode)
+				}
 				bctx, cancel := context.WithTimeout(ctx, childCallTimeout)
-				_, berr := m.invokeChildTool(bctx, ref, childBeginTakeover,
-					childRequestArgs("requestID", entry.requestID),
+				out, berr := m.invokeChildTool(bctx, ref, childBeginTakeover,
+					childRequestArgs(beginPairs...),
 					profileMeta(entry.profileDir, entry.profileName))
 				cancel()
+				// The streamed resolution (add-remote-takeover-viewer): the
+				// child's begin result carries the stream session id the WS
+				// lane opens with. The parse is best-effort — a begin failure
+				// keeps the error semantics exactly as before, and the headed
+				// and client results omit the field (the child's omitempty),
+				// leaving it empty.
+				var begun childBeginResponse
+				if berr == nil {
+					_ = json.Unmarshal([]byte(out), &begun)
+				}
 				select {
-				case entry.beginResult <- berr:
+				case entry.beginResult <- beginOutcome{err: berr, streamSessionID: begun.StreamSessionID}:
 				default:
 				}
 				if berr != nil {

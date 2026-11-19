@@ -66,6 +66,9 @@ vi.mock("../../../lib/client", () => {
     events: {
       onSchedulesChanged: vi.fn(() => (): void => undefined),
       onTurnsChanged: vi.fn(() => (): void => undefined),
+      // The takeover availability store registers its gateway-presence
+      // subscription at import time (add-client-takeover task 4.1).
+      onClientPresence: vi.fn((): (() => void) => () => undefined),
     },
   };
 

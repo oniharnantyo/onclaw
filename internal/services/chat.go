@@ -68,15 +68,80 @@ func NewChatService(turns agents.Manager, sessions sessions.Service, emitter Emi
 	return s
 }
 
-// CreateSession registers a new, untitled session for the agent;
-// store.ErrNotFound when the agent does not exist. The runtime titles the
-// session from its first message.
+// CreateSession resolves the agent's live thread for the desktop's
+// fresh-chat surface (adopt-single-thread-per-agent design D3 — the same
+// inbound seam every entry surface shares): the existing thread returns
+// as-is, so a telegram message or a scheduled fire that minted first wins
+// the race and the desktop joins its conversation; a brand-new agent mints
+// untitled. store.ErrNotFound when the agent does not exist. The runtime
+// titles the session from its first message.
 func (s *ChatService) CreateSession(ctx context.Context, agentID string) (store.Session, error) {
-	session, err := s.turns.CreateSession(ctx, agentID)
+	session, err := s.turns.SessionForInbound(ctx, agentID)
 	if err != nil {
 		return store.Session{}, fmt.Errorf("create session: %w", err)
 	}
 	return session, nil
+}
+
+// ChatArchiveResult is one archive's outcome (adopt-single-thread-per-agent
+// design D5): whether the tidy flush summarized the thread before the
+// archive landed, and the human-readable note the fresh-start flow renders
+// — the flush's result, or why it was skipped. The archive always
+// proceeded when the error is nil.
+type ChatArchiveResult struct {
+	Flushed bool   `json:"flushed"`
+	Note    string `json:"note"`
+}
+
+// ArchiveSession archives the agent's live thread — the desktop's /new
+// (adopt-single-thread-per-agent design D4/D5): nothing is deleted, the
+// thread's row is marked archived so the agent's next send mints a fresh
+// one, and the best-effort tidy flush's outcome rides the result's note. A
+// thread with a turn in flight is refused — agents.ErrArchiveBusy, or
+// agents.ErrArchiveApprovalPending wrapping the parked approval's command —
+// with the archived state left intact (the delete guard's precedent, two
+// messages).
+func (s *ChatService) ArchiveSession(ctx context.Context, agentID string) (ChatArchiveResult, error) {
+	res, err := s.turns.ArchiveSession(ctx, agentID)
+	if err != nil {
+		// The refusals surface as their sentinels (the delete guard's
+		// mapping): callers distinguish busy from approval-pending with
+		// errors.Is, and the wrapped reason — the parked approval's
+		// command — rides the text.
+		return ChatArchiveResult{}, fmt.Errorf("archive session for agent %s: %w", agentID, err)
+	}
+	return ChatArchiveResult{Flushed: res.Flushed, Note: res.Note}, nil
+}
+
+// ChatCompactResult is one manual compaction's outcome (add-manual-
+// compaction design D1): whether the compaction ran and the human-readable
+// note the composer may render — the success note, or the quiet no-op's
+// reason. A refusal (a turn in flight) or a summarizer failure is an error,
+// never a result.
+type ChatCompactResult struct {
+	Compacted bool   `json:"compacted"`
+	Note      string `json:"note"`
+}
+
+// CompactSession compacts the session on the user's explicit /compact
+// (add-manual-compaction design D1): the runtime resolves the session's
+// effective model, summarizes the history up to the last turn edge, and
+// persists the checkpoint — the transcript shows the compaction marker as
+// for an automatic compaction. A session with a turn in flight is refused —
+// agents.ErrCompactBusy, or agents.ErrCompactApprovalPending wrapping the
+// parked approval's command — with the log and the checkpoint left intact
+// (the archive guard's precedent, two messages); a session with nothing
+// compactable returns Compacted false with a note.
+func (s *ChatService) CompactSession(ctx context.Context, sessionID string) (ChatCompactResult, error) {
+	res, err := s.turns.CompactSession(ctx, sessionID)
+	if err != nil {
+		// The refusals surface as their sentinels (the archive guard's
+		// mapping): callers distinguish busy from approval-pending with
+		// errors.Is, and the wrapped reason — the parked approval's
+		// command — rides the text.
+		return ChatCompactResult{}, fmt.Errorf("compact session %s: %w", sessionID, err)
+	}
+	return ChatCompactResult{Compacted: res.Compacted, Note: res.Note}, nil
 }
 
 // Sessions returns the agent's sessions, most recent activity first. The
@@ -105,6 +170,13 @@ func (s *ChatService) AllSessions(ctx context.Context) ([]store.Session, error) 
 // the frontend's boot-time sync. The result is never nil.
 func (s *ChatService) RunningSessions(ctx context.Context) ([]string, error) {
 	return s.turns.RunningSessions(ctx), nil
+}
+
+// ParkedSessions reports the sessions whose in-flight turn is parked on a
+// pending approval (adopt-single-thread-per-agent) — the roster's app-wide
+// waiting source, beside RunningSessions' busy set. The result is never nil.
+func (s *ChatService) ParkedSessions(ctx context.Context) ([]string, error) {
+	return s.turns.ParkedSessions(ctx), nil
 }
 
 // Transcript replays the session's persisted events in log order. Live-only
@@ -304,13 +376,39 @@ func (s *ChatService) CancelInput(ctx context.Context, sessionID, interruptID st
 	return nil
 }
 
+// BeginTakeoverResult is the begin handshake's outcome: the takeover began
+// and, when the host advertised `takeover-remote` and the resolution
+// streamed (add-remote-takeover-viewer), StreamSessionID names the stream
+// lane the takeover card's canvas mode rides. Empty on the headed relaunch
+// and the client resolution — their begins involve no stream.
+type BeginTakeoverResult struct {
+	StreamSessionID string `json:"streamSessionID"`
+}
+
 // BeginBrowserTakeover approves the session's pending browser takeover
 // request (design D8): the parent signals the child to relaunch that
-// profile's browser headed and focused, and the session is held for the
-// user. A stale id fails with agents.ErrInputNotPending.
-func (s *ChatService) BeginBrowserTakeover(ctx context.Context, sessionID, interruptID string) error {
-	if err := s.turns.BeginTakeover(ctx, sessionID, interruptID); err != nil {
-		return fmt.Errorf("begin takeover: %w", err)
+// profile's browser headed and focused — or, on a display-less host
+// advertising `takeover-remote`, to stream the held session (the result then
+// carries the stream session id, add-remote-takeover-viewer) — and the
+// session is held for the user. A stale id fails with
+// agents.ErrInputNotPending.
+func (s *ChatService) BeginBrowserTakeover(ctx context.Context, sessionID, interruptID string) (BeginTakeoverResult, error) {
+	res, err := s.turns.BeginTakeover(ctx, sessionID, interruptID)
+	if err != nil {
+		return BeginTakeoverResult{}, fmt.Errorf("begin takeover: %w", err)
+	}
+	return BeginTakeoverResult{StreamSessionID: res.StreamSessionID}, nil
+}
+
+// BeginBrowserTakeoverViaClient approves the session's pending browser
+// takeover request through the connected client (add-client-takeover): the
+// parent signals the child to hold the session without the headed relaunch,
+// the person completes the sign-in in the shell's local window, and the
+// harvested jar returns through the client takeover delivery route. A stale
+// id fails with agents.ErrInputNotPending.
+func (s *ChatService) BeginBrowserTakeoverViaClient(ctx context.Context, sessionID, interruptID string) error {
+	if err := s.turns.BeginTakeoverViaClient(ctx, sessionID, interruptID); err != nil {
+		return fmt.Errorf("begin takeover via client: %w", err)
 	}
 	return nil
 }

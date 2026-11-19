@@ -99,7 +99,7 @@ func TestWrapSessionDirToolsStampsTheSessionBrowserDir(t *testing.T) {
 	ref := mcp.Ref{ServerID: mcp.SystemServerID, Name: "browser-use"}
 	serverTools := []tool.BaseTool{&stubRawTool{name: "screenshot"}, &stubRawTool{name: "navigate"}}
 	wrapped := m.wrapSessionDirTools(ref, serverTools, store.Agent{Slug: slug},
-		attentionScope{sessionID: sessionID})
+		attentionScope{sessionID: sessionID}, nil)
 	require.Len(t, wrapped, 2)
 	for _, wt := range wrapped {
 		_, isWrap := wt.(*sessionDirTool)
@@ -147,7 +147,7 @@ func TestWrapSessionDirToolsDegradesWithoutAScope(t *testing.T) {
 			}
 			serverTools := []tool.BaseTool{&stubRawTool{name: "screenshot"}}
 			wrapped := m.wrapSessionDirTools(mcp.Ref{ServerID: mcp.SystemServerID}, serverTools,
-				store.Agent{Slug: tc.slug}, attentionScope{sessionID: tc.sessID})
+				store.Agent{Slug: tc.slug}, attentionScope{sessionID: tc.sessID}, nil)
 			require.Equal(t, serverTools, wrapped, "no scope to name a directory with — the tools pass through unwrapped")
 		})
 	}
@@ -159,7 +159,7 @@ func TestSessionDirToolPropagatesInvokeErrors(t *testing.T) {
 	m.mcpManager = inv
 
 	wrapped := m.wrapSessionDirTools(mcp.Ref{ServerID: mcp.SystemServerID}, []tool.BaseTool{&stubRawTool{name: "screenshot"}},
-		store.Agent{Slug: "scout"}, attentionScope{sessionID: "e7238190a1b2c3d4e5f60718293a4b5c"})
+		store.Agent{Slug: "scout"}, attentionScope{sessionID: "e7238190a1b2c3d4e5f60718293a4b5c"}, nil)
 	_, err := wrapped[0].(tool.InvokableTool).InvokableRun(context.Background(), `{}`)
 	require.ErrorContains(t, err, "child is down")
 }
@@ -181,7 +181,7 @@ func TestWrapSessionDirToolsStampsTheComputerDirForComputerUse(t *testing.T) {
 
 	ref := mcp.Ref{ServerID: computerUseServerID, Name: computerUseServerID}
 	wrapped := m.wrapSessionDirTools(ref, []tool.BaseTool{&stubRawTool{name: "observe_window"}},
-		store.Agent{Slug: slug}, attentionScope{sessionID: sessionID})
+		store.Agent{Slug: slug}, attentionScope{sessionID: sessionID}, nil)
 	require.Len(t, wrapped, 1)
 
 	_, err := wrapped[0].(tool.InvokableTool).InvokableRun(context.Background(), `{}`)
@@ -210,7 +210,7 @@ func TestWrapSessionDirToolsKeepsBrowserUseStampUnchanged(t *testing.T) {
 	m.mcpManager = inv
 
 	wrapped := m.wrapSessionDirTools(mcp.Ref{ServerID: mcp.SystemServerID}, []tool.BaseTool{&stubRawTool{name: "screenshot"}},
-		store.Agent{Slug: slug}, attentionScope{sessionID: sessionID})
+		store.Agent{Slug: slug}, attentionScope{sessionID: sessionID}, nil)
 	require.Len(t, wrapped, 1)
 
 	_, err := wrapped[0].(tool.InvokableTool).InvokableRun(context.Background(), `{}`)
@@ -236,7 +236,7 @@ func TestWrapSessionDirToolsDegradesForComputerUseWithoutScope(t *testing.T) {
 	// degrade to unwrapped, like the other scope-less shapes.
 	wrapped := m.wrapSessionDirTools(mcp.Ref{ServerID: computerUseServerID},
 		[]tool.BaseTool{&stubRawTool{name: "observe_window"}},
-		store.Agent{Slug: "scout"}, attentionScope{sessionID: "not-a-session-id"})
+		store.Agent{Slug: "scout"}, attentionScope{sessionID: "not-a-session-id"}, nil)
 	require.Len(t, wrapped, 1)
 	_, isWrap := wrapped[0].(*sessionDirTool)
 	require.False(t, isWrap, "no session to name a computer directory with — the tool passes through unwrapped")

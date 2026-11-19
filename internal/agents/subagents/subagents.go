@@ -53,7 +53,12 @@ type Config struct {
 	Skills      *compose.SkillsCapability
 	Hooks       *compose.HooksCapability
 	Checkpoints backend.ShellOption
-	Registry    *TaskRegistry
+	// ShellOptions are extra shell configuration the delegated child's jail
+	// carries beside Checkpoints (add-sandbox-seam task 2.3): the calling
+	// agent's sandbox display env rides here, so the child's agent-launched
+	// programs run against the caller's own screen.
+	ShellOptions []backend.ShellOption
+	Registry     *TaskRegistry
 }
 
 // Capabilities carries the initialized middlewares and background manager.
@@ -107,6 +112,7 @@ func New(ctx context.Context, cfg *Config) (*Capabilities, error) {
 			if cfg.Checkpoints != nil {
 				opts = append(opts, cfg.Checkpoints)
 			}
+			opts = append(opts, cfg.ShellOptions...)
 			fsCap.Shell = backend.NewJailedShell(cfg.AgentDir, opts...)
 		}
 		childCfg.Filesystem = fsCap

@@ -74,6 +74,16 @@ type manager struct {
 	// tools are drawn from (see mcp.go). Never nil: the default no-op source
 	// contributes zero MCP tools.
 	mcpManager mcp.ToolSource
+	// computer is the sandbox-resolution seam behind the computer-use
+	// toolset registration (add-sandbox-seam design D5, see
+	// computer_sandbox.go). Nil (the default) keeps the pre-seam behavior:
+	// registered system servers ride the allowlist rule alone.
+	computer ComputerUseSandbox
+	// browser is the sandbox-resolution seam behind the browser-use calls'
+	// machine-backed execution site (add-machine-sandbox task 2.4, see
+	// browser_sandbox.go). Nil (the default) keeps the pre-machine behavior:
+	// every browser call runs the local Chromium paths.
+	browser BrowserSandbox
 	// hooks is the lifecycle-hook dispatcher turns resolve their chain from
 	// (see hooks.go). Never nil: the default no-op dispatcher resolves an
 	// empty chain, so turns run without hooks.
@@ -91,6 +101,12 @@ type manager struct {
 	// beside the kind and detail; nil (the default) means parks go
 	// unobserved.
 	onSessionParked func(sessionID string, kind ParkKind, interruptID, detail string)
+	// onSessionUnparked is the approval-resolution callback
+	// (WithSessionUnparked, adopt-single-thread-per-agent): fired when a
+	// live-parked approval resolves without an in-flight flip — the parked
+	// set's one signal beside the park install. nil (the default) means
+	// unparks go unobserved.
+	onSessionUnparked func(sessionID string)
 	// beaconInterval is the liveness beacon's period (enhance-resumable-
 	// streams design D4, streamBeaconInterval). Non-positive values fall
 	// back to the constant; tests shorten it.
@@ -965,6 +981,23 @@ func (m *manager) RunningSessions(_ context.Context) []string {
 	return out
 }
 
+// ParkedSessions reports the session IDs whose in-flight turn is parked on a
+// pending approval (adopt-single-thread-per-agent): the busy records carrying
+// a pending approval — the archive guard's turnBlocker view, app-wide. Input
+// (browser attention) parks carry no pending approval and are not listed. The
+// result is empty, never nil.
+func (m *manager) ParkedSessions(_ context.Context) []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]string, 0, len(m.running))
+	for sessionID, rt := range m.running {
+		if rt.pending != nil {
+			out = append(out, sessionID)
+		}
+	}
+	return out
+}
+
 // notifyTransition fires the WithTurnTransition callback for one in-flight
 // transition (add-grouped-session-rail design D2), outside the manager lock.
 // A no-op when no callback was configured.
@@ -1005,6 +1038,20 @@ func (m *manager) notifySessionParked(sessionID string, kind ParkKind, interrupt
 	cb := m.onSessionParked
 	if cb != nil {
 		cb(sessionID, kind, interruptID, detail)
+	}
+}
+
+// notifySessionUnparked fires the WithSessionUnparked callback
+// (adopt-single-thread-per-agent) for one live approval resolution, outside
+// the manager lock, after the busy record's pending approval cleared — the
+// read-ParkedSessions-at-emit shape sees the session already unparked.
+// Resolutions that end the turn (a cancel, a terminal) fire no unpark: their
+// busy=false transition announces the fresh state. A no-op when no callback
+// was configured.
+func (m *manager) notifySessionUnparked(sessionID string) {
+	cb := m.onSessionUnparked
+	if cb != nil {
+		cb(sessionID)
 	}
 }
 

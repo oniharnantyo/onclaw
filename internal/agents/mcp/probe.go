@@ -17,6 +17,6 @@ func Probe(ctx context.Context, ref Ref) (int, error) {
 		return 0, err
 	}
 	entry := &cacheEntry{conn: conn}
-	go closeClient(key{ref.ServerID}, entry)
+	go closeClient(key{serverID: ref.ServerID}, entry)
 	return len(conn.tools), nil
 }

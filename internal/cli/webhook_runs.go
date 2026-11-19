@@ -29,17 +29,28 @@ type webhookRuns struct {
 	// notify"). Nil — the tests' default — means no notifications:
 	// announceCompletion behaves exactly as before.
 	notifEngine *notifications.Engine
+	// busy holds the deliveries whose shared thread had a turn in flight at
+	// Submit (adopt-single-thread-per-agent task 2.3 — the scheduler
+	// adapter's queueing rule, same fireQueue): the per-session FIFO
+	// drained through turnFinished. The zero value is ready.
+	busy fireQueue
 }
 
 var _ webhooks.Runs = (*webhookRuns)(nil)
 
-// Create opens a chat session for the agent, titles it before the first
-// message (the receiver passes "<endpoint name> — <delivery time>"; the
-// runner only auto-titles untitled sessions), and returns the session id.
+// Create resolves the agent's live thread (adopt-single-thread-per-agent
+// task 2.3 — no fresh session per delivery; the delivery log's id is the
+// thread the ordinary chat surface opens), titles it before the first
+// message ONLY when the thread is a fresh mint (the receiver passes
+// "<endpoint name> — <delivery time>"; an existing thread keeps its title),
+// and returns the session id.
 func (r *webhookRuns) Create(ctx context.Context, agentID, title string) (string, error) {
-	sess, err := r.runtime.CreateSession(ctx, agentID)
+	sess, err := r.runtime.SessionForInbound(ctx, agentID)
 	if err != nil {
 		return "", fmt.Errorf("create webhook fire session for agent %s: %w", agentID, err)
+	}
+	if sess.Title != "" {
+		return sess.ID, nil // an existing thread: never retitle it
 	}
 	if err := r.sessions.SetTitle(ctx, sess.ID, title); err != nil {
 		return "", fmt.Errorf("title webhook fire session %s: %w", sess.ID, err)
@@ -50,15 +61,24 @@ func (r *webhookRuns) Create(ctx context.Context, agentID, title string) (string
 // Submit sends the prompt as the session's next turn with the origin the
 // receiver stamps (hooks.OriginWebhook), so hooks can tell an unattended run
 // from a user turn. It returns once the turn is accepted, not when it
-// finishes. When the notification engine is bound, the turn's terminal state
-// is announced in the background — best-effort, never part of the delivery's
-// recorded outcome.
+// finishes. When the thread already has a turn in flight, the prompt queues
+// (task 2.3's busy-queue — the delivery answers accepted either way:
+// queueing never loses it) and submits when the thread frees, so no turn
+// handle exists yet and none returns. When the notification engine is
+// bound, the turn's terminal state is announced in the background —
+// best-effort, never part of the delivery's recorded outcome.
 func (r *webhookRuns) Submit(ctx context.Context, sessionID, prompt, origin string) (webhooks.TurnView, error) {
 	turn, err := r.runtime.Submit(ctx, agents.SendRequest{
 		SessionID: sessionID,
 		Message:   prompt,
 		Origin:    origin,
 	})
+	if errors.Is(err, agents.ErrTurnInProgress) {
+		r.busy.enqueueBusy(sessionID, r.queuedSubmit(ctx, sessionID, prompt, origin), func() bool {
+			return r.runtime.Busy(context.Background(), sessionID)
+		})
+		return nil, nil
+	}
 	if err != nil {
 		return nil, fmt.Errorf("submit webhook fire for session %s: %w", sessionID, err)
 	}
@@ -69,6 +89,38 @@ func (r *webhookRuns) Submit(ctx context.Context, sessionID, prompt, origin stri
 		go r.announceCompletion(context.WithoutCancel(ctx), sessionID, turn)
 	}
 	return turn, nil
+}
+
+// queuedSubmit builds the busy-queue entry for one delivery on sessionID:
+// the deliver is the direct path's exact send (the receiver's origin), and
+// the completion notification rides the drain when the engine is bound — a
+// queued fire notifies like a direct one.
+func (r *webhookRuns) queuedSubmit(ctx context.Context, sessionID, prompt, origin string) queuedFire {
+	qf := queuedFire{
+		prompt: prompt,
+		ctx:    context.WithoutCancel(ctx),
+		deliver: func(ctx context.Context, prompt string) (*agents.Turn, error) {
+			return r.runtime.Submit(ctx, agents.SendRequest{
+				SessionID: sessionID,
+				Message:   prompt,
+				Origin:    origin,
+			})
+		},
+	}
+	if r.notifEngine != nil {
+		qf.after = func(ctx context.Context, turn *agents.Turn) {
+			go r.announceCompletion(ctx, sessionID, turn)
+		}
+	}
+	return qf
+}
+
+// turnFinished is the drain trigger Assemble wires into the runtime's
+// WithTurnFinished callback — the scheduleRuns adapter's rule: every
+// non-group turn terminal, foreign origins included, drains the shared
+// thread's queue.
+func (r *webhookRuns) turnFinished(sessionID string) {
+	r.busy.drain(sessionID)
 }
 
 // announceCompletion waits for the fire's terminal state and enqueues a

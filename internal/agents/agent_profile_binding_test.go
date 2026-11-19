@@ -39,7 +39,7 @@ func TestWrapSessionDirToolsStampsTheAgentProfileBindingOnBrowserUse(t *testing.
 
 	wrapped := m.wrapSessionDirTools(mcp.Ref{ServerID: mcp.SystemServerID},
 		[]tool.BaseTool{&stubRawTool{name: "navigate"}, &stubRawTool{name: "cookies"}},
-		store.Agent{Slug: slug}, attentionScope{sessionID: sessionID})
+		store.Agent{Slug: slug}, attentionScope{sessionID: sessionID}, nil)
 	require.Len(t, wrapped, 2)
 	for _, wt := range wrapped {
 		_, isWrap := wt.(*sessionDirTool)
@@ -75,7 +75,7 @@ func TestWrapSessionDirToolsCarriesNoBindingForOtherServers(t *testing.T) {
 	for _, serverID := range []string{computerUseServerID, "another-system-server"} {
 		wrapped := m.wrapSessionDirTools(mcp.Ref{ServerID: serverID, Name: serverID},
 			[]tool.BaseTool{&stubRawTool{name: "observe_window"}},
-			store.Agent{Slug: slug}, attentionScope{sessionID: sessionID})
+			store.Agent{Slug: slug}, attentionScope{sessionID: sessionID}, nil)
 		require.Len(t, wrapped, 1, "server %s still wraps the session dir", serverID)
 
 		_, err := wrapped[0].(tool.InvokableTool).InvokableRun(context.Background(), `{}`)
@@ -109,7 +109,7 @@ func TestWrapSessionDirToolsDegradesTheProfileBindingOnly(t *testing.T) {
 
 	wrapped := m.wrapSessionDirTools(mcp.Ref{ServerID: mcp.SystemServerID},
 		[]tool.BaseTool{&stubRawTool{name: "screenshot"}},
-		store.Agent{Slug: slug}, attentionScope{sessionID: sessionID})
+		store.Agent{Slug: slug}, attentionScope{sessionID: sessionID}, nil)
 	require.Len(t, wrapped, 1)
 
 	_, err := wrapped[0].(tool.InvokableTool).InvokableRun(context.Background(), `{}`)
@@ -135,7 +135,7 @@ func TestWrapSessionDirToolsDegradesWithoutWorkspacesManager(t *testing.T) {
 
 	serverTools := []tool.BaseTool{&stubRawTool{name: "screenshot"}}
 	wrapped := m.wrapSessionDirTools(mcp.Ref{ServerID: mcp.SystemServerID}, serverTools,
-		store.Agent{Slug: "scout"}, attentionScope{sessionID: "e7238190a1b2c3d4e5f60718293a4b5c"})
+		store.Agent{Slug: "scout"}, attentionScope{sessionID: "e7238190a1b2c3d4e5f60718293a4b5c"}, nil)
 	require.Equal(t, serverTools, wrapped, "no workspace manager — the tools pass through unwrapped")
 }
 
@@ -286,7 +286,8 @@ func TestAttentionChannelCarriesTheAgentBinding(t *testing.T) {
 		require.Equal(t, "The agent asks to hand over the browser of agent scout for sign-in.",
 			pending.Input.Prompt, "the card names the agent, never the child's profile literal")
 
-		require.NoError(t, f.mgr.BeginTakeover(t.Context(), sess.ID, pending.Input.InterruptID))
+		_, err := f.mgr.BeginTakeover(t.Context(), sess.ID, pending.Input.InterruptID)
+		require.NoError(t, err)
 		require.NoError(t, f.mgr.ResolveAttention(t.Context(), sess.ID, pending.Input.InterruptID, sessions.InputCompleted))
 		res := <-resultCh
 		require.NoError(t, res.err)

@@ -33,6 +33,17 @@ export interface AttachmentContent {
 }
 
 /**
+ * BeginTakeoverResult is the begin handshake's outcome: the takeover began
+ * and, when the host advertised `takeover-remote` and the resolution
+ * streamed (add-remote-takeover-viewer), StreamSessionID names the stream
+ * lane the takeover card's canvas mode rides. Empty on the headed relaunch
+ * and the client resolution — their begins involve no stream.
+ */
+export interface BeginTakeoverResult {
+    "streamSessionID": string;
+}
+
+/**
  * BrowserConfig is the persisted Browser Use configuration, as bound to the
  * frontend for the Browser Use settings pane. The JSON field names are the
  * stored document's — the same names the system server's config provider
@@ -177,6 +188,30 @@ export interface ChannelView {
 }
 
 /**
+ * ChatArchiveResult is one archive's outcome (adopt-single-thread-per-agent
+ * design D5): whether the tidy flush summarized the thread before the
+ * archive landed, and the human-readable note the fresh-start flow renders
+ * — the flush's result, or why it was skipped. The archive always
+ * proceeded when the error is nil.
+ */
+export interface ChatArchiveResult {
+    "flushed": boolean;
+    "note": string;
+}
+
+/**
+ * ChatCompactResult is one manual compaction's outcome (add-manual-
+ * compaction design D1): whether the compaction ran and the human-readable
+ * note the composer may render — the success note, or the quiet no-op's
+ * reason. A refusal (a turn in flight) or a summarizer failure is an error,
+ * never a result.
+ */
+export interface ChatCompactResult {
+    "compacted": boolean;
+    "note": string;
+}
+
+/**
  * ChromeProfileCandidate is one detected Chrome profile the pane's import
  * list renders. It carries no source path the user could edit — Import
  * resolves the source from DirName against this machine's Chrome
@@ -205,6 +240,42 @@ export interface ChromeProfileCandidate {
      * best-effort; zero when it cannot be measured.
      */
     "size_bytes": number;
+}
+
+/**
+ * ClientBridgeAnnounceEvent is the payload of EventClientBridgeAnnounce.
+ * Actions lists the enumerated client action names the shell's bridge
+ * supports (add-client-takeover design D1 — the enumeration is the security
+ * model); Available is false when the bridge withdraws (switch turned off,
+ * workspace navigated away) so a takeover card stops offering the client
+ * path immediately (spec: disconnect removes the path).
+ */
+export interface ClientBridgeAnnounceEvent {
+    "available": boolean;
+    "actions": string[] | null;
+}
+
+/**
+ * ClientBridgeResultEvent is the payload of EventClientBridgeResult. RequestID
+ * echoes the takeover request the result concerns; ReasonCode is empty on
+ * success and otherwise one of the bridge's fixed refusal reasons
+ * (add-client-takeover design D1/D2 — never free-form text, never secrets).
+ */
+export interface ClientBridgeResultEvent {
+    "requestId": string;
+    "ok": boolean;
+    "reasonCode"?: string;
+}
+
+/**
+ * ClientPresenceEvent is the payload of EventClientPresence. Available says
+ * whether a capable client is currently announced to this gateway, and
+ * Capabilities lists the kebab capability strings it declared
+ * (add-client-takeover task 4.1; e.g. "client-takeover").
+ */
+export interface ClientPresenceEvent {
+    "available": boolean;
+    "capabilities": string[] | null;
 }
 
 /**
@@ -317,6 +388,28 @@ export interface ComputerStatus {
 }
 
 /**
+ * ConnectLink is the {url, name} pair parsed from a buddies://connect deep
+ * link (add-server-switcher design D4): the connect form's prefill. Links
+ * carry no secrets — there is no credential field to fill, so none exists
+ * here.
+ */
+export interface ConnectLink {
+    "url": string;
+    "name": string;
+}
+
+/**
+ * ConnectLinkEvent is the payload of EventServersConnect: the url and name
+ * parsed from a buddies://connect deep link (add-server-switcher design
+ * D4 — links carry no secrets, so there is no credential field to prefill;
+ * the pairing code stays typed by hand on the remote origin).
+ */
+export interface ConnectLinkEvent {
+    "url": string;
+    "name": string;
+}
+
+/**
  * CreateAgentInput is the write shape of agent creation, as bound to the
  * frontend. It mirrors ProviderInput: only the fields a client may choose —
  * the store assigns ID and timestamps, and the prompt status moves only
@@ -366,6 +459,35 @@ export interface CreateAgentInput {
 }
 
 /**
+ * DeviceView is one enrolled device's read shape, as bound to the settings
+ * UI (add-device-pairing tasks 3.1, spec settings "Devices pane"): the
+ * display name, the key curve, the enrollment date, and last-seen only. The
+ * public key — and every code/session material, none of which this service
+ * ever reads — is deliberately absent: the pane renders no secret material.
+ */
+export interface DeviceView {
+    "id": number;
+    "name": string;
+
+    /**
+     * Curve is the device key's curve: "ed25519" or "p256".
+     */
+    "curve": string;
+
+    /**
+     * CreatedAt is the enrollment date.
+     */
+    "createdAt": string;
+
+    /**
+     * LastSeenAt is the newest authenticated activity; nil when the device
+     * has never authenticated (the store's zero time — the pane renders
+     * "never").
+     */
+    "lastSeenAt": string | null;
+}
+
+/**
  * DocumentPresetEntry is one saved document preset as the Tools pane's
  * configuration dialog renders and edits it. Config is the preset's opaque
  * JSON document — the dialog owns its schema; the service stores it
@@ -382,6 +504,41 @@ export interface DocumentPresetEntry {
     "templateName"?: string;
     "createdAt": string;
     "updatedAt": string;
+}
+
+/**
+ * GatewayEntry is one picker row: a stored remote gateway, or the
+ * synthesized Local entry (add-server-switcher design D7.1 — the registry
+ * lives in Go because the webview can show a remote origin, whose bundle
+ * then reaches only that origin's bindings, so a localStorage registry
+ * would be unreadable exactly when the picker is needed).
+ */
+export interface GatewayEntry {
+    "id": string;
+    "name": string;
+
+    /**
+     * URL is the normalized origin (scheme://host[:port]) the webview
+     * navigates to; empty for the Local entry, which is the embedded view
+     * and never navigates.
+     */
+    "url": string;
+
+    /**
+     * ClientActions is the per-gateway master switch of the client action
+     * bridge (add-client-takeover design D2): when true the shell will
+     * accept this gateway's enumerated client actions (takeover launch +
+     * cookie harvest) after per-action consent. Default off — the field is
+     * absent in existing registry files and absent reads as off, so old
+     * gateways.json files load unchanged.
+     */
+    "clientActions"?: boolean;
+
+    /**
+     * AddedAt is when the entry was registered; zero for Local, which is
+     * synthesized at read time and never stored.
+     */
+    "addedAt": string;
 }
 
 /**
@@ -713,6 +870,22 @@ export interface NotificationOpenEvent {
 }
 
 /**
+ * ProbeResult is one reachability answer: Alive with the HTTP status when
+ * any response came back, dead otherwise (add-server-switcher design D7.3 —
+ * unreachable is a result, not an error, so the connect form can render the
+ * failure inline without an error channel).
+ */
+export interface ProbeResult {
+    "alive": boolean;
+
+    /**
+     * Status is the HTTP status when alive; 0 otherwise. Any status — 401
+     * included — proves a live buddies pairing surface.
+     */
+    "status": number;
+}
+
+/**
  * PromptDocuments is the current content of an agent's three prompt
  * documents, as bound to the frontend. The Exists flags report which files
  * are present: a failed or never-generated agent legitimately holds none.
@@ -852,11 +1025,17 @@ export interface TurnStateResult {
  * TurnsChangedEvent is the payload of EventTurnsChanged: SessionID names the
  * session whose in-flight state flipped and Busy reports the new state —
  * true when a turn claimed the session, false when it reached a terminal
- * outcome (add-grouped-session-rail design D2).
+ * outcome (add-grouped-session-rail design D2). Parked carries the app-wide
+ * set of sessions parked on a pending approval at emit time
+ * (adopt-single-thread-per-agent) so the roster reads who is waiting without
+ * a per-session subscription: park installs and approval resolutions fire no
+ * in-flight transition, so they emit the event too, carrying the recomputed
+ * set. Empty when nothing is parked.
  */
 export interface TurnsChangedEvent {
     "sessionId": string;
     "busy": boolean;
+    "parked"?: string[] | null;
 }
 
 /**

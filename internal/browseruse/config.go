@@ -43,17 +43,47 @@ type Config struct {
 	ActionTimeoutSeconds int
 	// AllowPrivate permits navigating private and local network addresses.
 	AllowPrivate bool
+	// TakeoverAvailable says whether the display-bound takeover tools may
+	// register (add-host-capabilities task 4.2): the parent resolves it from
+	// the host capability set and passes it as the --takeover spawn flag. It
+	// is a host capability, not a user setting — never part of the stored
+	// settings document (DecodeStoredConfig keeps it out). The default (true)
+	// preserves the pre-gating behavior for any spawn path unaware of the
+	// flag (manual/dev spawns of browser-mcp without it).
+	TakeoverAvailable bool
+	// TakeoverViaClient says whether __begin_takeover accepts the client
+	// resolution mode and the internal __client_takeover_deliver channel
+	// registers (add-client-takeover): the parent resolves it from the
+	// connected client's presence and passes it as the --takeover-via-client
+	// spawn flag. Like TakeoverAvailable it is never part of the stored
+	// settings document. The default (false) keeps host-only resolution for
+	// any spawn path unaware of the flag.
+	TakeoverViaClient bool
+	// StreamSelected says whether a begin selects the streamed takeover
+	// (add-remote-takeover-viewer, design D5): the begin-time resolution seam
+	// fills with always-streamed on such spawns — a display-less host
+	// advertising takeover-remote streams the held session instead of
+	// relaunching it headed. The parent resolves it from the host capability
+	// set and passes it as the --takeover-stream spawn flag. Like
+	// TakeoverAvailable it is a host capability, not a user setting — never
+	// part of the stored settings document (DecodeStoredConfig keeps it out).
+	// The default (false) keeps the headed path byte-identical for any spawn
+	// path unaware of the flag.
+	StreamSelected bool
 }
 
 // DefaultConfig returns the server defaults: profile "default", headless on,
-// 120 s idle timeout, 30 s action timeout, private networks blocked, and no
-// browser directory (the caller always sets one).
+// 120 s idle timeout, 30 s action timeout, private networks blocked, the
+// takeover tools available (the production parent always passes --takeover
+// explicitly per design D8; the default only covers flag-unaware paths), and
+// no browser directory (the caller always sets one).
 func DefaultConfig() Config {
 	return Config{
 		DefaultProfile:       DefaultBrowserProfile,
 		Headless:             true,
 		IdleTimeoutSeconds:   managerIdleSeconds,
 		ActionTimeoutSeconds: defaultActionSeconds,
+		TakeoverAvailable:    true,
 	}
 }
 
@@ -74,7 +104,10 @@ type storedConfigJSON struct {
 // resolved Config. A missing or empty document decodes to the defaults; an
 // explicitly stored value always wins, including explicit false/zero —
 // pointer fields keep that distinction. Config.BrowserDir is not part of the
-// stored document; the caller sets it.
+// stored document; the caller sets it. Config.TakeoverAvailable,
+// Config.TakeoverViaClient, and Config.StreamSelected are likewise never
+// stored — the spawning parent resolves them (host capability set, connected
+// client presence), not the user settings.
 func DecodeStoredConfig(raw string) (Config, error) {
 	cfg := DefaultConfig()
 	if strings.TrimSpace(raw) == "" {

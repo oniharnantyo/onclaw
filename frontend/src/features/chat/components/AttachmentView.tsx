@@ -1,11 +1,13 @@
 /**
  * AttachmentView (task 5.5, design D5): one transcript attachment — an inline
  * thumbnail for images, a document chip (name/type/size) for everything
- * else. Content is fetched LAZILY on mount through the capability-gated
- * binding call and rendered from a blob object URL that is revoked on
- * unmount; the capability key is the only address involved, never a raw
- * filesystem path. A key the backend refuses (gone, foreign) renders as an
- * unavailable chip instead of breaking the row.
+ * else. Content is fetched LAZILY on mount — through the chunked file route
+ * when the host advertises `files-v1` (add-remote-file-transfer design D4,
+ * the blob typed from the attachment's own mime) and through the
+ * capability-gated binding call otherwise — and rendered from a blob object
+ * URL that is revoked on unmount; the capability key is the only address
+ * involved, never a raw filesystem path. A key the backend refuses (gone,
+ * foreign) renders as an unavailable chip instead of breaking the row.
  */
 import { useEffect, useState } from "react";
 import type { ReactElement } from "react";
@@ -15,6 +17,7 @@ import type { Attachment as SessionAttachment } from "../../../../bindings/githu
 import type { AttachmentContent } from "../../../../bindings/github.com/oniharnantyo/buddies/internal/services/models";
 import { cn } from "../../../lib/cn";
 import { client } from "../../../lib/client";
+import { fetchFileBytes, fileTransport } from "../../../lib/files";
 
 /** Compact byte size for chip meta (512 B / 1.2 MB). */
 export function formatBytes(n: number): string {
@@ -33,8 +36,12 @@ interface AttachmentURLState {
   failed: boolean;
 }
 
-/** The lazy object URL behind one capability key (fetched on mount). */
-export function useAttachmentURL(key: string): AttachmentURLState {
+/** The lazy object URL behind one capability key (fetched on mount; the
+ * transport — chunked route vs binding — is the per-session decision). */
+export function useAttachmentURL(
+  key: string,
+  mime: string
+): AttachmentURLState {
   const [url, setURL] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
 
@@ -42,35 +49,51 @@ export function useAttachmentURL(key: string): AttachmentURLState {
     let mounted = true;
     let created: string | null = null;
 
-    client.chat
-      .attachmentContent(key)
-      .then((content: AttachmentContent): void => {
-        if (!mounted) return;
+    // The renderer only ever holds the blob URL, never a path.
+    const apply = (blob: Blob): void => {
+      created = URL.createObjectURL(blob);
+      setURL(created);
+    };
 
-        // base64 → bytes → Blob → object URL; the renderer only ever holds
-        // the blob URL, never a path.
-        const binary = window.atob(content.data);
-        const bytes = new Uint8Array(binary.length);
+    if (fileTransport() === "chunked") {
+      fetchFileBytes(`/v1/files/attachments/${encodeURIComponent(key)}`)
+        .then((blob: Blob): void => {
+          if (!mounted) return;
 
-        for (let i = 0; i < binary.length; i += 1) {
-          bytes[i] = binary.charCodeAt(i);
-        }
+          // The blob is typed from the attachment's own mime — the same
+          // type the binding path's content read carries.
+          apply(blob.slice(0, blob.size, mime));
+        })
+        .catch((): void => {
+          if (mounted) setFailed(true);
+        });
+    } else {
+      client.chat
+        .attachmentContent(key)
+        .then((content: AttachmentContent): void => {
+          if (!mounted) return;
 
-        created = URL.createObjectURL(
-          new Blob([bytes], { type: content.mime })
-        );
-        setURL(created);
-      })
-      .catch((): void => {
-        if (mounted) setFailed(true);
-      });
+          // base64 → bytes → Blob → object URL.
+          const binary = window.atob(content.data);
+          const bytes = new Uint8Array(binary.length);
+
+          for (let i = 0; i < binary.length; i += 1) {
+            bytes[i] = binary.charCodeAt(i);
+          }
+
+          apply(new Blob([bytes], { type: content.mime }));
+        })
+        .catch((): void => {
+          if (mounted) setFailed(true);
+        });
+    }
 
     return (): void => {
       mounted = false;
 
       if (created) URL.revokeObjectURL(created);
     };
-  }, [key]);
+  }, [key, mime]);
 
   return { url, failed };
 }
@@ -171,7 +194,7 @@ export function AttachmentView({
 }: {
   attachment: SessionAttachment;
 }): ReactElement {
-  const { url, failed } = useAttachmentURL(attachment.key);
+  const { url, failed } = useAttachmentURL(attachment.key, attachment.mime);
   const isImage = attachment.mime.startsWith("image/");
 
   return isImage ? (

@@ -21,9 +21,7 @@ import type { ChatStore } from "./types";
  * observes both selections; never per-view.
  */
 export function useFocusReport(): void {
-  const activeSessionID = useChatStore(
-    (s: ChatStore) => s.activeSessionID
-  );
+  const activeSessionID = useChatStore((s: ChatStore) => s.activeSessionID);
   const activeGroupID = useChatStore((s: ChatStore) => s.activeGroupID);
 
   useEffect(() => {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -311,7 +312,7 @@ func TestHeldSessionJarExport(t *testing.T) {
 	m.sessions["work"].holdSession("tk")
 	release()
 
-	_, err = b.withSession(context.Background(), "work", func(_ context.Context, _ *profileSession) (any, error) {
+	_, err = b.withSession(context.Background(), profileResolution{Key: "work", Name: "work"}, func(_ context.Context, _ *profileSession) (any, error) {
 		return nil, nil
 	})
 	require.ErrorContains(t, err, "A person controls this browser")
@@ -386,4 +387,250 @@ func TestManager_SweepSkipsAttentionHolds(t *testing.T) {
 	minutes.Store(20)
 	m.sweep()
 	require.Equal(t, int32(3), closes.Load(), "resolved sessions sweep normally")
+}
+
+// The client resolution mode (add-client-takeover): begin holds without the
+// headed relaunch, the unsupporting spawn refuses the mode with a fixed
+// reason, and __client_takeover_deliver closes the held session BEFORE it
+// writes the fresh jar so the teardown export cannot clobber the delivery.
+
+// clientTestTools returns browserTools with the client resolution enabled and
+// a launch stub that fails the test if anything tries to launch a browser —
+// the client mode must never relaunch.
+func clientTestTools(t *testing.T, profiles ...string) (*browserTools, *manager) {
+	t.Helper()
+	m := newManager()
+	m.launch = stubLaunchPanicking(t)
+	for _, name := range profiles {
+		s := &profileSession{dir: name}
+		m.sessions[name] = s
+	}
+	b := &browserTools{cfg: DefaultConfig(), mgr: m}
+	b.cfg.BrowserDir = t.TempDir()
+	b.cfg.TakeoverViaClient = true
+	return b, m
+}
+
+func TestHandleBeginTakeover_ClientMode(t *testing.T) {
+	t.Run("client mode holds the live session without any relaunch", func(t *testing.T) {
+		b, m := clientTestTools(t, "work")
+		m.parkAttention(&attentionRequest{ID: "tk-c1", Kind: attentionTakeover, Profile: "work"})
+
+		res := callHandler(t, b.handleBeginTakeover, map[string]any{"requestID": "tk-c1", "mode": "client"})
+		require.False(t, res.IsError, "begin succeeds: %s", resultText(t, res))
+		var active takeoverActiveResult
+		require.NoError(t, json.Unmarshal([]byte(resultText(t, res)), &active))
+		require.Equal(t, "active", active.Status)
+		require.Equal(t, "client", active.Resolution, "the parent learns the resolution site")
+
+		// The live session is held and untouched: same object, held mark set.
+		held, release, err := m.acquire(context.Background(), b.cfg.BrowserDir, "work", b.cfg)
+		require.NoError(t, err)
+		require.True(t, held.held, "the client-mode begin holds the session")
+		require.Equal(t, "tk-c1", held.heldRequestID)
+		release()
+		_, parked := m.findAttention("tk-c1")
+		require.True(t, parked, "the parked request stays for the delivery + resolve")
+	})
+
+	t.Run("client mode without the config answers the fixed refusal", func(t *testing.T) {
+		b, m := clientTestTools(t, "work")
+		b.cfg.TakeoverViaClient = false
+		m.parkAttention(&attentionRequest{ID: "tk-c2", Kind: attentionTakeover, Profile: "work"})
+
+		res := callHandler(t, b.handleBeginTakeover, map[string]any{"requestID": "tk-c2", "mode": "client"})
+		require.False(t, res.IsError)
+		var got channelFailedResult
+		require.NoError(t, json.Unmarshal([]byte(resultText(t, res)), &got))
+		require.Equal(t, "failed", got.Status)
+		require.Equal(t, reasonClientResolutionUnsupported, got.ReasonCode)
+		_, parked := m.findAttention("tk-c2")
+		require.True(t, parked, "the refusal leaves the request parked for the host path")
+	})
+
+	t.Run("an unknown mode is a readable tool error", func(t *testing.T) {
+		b, _ := clientTestTools(t, "work")
+		res := callHandler(t, b.handleBeginTakeover, map[string]any{"requestID": "tk-x", "mode": "teleport"})
+		require.True(t, res.IsError)
+		require.Contains(t, resultText(t, res), "mode must be host or client")
+	})
+
+	t.Run("an unknown requestID is inert in client mode too", func(t *testing.T) {
+		b, _ := clientTestTools(t, "work")
+		res := callHandler(t, b.handleBeginTakeover, map[string]any{"requestID": "ghost", "mode": "client"})
+		require.True(t, res.IsError)
+		require.Equal(t, inertRefusal, resultText(t, res))
+	})
+}
+
+func TestHandleClientTakeoverDeliver(t *testing.T) {
+	fresh := CookieJarFile{Cookies: []StoredCookie{
+		{Name: "sid", Value: "fresh-session", Domain: "example.com", Path: "/", Expires: 1900000000, Secure: true, HTTPOnly: true, SameSite: "Lax"},
+		{Name: "pref", Value: "dark", Domain: "example.com", Path: "/"},
+	}}
+	stale := CookieJarFile{Cookies: []StoredCookie{
+		{Name: "sid", Value: "stale-session", Domain: "example.com", Path: "/"},
+	}}
+
+	t.Run("delivery closes the held session before writing the fresh jar", func(t *testing.T) {
+		b, m := clientTestTools(t)
+		browserDir := b.cfg.BrowserDir
+		dir, err := ProfileDir(browserDir, "work")
+		require.NoError(t, err)
+		require.NoError(t, os.MkdirAll(dir, 0o700))
+
+		// The live session's teardown export writes the STALE jar — exactly
+		// what a close would re-export — and the call order is recorded.
+		var order []string
+		m.launch = func(_ context.Context, _ string, _ Config) (*profileSession, error) {
+			return &profileSession{
+				dir: dir,
+				closeFn: func() error {
+					order = append(order, "close")
+					return nil
+				},
+				exportFn: func() error {
+					order = append(order, "export")
+					return writeCookieJar(dir, stale) // the stale teardown export
+				},
+			}, nil
+		}
+		_, release, err := m.acquire(context.Background(), browserDir, "work", b.cfg)
+		require.NoError(t, err)
+		release()
+		m.parkAttention(&attentionRequest{ID: "tk-d1", Kind: attentionTakeover, Profile: "work"})
+		b.mgr.holdProfileSession("work", "tk-d1")
+
+		res := callHandler(t, b.handleClientTakeoverDeliver, map[string]any{
+			"requestID": "tk-d1",
+			"jar":       fresh,
+		})
+		require.False(t, res.IsError, "delivery succeeds: %s", resultText(t, res))
+		var got takeoverDeliveredResult
+		require.NoError(t, json.Unmarshal([]byte(resultText(t, res)), &got))
+		require.Equal(t, "delivered", got.Status)
+
+		// Ordering: the teardown export and close both happened, and the fresh
+		// jar was written AFTER them — it survived the stale export.
+		require.Equal(t, []string{"export", "close"}, order)
+		m.mu.Lock()
+		_, live := m.sessions["work"]
+		m.mu.Unlock()
+		require.False(t, live, "the held session was closed and forgotten")
+
+		// File-level parity: the next launch would inject exactly the fresh
+		// jar, HttpOnly cookie included (readCookieJar is what inject runs).
+		saved, err := readCookieJar(dir)
+		require.NoError(t, err)
+		require.Equal(t, fresh, saved)
+
+		// The attention entry stays parked: the parent resolves right after.
+		_, parked := m.findAttention("tk-d1")
+		require.True(t, parked)
+	})
+
+	t.Run("a dead held session still delivers the jar", func(t *testing.T) {
+		b, m := clientTestTools(t)
+		browserDir := b.cfg.BrowserDir
+		dir, err := ProfileDir(browserDir, "work")
+		require.NoError(t, err)
+		require.NoError(t, os.MkdirAll(dir, 0o700))
+		// No live session at all: the person's window is already gone.
+		m.parkAttention(&attentionRequest{ID: "tk-d2", Kind: attentionTakeover, Profile: "work"})
+
+		res := callHandler(t, b.handleClientTakeoverDeliver, map[string]any{
+			"requestID": "tk-d2",
+			"jar":       fresh,
+		})
+		require.False(t, res.IsError)
+		saved, err := readCookieJar(dir)
+		require.NoError(t, err)
+		require.Equal(t, fresh, saved, "the jar lands for the next launch regardless")
+	})
+
+	t.Run("unknown requestID is inert", func(t *testing.T) {
+		b, _ := clientTestTools(t)
+		res := callHandler(t, b.handleClientTakeoverDeliver, map[string]any{
+			"requestID": "ghost", "jar": fresh,
+		})
+		require.True(t, res.IsError)
+		require.Equal(t, inertRefusal, resultText(t, res))
+	})
+
+	t.Run("a secret-kind entry is inert too", func(t *testing.T) {
+		b, m := clientTestTools(t)
+		m.parkAttention(&attentionRequest{ID: "sk-1", Kind: attentionSecret, Profile: "work"})
+		res := callHandler(t, b.handleClientTakeoverDeliver, map[string]any{
+			"requestID": "sk-1", "jar": fresh,
+		})
+		require.True(t, res.IsError)
+		require.Equal(t, inertRefusal, resultText(t, res))
+	})
+
+	t.Run("jar validation refusals carry the fixed reason", func(t *testing.T) {
+		b, m := clientTestTools(t)
+		m.parkAttention(&attentionRequest{ID: "tk-d3", Kind: attentionTakeover, Profile: "work"})
+		for _, tc := range []struct {
+			name string
+			jar  CookieJarFile
+		}{
+			{"empty jar", CookieJarFile{}},
+			{"cookie without a value", CookieJarFile{Cookies: []StoredCookie{{Name: "sid"}}}},
+			{"cookie without a name", CookieJarFile{Cookies: []StoredCookie{{Value: "v"}}}},
+			{"over the cookie cap", CookieJarFile{Cookies: oversizedCookies()}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				res := callHandler(t, b.handleClientTakeoverDeliver, map[string]any{
+					"requestID": "tk-d3", "jar": tc.jar,
+				})
+				require.False(t, res.IsError)
+				var got channelFailedResult
+				require.NoError(t, json.Unmarshal([]byte(resultText(t, res)), &got))
+				require.Equal(t, "failed", got.Status)
+				require.Equal(t, reasonInvalidCookieJar, got.ReasonCode)
+			})
+		}
+	})
+}
+
+// oversizedCookies builds a jar one cookie over the delivery cap.
+func oversizedCookies() []StoredCookie {
+	cookies := make([]StoredCookie, maxDeliveredCookies+1)
+	for i := range cookies {
+		cookies[i] = StoredCookie{Name: fmt.Sprintf("c%d", i), Value: "v"}
+	}
+	return cookies
+}
+
+// TestToolset_ClientDeliverGated pins the registration rule: the
+// __client_takeover_deliver channel exists only on spawns whose parent
+// enabled the client resolution — the tool list is the prompt surface, so an
+// ungated spawn leaves no trace of it.
+func TestToolset_ClientDeliverGated(t *testing.T) {
+	deliverName := "__client_takeover_deliver"
+
+	names := func(cfg Config) []string {
+		res := listTools(t, NewMCPServer(cfg, "test"))
+		out := make([]string, 0, len(res.Tools))
+		for _, tool := range res.Tools {
+			out = append(out, tool.Name)
+		}
+		return out
+	}
+
+	t.Run("disabled leaves no trace", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.TakeoverViaClient = false
+		require.NotContains(t, names(cfg), deliverName)
+	})
+
+	t.Run("enabled registers it beside the takeover trio", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.TakeoverViaClient = true
+		got := names(cfg)
+		require.Contains(t, got, deliverName)
+		for _, name := range takeoverToolNames {
+			require.Contains(t, got, name, "the trio rides TakeoverAvailable, independent of the client mode")
+		}
+	})
 }

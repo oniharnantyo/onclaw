@@ -14,6 +14,9 @@ declare module "@wailsio/runtime" {
         interface CustomEvents {
             "channels:changed": services$0.ChannelChangedEvent;
             "channels:state": services$0.ChannelStateEvent;
+            "client-bridge:announce": services$0.ClientBridgeAnnounceEvent;
+            "client-bridge:result": services$0.ClientBridgeResultEvent;
+            "client:presence": services$0.ClientPresenceEvent;
             "gateway:state": services$0.GatewayStateEvent;
             "group:\u003Cid\u003E:event": services$0.GroupEvent;
             "groups:changed": services$0.GroupsChangedEvent;
@@ -21,6 +24,7 @@ declare module "@wailsio/runtime" {
             "mcp:oauth:completed": services$0.MCPOAuthCompletedEvent;
             "notifications:open": services$0.NotificationOpenEvent;
             "schedules:changed": services$0.SchedulesChangedEvent;
+            "servers:connect": services$0.ConnectLinkEvent;
             "turns:changed": services$0.TurnsChangedEvent;
             "webhooks:changed": services$0.WebhooksChangedEvent;
         }

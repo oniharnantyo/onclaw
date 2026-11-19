@@ -43,6 +43,7 @@ import {
 
 import { cn } from "../../../lib/cn";
 import type { PlanTask } from "../../../../bindings/github.com/oniharnantyo/buddies/internal/sessions/models";
+import { usePanelStore, type PanelStoreState } from "../../panel/store";
 import { trajectoryTab } from "../components/panelRenderers";
 import {
   agentCounts,
@@ -197,7 +198,8 @@ export function RunSurfaces(): ReactElement | null {
   );
 
   const activeAgentID = useChatStore((s: ExtendedChatStore) => s.activeAgentID);
-  const openPanelTab = useChatStore((s: ExtendedChatStore) => s.openPanelTab);
+  // The tab state lives in the panel kit's store now (add-panel-host D3).
+  const openTab = usePanelStore((s: PanelStoreState) => s.open);
   const [expanded, setExpanded] = useState(false);
 
   const rows = useMemo(() => agentRows(tasks), [tasks]);
@@ -214,9 +216,7 @@ export function RunSurfaces(): ReactElement | null {
 
     if (activeAgentID === null) return;
 
-    openPanelTab(
-      trajectoryTab(activeAgentID, row.id, row.transcriptPath, row.name)
-    );
+    openTab(trajectoryTab(activeAgentID, row.id, row.transcriptPath, row.name));
   };
 
   const planVisible = groups.total > 0;

@@ -13,6 +13,7 @@ import { Chip } from "../../../components/ui/Chip";
 import { StatusDot } from "../../../components/ui/StatusDot";
 import type { StatusDotStatus } from "../../../components/ui/StatusDot";
 import { Toggle } from "../../../components/ui/Toggle";
+import { useCapabilities } from "../../../lib/capabilities";
 import { client } from "../../../lib/client";
 import type { SettingsPaneConfig } from "../types";
 
@@ -80,15 +81,25 @@ function hasManageURL(permission: ComputerPermission): boolean {
  * and applies a grant change (the backend restarts the driver when one
  * occurred, since permission answers are cached per daemon process); the
  * one-time driver download state with its verification outcome; and a
- * status line fed by the live supervision aggregate. In server mode the
- * whole lane answers available=false and the pane presents the capability
- * as unavailable instead of offering toggles that cannot work (design D9,
- * spec computer-use "Desktop-only availability"). Both themes ride the
- * contract tokens, mirroring BrowserUsePane.
+ * status line fed by the live supervision aggregate. Availability rides the
+ * two-gate rule (add-sandbox-seam spec sandbox "Sandbox-aware toolset
+ * availability"): the host must advertise the `computer-use` capability —
+ * which display-capable servers now do, not just desktop builds — AND the
+ * status aggregate must answer available; when the capability is absent the
+ * pane presents the capability as unavailable instead of offering toggles
+ * that cannot work. When the host also advertises `sandbox-displays`, a
+ * note explains that each agent runs on its own virtual display on this
+ * host. Both themes ride the contract tokens, mirroring BrowserUsePane.
  */
 export default function ComputerUsePane(_props: {
   pane: SettingsPaneConfig;
 }): ReactElement {
+  // The host's advertised capability set (add-host-capabilities design D5):
+  // false while the read is in flight — the safe default hides the lane.
+  const { has } = useCapabilities();
+  const advertised = has("computer-use");
+  const sandboxDisplays = has("sandbox-displays");
+
   const [enabled, setEnabled] = useState(false);
   const [status, setStatus] = useState<ComputerStatus | null>(null);
 
@@ -174,6 +185,7 @@ export default function ComputerUsePane(_props: {
    * issued itself. */
   const openManage = async (permission: ComputerPermission): Promise<void> => {
     setGeneralError(null);
+
     try {
       await client.settings.openComputerManageURL(permission.manage_url);
     } catch (err) {
@@ -181,7 +193,10 @@ export default function ComputerUsePane(_props: {
     }
   };
 
-  const available = status?.available === true;
+  // Two gates: the host must advertise `computer-use` (any sandbox
+  // implementation can back it) and the status aggregate must answer
+  // available. Either failing keeps the controls hidden.
+  const available = advertised && status?.available === true;
   const permissions = status?.permissions ?? [];
 
   return (
@@ -202,9 +217,10 @@ export default function ComputerUsePane(_props: {
             stay hidden and no daemon runs until every OS permission is granted.
           </p>
 
-          {/* Server mode (design D9): the lane is absent — present the
-              capability as unavailable, with no toggle that cannot work. */}
-          {!available ? (
+          {/* The host does not advertise `computer-use` (add-sandbox-seam:
+              no sandbox implementation can back it) — present the capability
+              as unavailable, with no toggle that cannot work. */}
+          {!advertised ? (
             <div
               className="rounded-md border border-line p-3"
               data-testid="computer-unavailable"
@@ -276,6 +292,19 @@ export default function ComputerUsePane(_props: {
             >
               On Linux the driver uses X11 by default; running under Wayland
               requires opting in.
+            </p>
+          ) : null}
+
+          {/* Display sandboxes (add-sandbox-seam): the host also advertises
+              `sandbox-displays` — each agent runs on its own virtual display
+              on this host. */}
+          {available && sandboxDisplays ? (
+            <p
+              className="text-[11px] leading-4 text-muted"
+              data-testid="computer-sandbox-note"
+            >
+              On this host each agent gets its own virtual display, so computer
+              use runs per agent instead of on one shared screen.
             </p>
           ) : null}
 

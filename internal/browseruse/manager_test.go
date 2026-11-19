@@ -278,13 +278,13 @@ func TestBrowserTools_WithSessionExportsJarAfterAction(t *testing.T) {
 	}
 	b := &browserTools{cfg: DefaultConfig(), mgr: m}
 
-	_, err := b.withSession(context.Background(), "work", func(_ context.Context, _ *profileSession) (any, error) {
+	_, err := b.withSession(context.Background(), profileResolution{Key: "work", Name: "work"}, func(_ context.Context, _ *profileSession) (any, error) {
 		return nil, nil
 	})
 	require.NoError(t, err)
 	require.Equal(t, int32(1), exports.Load(), "the jar must export after a successful action")
 
-	_, err = b.withSession(context.Background(), "work", func(_ context.Context, _ *profileSession) (any, error) {
+	_, err = b.withSession(context.Background(), profileResolution{Key: "work", Name: "work"}, func(_ context.Context, _ *profileSession) (any, error) {
 		return nil, errors.New("action failed")
 	})
 	require.Error(t, err)

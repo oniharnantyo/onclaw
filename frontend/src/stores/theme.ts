@@ -1,6 +1,7 @@
 import { create, type StoreApi } from "zustand";
 
 import { client } from "../lib/client";
+import { hasCapability } from "../lib/capabilities";
 import {
   applyTheme,
   cyclePreference,
@@ -26,6 +27,16 @@ const systemMql: MediaQueryList | undefined = window.matchMedia?.(
 // store flips ready.
 function syncWindowAppearance(theme: ResolvedTheme): void {
   if (!usePlatformStore.getState().isDesktopApp) return;
+
+  // The theme capability is the authoritative gate (add-host-capabilities
+  // task 3.4): the setLight call rides only where the host advertises
+  // `theme`, reading the capability snapshot rather than build-time
+  // assumptions so the same bundle serves both host shapes. The
+  // isDesktopApp guard stays above — it also drives the late-injection
+  // retry wiring below. Without `theme` (and while the snapshot is still
+  // null) the call would refuse anyway; skipping it avoids the doomed
+  // round-trip.
+  if (!hasCapability("theme")) return;
 
   client.windowTheme.setLight(theme === "light").catch(() => {});
 }

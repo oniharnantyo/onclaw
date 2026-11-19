@@ -14,6 +14,7 @@ import {
   formatElapsed,
   formatLatency,
   parseSentenceMarkup,
+  toolCount,
   toolDisplayInfo,
   toolSentence,
   urlHost,
@@ -466,5 +467,106 @@ describe("latency and clock formatting", () => {
   it("splits hosts from URLs", () => {
     expect(urlHost("https://example.com/x?y=1")).toBe("example.com");
     expect(urlHost("not a url")).toBe("not a url");
+  });
+});
+
+describe("micro-stat counts (task 3.2, design D4)", () => {
+  /** One toolCount call: a completed call with the given fields. */
+  function count(
+    name: string,
+    args: ToolArgs,
+    result: string,
+    overrides: { state?: "running" | "done"; isError?: boolean } = {}
+  ): string | null {
+    return toolCount({
+      name,
+      args,
+      result,
+      state: overrides.state ?? DONE,
+      isError: overrides.isError ?? false,
+    });
+  }
+
+  it("derives the count the display mapping computes for the delivered payload", () => {
+    expect(
+      count(
+        "read_file",
+        { file_path: "/w/a.md" },
+        "     1\tfirst\n     2\tsecond\n"
+      )
+    ).toBe("2 lines");
+    expect(
+      count("read_file", { file_path: "/w/a.md" }, "     1\tfirst\n")
+    ).toBe("1 line");
+    expect(
+      count(
+        "write_file",
+        { file_path: "/w/new.go", content: "package main\n" },
+        "wrote"
+      )
+    ).toBe("1 line");
+    expect(count("ls", { path: "/w/src" }, "a.ts\nb.ts\n")).toBe("2 entries");
+    expect(count("glob", { pattern: "**/*.ts" }, "a.ts\nb.ts\nc.ts\n")).toBe(
+      "3 paths"
+    );
+    expect(
+      count(
+        "grep",
+        { pattern: "x", output_mode: "content" },
+        "a.ts:1:let x\nb.ts:2:let x\n"
+      )
+    ).toBe("2 matches");
+    expect(
+      count(
+        "web_search",
+        { query: "weather" },
+        '{"results":[{"title":"a","url":"https://a.dev","snippet":"s"}]}'
+      )
+    ).toBe("1 result");
+    expect(
+      count(
+        "todo_write",
+        { items: [{ key: "k1" }] },
+        '{"items":[{"key":"k1"}]}'
+      )
+    ).toBe("1 item");
+    expect(count("task_list", {}, "#1 first\n#2 second\n")).toBe("2 tasks");
+    expect(
+      count(
+        "mcp__browser-use__snapshot",
+        {},
+        '{"elements":[{"role":"button"},{"role":"textbox"}]}'
+      )
+    ).toBe("2 elements");
+  });
+
+  it("mints no count where the mapping derives none", () => {
+    // The command is the sentence — no count rides it.
+    expect(count("execute", { command: "ls" }, "out")).toBeNull();
+    // The diff is the body — no count.
+    expect(count("edit_file", { file_path: "/w/a.ts" }, "replaced")).toBeNull();
+    // An unnumbered read result has no rows to count.
+    expect(
+      count("read_file", { file_path: "/w/a.md" }, "plain text")
+    ).toBeNull();
+    // Unknown and MCP tools mint no count.
+    expect(count("mcp__other__tool", {}, "{}")).toBeNull();
+    // The browser actions without a delivered list mint none.
+    expect(
+      count("mcp__browser-use__navigate", { url: "https://a.dev" }, "ok")
+    ).toBeNull();
+  });
+
+  it("reads nothing from a running or failed call", () => {
+    expect(
+      count("read_file", { file_path: "/w/a.md" }, "     1\tc\n", {
+        state: RUNNING,
+      })
+    ).toBeNull();
+    expect(
+      count("grep", { pattern: "x", output_mode: "content" }, "exit status 1", {
+        isError: true,
+      })
+    ).toBeNull();
   });
 });

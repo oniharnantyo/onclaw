@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/oniharnantyo/buddies/internal/agents/mcp"
+	"github.com/oniharnantyo/buddies/internal/browseruse"
 	"github.com/oniharnantyo/buddies/internal/sessions"
 )
 
@@ -384,8 +385,8 @@ func TestResolveInput_StaleAndKindRefusals(t *testing.T) {
 		interruptID: "take-pending",
 		attention:   sessions.AttentionTakeover,
 		resolved:    make(chan inputResolution, 1),
-		begin:       make(chan struct{}, 1),
-		beginResult: make(chan error, 1),
+		begin:       make(chan string, 1),
+		beginResult: make(chan beginOutcome, 1),
 	}
 	f.mgr.mu.Unlock()
 	require.NoError(t, f.sessions.Append(t.Context(), sess.ID, []sessions.Event{
@@ -400,16 +401,21 @@ func TestResolveInput_StaleAndKindRefusals(t *testing.T) {
 	// a second begin conflicts, and a begin aimed at a secret-kind id
 	// conflicts too.
 	beginDone := make(chan error, 1)
-	go func() { beginDone <- f.mgr.BeginTakeover(t.Context(), sess.ID, "take-pending") }()
+	go func() {
+		_, err := f.mgr.BeginTakeover(t.Context(), sess.ID, "take-pending")
+		beginDone <- err
+	}()
 	f.mgr.mu.Lock()
 	takeEntry := f.mgr.pendingInputs["take-pending"]
 	f.mgr.mu.Unlock()
 	<-takeEntry.begin
-	takeEntry.beginResult <- nil
+	takeEntry.beginResult <- beginOutcome{}
 	require.NoError(t, <-beginDone)
-	require.ErrorIs(t, f.mgr.BeginTakeover(t.Context(), sess.ID, "take-pending"), ErrInputNotPending,
+	_, err := f.mgr.BeginTakeover(t.Context(), sess.ID, "take-pending")
+	require.ErrorIs(t, err, ErrInputNotPending,
 		"the card is already active")
-	require.ErrorIs(t, f.mgr.BeginTakeover(t.Context(), sess.ID, pending.Input.InterruptID), ErrInputNotPending)
+	_, err = f.mgr.BeginTakeover(t.Context(), sess.ID, pending.Input.InterruptID)
+	require.ErrorIs(t, err, ErrInputNotPending)
 
 	// ResolveAttention refuses an outcome outside the fixed vocabulary.
 	require.Error(t, f.mgr.ResolveAttention(t.Context(), sess.ID, "take-pending", "expired"))
@@ -541,11 +547,14 @@ func TestTakeover_BeginAndEndings(t *testing.T) {
 
 			// Approve: the child hands the browser over; BeginTakeover
 			// returns nil only after the ack.
-			require.NoError(t, f.mgr.BeginTakeover(t.Context(), sess.ID, pending.Input.InterruptID))
+			begun, berr := f.mgr.BeginTakeover(t.Context(), sess.ID, pending.Input.InterruptID)
+			require.NoError(t, berr)
+			require.Empty(t, begun.StreamSessionID, "the headed begin carries no stream session id")
 			require.Equal(t, []string{`{"requestID":"take-1"}`}, begin.recorded())
 
 			// A second begin conflicts — the card is already active.
-			require.ErrorIs(t, f.mgr.BeginTakeover(t.Context(), sess.ID, pending.Input.InterruptID), ErrInputNotPending)
+			_, err := f.mgr.BeginTakeover(t.Context(), sess.ID, pending.Input.InterruptID)
+			require.ErrorIs(t, err, ErrInputNotPending)
 
 			// Done/Cancel: the receipt lands and the parked call returns the
 			// ending result; the child's held state ends at the outcome.
@@ -590,13 +599,14 @@ func TestTakeover_BeginChildFailure(t *testing.T) {
 	resultCh := invokeAsync(t.Context(), wrapper, `{}`)
 	pending := awaitInputRequired(t, f, sess.ID)
 
-	require.Error(t, f.mgr.BeginTakeover(t.Context(), sess.ID, pending.Input.InterruptID),
-		"the failed ack surfaces to the caller")
+	_, berr := f.mgr.BeginTakeover(t.Context(), sess.ID, pending.Input.InterruptID)
+	require.Error(t, berr, "the failed ack surfaces to the caller")
 
 	// The failed begin releases the claim: a retry (against a healed child)
 	// proceeds and completes.
 	begin.reply = staticReply(`{"status":"started"}`)
-	require.NoError(t, f.mgr.BeginTakeover(t.Context(), sess.ID, pending.Input.InterruptID))
+	_, berr = f.mgr.BeginTakeover(t.Context(), sess.ID, pending.Input.InterruptID)
+	require.NoError(t, berr)
 	require.NoError(t, f.mgr.ResolveAttention(t.Context(), sess.ID, pending.Input.InterruptID, sessions.InputCompleted))
 	res := <-resultCh
 	require.JSONEq(t, `{"status":"completed","next":"take a fresh snapshot"}`, res.out)
@@ -744,4 +754,228 @@ func TestAttentionSecret_IdentifierFlow(t *testing.T) {
 	require.Len(t, deliveries, 1)
 	require.JSONEq(t, fmt.Sprintf(`{"requestID":"req-9","value":%q,"identifier":%q}`, typedValue, typedIdent), deliveries[0])
 	assertNoValueInEvents(t, f, sess.ID, typedValue)
+}
+
+// TestTakeover_ClientBeginThreadsMode pins the client resolution's begin wire
+// shape (add-client-takeover): BeginTakeoverViaClient threads mode=client
+// into the child's __begin_takeover call, while the host-mode BeginTakeover
+// keeps the pre-client shape with no mode field.
+func TestTakeover_ClientBeginThreadsMode(t *testing.T) {
+	src := newSystemMCPSource()
+	request := &scriptedChildTool{raw: "__request_takeover", reply: staticReply(
+		`{"status":"ready","requestID":"take-c0","profile":"work"}`)}
+	begin := &scriptedChildTool{raw: "__begin_takeover", reply: staticReply(`{"status":"started"}`)}
+	release := &scriptedChildTool{raw: "__resolve_attention", reply: staticReply(`{"status":"ok"}`)}
+	src.tools[mcp.SystemServerID] = []tool.BaseTool{request, begin, release, fakeMCPTool{raw: "request_takeover"}}
+
+	f := newFixture(t, func(_ []*schema.Message) fakeReply {
+		return fakeReply{text: "ok", promptTokens: 1, completionTokens: 1}
+	}, WithMCPManager(src))
+	sess := f.newSession(t)
+
+	wrapper := resolveAttentionSurface(t, f, src, sess.ID, "turn-take-c0", "mcp__browser-use__request_takeover")
+	resultCh := invokeAsync(t.Context(), wrapper, `{"reason":"sign-in-blocked"}`)
+	pending := awaitInputRequired(t, f, sess.ID)
+
+	require.NoError(t, f.mgr.BeginTakeoverViaClient(t.Context(), sess.ID, pending.Input.InterruptID))
+	require.Equal(t, []string{`{"mode":"client","requestID":"take-c0"}`}, begin.recorded(),
+		"the client resolution rides the begin call's mode field")
+
+	// End the client card; a fresh card driven through the host-mode
+	// BeginTakeover keeps the byte-exact pre-client shape.
+	require.NoError(t, f.mgr.ResolveAttention(t.Context(), sess.ID, pending.Input.InterruptID, sessions.InputCancelled))
+	res := <-resultCh
+	require.JSONEq(t, `{"status":"cancelled"}`, res.out)
+
+	wrapper2 := resolveAttentionSurface(t, f, src, sess.ID, "turn-take-c1", "mcp__browser-use__request_takeover")
+	resultCh2 := invokeAsync(t.Context(), wrapper2, `{"reason":"sign-in-blocked"}`)
+	pending2 := awaitInputRequired(t, f, sess.ID)
+	_, berr := f.mgr.BeginTakeover(t.Context(), sess.ID, pending2.Input.InterruptID)
+	require.NoError(t, berr)
+	require.Equal(t,
+		[]string{`{"mode":"client","requestID":"take-c0"}`, `{"requestID":"take-c0"}`},
+		begin.recorded(),
+		"the host-mode begin carries no mode field — the child's default")
+	require.NoError(t, f.mgr.ResolveAttention(t.Context(), sess.ID, pending2.Input.InterruptID, sessions.InputCancelled))
+	<-resultCh2
+}
+
+// TestTakeover_BeginCarriesStreamSessionID pins the streamed resolution's
+// begin handshake end to end (add-remote-takeover-viewer): the child's
+// __begin_takeover result — the takeoverActiveResult JSON shape — rides the
+// parked call's begin outcome, and BeginTakeover returns the stream session
+// id the WS lane opens with. The headed and client shapes omit the field
+// (the child's omitempty): their begins return an empty id. A failed begin
+// keeps the error semantics and an empty result.
+func TestTakeover_BeginCarriesStreamSessionID(t *testing.T) {
+	src := newSystemMCPSource()
+	request := &scriptedChildTool{raw: "__request_takeover", reply: staticReply(
+		`{"status":"ready","requestID":"take-s0","profile":"work"}`)}
+	begin := &scriptedChildTool{raw: "__begin_takeover", reply: staticReply(
+		`{"status":"active","resolution":"stream","streamSessionID":"ts-1"}`)}
+	release := &scriptedChildTool{raw: "__resolve_attention", reply: staticReply(`{"status":"ok"}`)}
+	src.tools[mcp.SystemServerID] = []tool.BaseTool{request, begin, release, fakeMCPTool{raw: "request_takeover"}}
+
+	f := newFixture(t, func(_ []*schema.Message) fakeReply {
+		return fakeReply{text: "ok", promptTokens: 1, completionTokens: 1}
+	}, WithMCPManager(src))
+	sess := f.newSession(t)
+
+	wrapper := resolveAttentionSurface(t, f, src, sess.ID, "turn-take-s0", "mcp__browser-use__request_takeover")
+	resultCh := invokeAsync(t.Context(), wrapper, `{"reason":"sign-in-blocked"}`)
+	pending := awaitInputRequired(t, f, sess.ID)
+
+	// The streamed begin: the child result's streamSessionID crosses the
+	// parked-call boundary into the caller's result, untouched.
+	begun, berr := f.mgr.BeginTakeover(t.Context(), sess.ID, pending.Input.InterruptID)
+	require.NoError(t, berr)
+	require.Equal(t, "ts-1", begun.StreamSessionID,
+		"the child's begin result stream session id reaches BeginTakeover's result")
+
+	require.NoError(t, f.mgr.ResolveAttention(t.Context(), sess.ID, pending.Input.InterruptID, sessions.InputCancelled))
+	res := <-resultCh
+	require.JSONEq(t, `{"status":"cancelled"}`, res.out)
+
+	// The headed shape ({"status":"active"} only — no stream field): the
+	// begin succeeds with an empty stream session id.
+	wrapper2 := resolveAttentionSurface(t, f, src, sess.ID, "turn-take-s1", "mcp__browser-use__request_takeover")
+	resultCh2 := invokeAsync(t.Context(), wrapper2, `{"reason":"sign-in-blocked"}`)
+	pending2 := awaitInputRequired(t, f, sess.ID)
+	begin.reply = staticReply(`{"status":"active"}`)
+	begun2, berr2 := f.mgr.BeginTakeover(t.Context(), sess.ID, pending2.Input.InterruptID)
+	require.NoError(t, berr2)
+	require.Empty(t, begun2.StreamSessionID, "the headed begin result carries no stream session id")
+
+	require.NoError(t, f.mgr.ResolveAttention(t.Context(), sess.ID, pending2.Input.InterruptID, sessions.InputCancelled))
+	<-resultCh2
+
+	// The client shape: the same empty-id rule.
+	wrapper3 := resolveAttentionSurface(t, f, src, sess.ID, "turn-take-s2", "mcp__browser-use__request_takeover")
+	resultCh3 := invokeAsync(t.Context(), wrapper3, `{"reason":"sign-in-blocked"}`)
+	pending3 := awaitInputRequired(t, f, sess.ID)
+	begin.reply = staticReply(`{"status":"active","resolution":"client"}`)
+	require.NoError(t, f.mgr.BeginTakeoverViaClient(t.Context(), sess.ID, pending3.Input.InterruptID))
+	require.NoError(t, f.mgr.ResolveAttention(t.Context(), sess.ID, pending3.Input.InterruptID, sessions.InputCancelled))
+	<-resultCh3
+
+	// A begin invocation failure surfaces the error and an empty result.
+	wrapper4 := resolveAttentionSurface(t, f, src, sess.ID, "turn-take-s3", "mcp__browser-use__request_takeover")
+	resultCh4 := invokeAsync(t.Context(), wrapper4, `{"reason":"sign-in-blocked"}`)
+	pending4 := awaitInputRequired(t, f, sess.ID)
+	begin.reply = func(string) (string, error) { return "", errors.New("child is restarting") }
+	begun4, berr4 := f.mgr.BeginTakeover(t.Context(), sess.ID, pending4.Input.InterruptID)
+	require.Error(t, berr4)
+	require.Empty(t, begun4.StreamSessionID, "a failed begin returns an empty result")
+	require.NoError(t, f.mgr.ResolveAttention(t.Context(), sess.ID, pending4.Input.InterruptID, sessions.InputCancelled))
+	<-resultCh4
+}
+
+// TestTakeover_DeliverClientJar pins the delivery path (add-client-takeover):
+// DeliverClientTakeoverJar invokes the child's __client_takeover_deliver with
+// the jar, then resolves the takeover completed — the card receipt and the
+// parked call's ending land exactly like a person's Done. The lookup key is
+// the card's interrupt id; the child call still carries the entry's child
+// requestID.
+func TestTakeover_DeliverClientJar(t *testing.T) {
+	src := newSystemMCPSource()
+	request := &scriptedChildTool{raw: "__request_takeover", reply: staticReply(
+		`{"status":"ready","requestID":"take-c2","profile":"work"}`)}
+	begin := &scriptedChildTool{raw: "__begin_takeover", reply: staticReply(`{"status":"started"}`)}
+	deliver := &scriptedChildTool{raw: "__client_takeover_deliver", reply: staticReply(`{"status":"delivered"}`)}
+	release := &scriptedChildTool{raw: "__resolve_attention", reply: staticReply(`{"status":"ok"}`)}
+	src.tools[mcp.SystemServerID] = []tool.BaseTool{request, begin, deliver, release, fakeMCPTool{raw: "request_takeover"}}
+
+	f := newFixture(t, func(_ []*schema.Message) fakeReply {
+		return fakeReply{text: "ok", promptTokens: 1, completionTokens: 1}
+	}, WithMCPManager(src))
+	sess := f.newSession(t)
+
+	wrapper := resolveAttentionSurface(t, f, src, sess.ID, "turn-take-c2", "mcp__browser-use__request_takeover")
+	resultCh := invokeAsync(t.Context(), wrapper, `{"reason":"sign-in-blocked"}`)
+	pending := awaitInputRequired(t, f, sess.ID)
+
+	require.NoError(t, f.mgr.BeginTakeoverViaClient(t.Context(), sess.ID, pending.Input.InterruptID))
+
+	jar := browseruse.CookieJarFile{Cookies: []browseruse.StoredCookie{
+		{Name: "sid", Value: "fresh-session", Domain: "example.com", HTTPOnly: true},
+	}}
+
+	// The delivery is keyed by the CARD's interrupt id — the only request
+	// identity the KindInputRequired event carries and the one the shell's
+	// bridge message holds.
+	interruptID := pending.Input.InterruptID
+
+	// Unknown interrupt ids refuse before any child call.
+	require.ErrorIs(t, f.mgr.DeliverClientTakeoverJar(t.Context(), "ghost", jar), ErrInputNotPending)
+	require.Empty(t, deliver.recorded())
+
+	require.NoError(t, f.mgr.DeliverClientTakeoverJar(t.Context(), interruptID, jar))
+
+	// The child got the jar addressed by the ENTRY's child requestID — the
+	// lookup key was the interrupt id, the child call's requestID is the
+	// ready receipt's "take-c2", never the interrupt id itself.
+	deliveries := deliver.recorded()
+	require.Len(t, deliveries, 1)
+	want, err := json.Marshal(map[string]any{"requestID": "take-c2", "jar": jar})
+	require.NoError(t, err)
+	require.JSONEq(t, string(want), deliveries[0],
+		"the child call carries the entry's child requestID and the full jar")
+	require.NotContains(t, deliveries[0], interruptID,
+		"the interrupt id never substitutes for the child requestID on the wire")
+	require.Equal(t, []string{`{"outcome":"completed","requestID":"take-c2"}`}, release.recorded())
+
+	// The parked call returned the completed ending; the receipt is durable.
+	res := <-resultCh
+	require.NoError(t, res.err)
+	require.JSONEq(t, `{"status":"completed","next":"take a fresh snapshot"}`, res.out)
+	events := mustEvents(t, f, sess.ID)
+	require.Equal(t, sessions.KindInputResolved, events[len(events)-1].Kind)
+	require.Equal(t, sessions.InputCompleted, events[len(events)-1].Input.Outcome)
+	require.Empty(t, f.mgr.pendingInputs, "the resolved takeover dropped its registry entry")
+}
+
+// TestTakeover_DeliverClientJarChildFailure pins the retry path: a failed
+// delivery surfaces the error, keeps the takeover pending, and a retry
+// against a healed child completes it.
+func TestTakeover_DeliverClientJarChildFailure(t *testing.T) {
+	src := newSystemMCPSource()
+	request := &scriptedChildTool{raw: "__request_takeover", reply: staticReply(
+		`{"status":"ready","requestID":"take-c3","profile":"work"}`)}
+	begin := &scriptedChildTool{raw: "__begin_takeover", reply: staticReply(`{"status":"started"}`)}
+	deliver := &scriptedChildTool{raw: "__client_takeover_deliver", reply: func(string) (string, error) {
+		return "", errors.New("child is restarting")
+	}}
+	release := &scriptedChildTool{raw: "__resolve_attention", reply: staticReply(`{"status":"ok"}`)}
+	src.tools[mcp.SystemServerID] = []tool.BaseTool{request, begin, deliver, release, fakeMCPTool{raw: "request_takeover"}}
+
+	f := newFixture(t, func(_ []*schema.Message) fakeReply {
+		return fakeReply{text: "ok", promptTokens: 1, completionTokens: 1}
+	}, WithMCPManager(src))
+	sess := f.newSession(t)
+
+	wrapper := resolveAttentionSurface(t, f, src, sess.ID, "turn-take-c3", "mcp__browser-use__request_takeover")
+	resultCh := invokeAsync(t.Context(), wrapper, `{"reason":"sign-in-blocked"}`)
+	pending := awaitInputRequired(t, f, sess.ID)
+
+	require.NoError(t, f.mgr.BeginTakeoverViaClient(t.Context(), sess.ID, pending.Input.InterruptID))
+
+	jar := browseruse.CookieJarFile{Cookies: []browseruse.StoredCookie{{Name: "sid", Value: "fresh"}}}
+	require.Error(t, f.mgr.DeliverClientTakeoverJar(t.Context(), pending.Input.InterruptID, jar),
+		"the failed delivery surfaces to the caller")
+
+	// The takeover stays pending: no receipt, no child release, the person can
+	// retry or cancel.
+	require.Empty(t, release.recorded())
+	require.NotNil(t, pendingInputFromEvents(mustEvents(t, f, sess.ID)))
+	f.mgr.mu.Lock()
+	_, live := f.mgr.pendingInputs[pending.Input.InterruptID]
+	f.mgr.mu.Unlock()
+	require.True(t, live, "the registry entry survived the failed delivery")
+
+	// A retry against a healed child resolves it — still keyed by the card's
+	// interrupt id.
+	deliver.reply = staticReply(`{"status":"delivered"}`)
+	require.NoError(t, f.mgr.DeliverClientTakeoverJar(t.Context(), pending.Input.InterruptID, jar))
+	res := <-resultCh
+	require.JSONEq(t, `{"status":"completed","next":"take a fresh snapshot"}`, res.out)
 }
