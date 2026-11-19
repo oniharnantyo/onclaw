@@ -209,79 +209,100 @@ the wordmark, matching the existing shell split.
 
 ### Requirement: Collapsible navigation rail
 
-The navigation rail SHALL offer a toggle in its header that collapses it to
-an icon-only width (labels hidden) and back. The collapsed state SHALL keep
-all rail actions reachable by icon, SHALL persist across reloads of the web
-frontend, and both states SHALL render legibly in both themes.
+The navigation rail's permanent grammar SHALL be the icon rail: every rail
+action — the workspace picker, the menu destinations, the theme control, and
+settings — SHALL render as an icon with an accessible name, with no labeled
+expanded variant. The rail SHALL offer a hide affordance that folds it to
+zero inline size while it stays mounted — nothing it holds paints or
+receives pointers — and the work area SHALL take the freed width; a restore
+affordance — the content island's corner expand control, which on chat
+DEFERS to the sessions rail's own expand host while the roster strip is
+visible there, taking over when the roster is hidden too (the strip renders
+null) and on every non-chat menu, so exactly one control renders at any
+time — SHALL bring the icon rail back. The hidden state SHALL persist across reloads of the web frontend
+under its own namespaced preference key beside the rail's other shell
+preferences; the retired labeled-state preference SHALL NOT be read. While
+hidden at desktop widths on the desktop app, the window's title strip SHALL
+reserve the system traffic lights' zone so nothing renders beneath them.
+Both states SHALL render legibly in both themes.
 
 #### Scenario: Collapse to icons
 
-- **WHEN** the user activates the rail's collapse toggle
-- **THEN** the rail shrinks to icon-only width with labels hidden and the
-  work area widens
+- **WHEN** the user activates the rail's collapse affordance
+- **THEN** the rail — whose resting grammar is already icon-only — folds
+  away entirely and the work area widens to take its place
 
 #### Scenario: Collapse state survives reload
 
 - **WHEN** the user reloads the app after collapsing the rail
-- **THEN** the rail reopens in the collapsed state
+- **THEN** the rail reopens in the hidden state and the restore affordance
+  brings it back
 
+#### Scenario: Icon rail stays operable
+
+- **WHEN** the rail shows in its icons state
+- **THEN** every rail action is reachable by icon with an accessible name
+  matching its destination, in both themes
+
+#### Scenario: Restore returns the icon rail
+
+- **WHEN** the user activates the restore affordance while the rail is
+  hidden
+- **THEN** the icon rail unfolds in place with the same state it had
 ### Requirement: Frontend navigation menu
 
-The shell's persistent navigation island (desktop rail) SHALL present the app's
-destinations — chat, agents, schedules, knowledge, and settings — as a single
-flat menu: compact full-width rows, each with a leading icon and a truncated
-label, with no group headings between rows, in both light and dark themes. The
-active destination SHALL be marked by a tinted selection pill on its row while
-the row's label keeps the default foreground styling (the pill, not text color
-or weight, carries the active state). The island SHALL render as a flat column
-on the window canvas — with no bordered card, surface background, or rounded
-chrome of its own — so the menu reads as part of the window edge, while the
-content island remains the carded surface. The island's bottom cluster (theme
-control, settings) SHALL use the same compact row geometry so the island reads
-as one menu. When the rail is collapsed to the narrow icon rail, rows SHALL
-become icon-only while each control keeps an accessible name matching its
-destination. The below-desktop-breakpoint horizontal top-bar navigation is
-unaffected by this requirement.
+The shell's persistent navigation island (desktop rail) SHALL present the
+app's destinations — chat, agents, schedules, knowledge, and settings — as a
+single flat menu of icon controls: each destination renders as one compact
+icon control with an accessible name matching its destination, with no group
+headings and no text labels at any rail state. The active destination SHALL
+be marked by a tinted selection pill on its icon control. The island SHALL
+render as a flat column on the window canvas — with no bordered card,
+surface background, or rounded chrome of its own — so the menu reads as part
+of the window edge, while the content island remains the carded surface.
+The island's bottom cluster (theme control, settings) SHALL use the same
+compact icon geometry so the island reads as one menu. The
+below-desktop-breakpoint horizontal top-bar navigation is unaffected by this
+requirement.
 
 #### Scenario: Flat icon rows in the expanded island
 
-- **WHEN** the navigation island is expanded
-- **THEN** each destination renders as one compact full-width row with its
-  leading icon and label, and no group heading text appears between rows
+- **WHEN** the navigation island is shown at the desktop breakpoint
+- **THEN** each destination renders as one compact icon control with an
+  accessible name matching its destination, no group heading text appears
+  between rows, and no text label appears in the island
 
 #### Scenario: Selection pill marks the active destination
 
 - **WHEN** a destination is the active menu
-- **THEN** its row is highlighted with the accent-tint pill while its label
-  keeps the default foreground styling, and inactive rows show a tint only on
-  hover
+- **THEN** its icon control is highlighted with the accent-tint pill while
+  inactive controls show a tint only on hover
 
 #### Scenario: Bottom cluster shares the menu geometry
 
 - **WHEN** the theme control and the settings destination are shown in the
   island's bottom cluster
-- **THEN** they render at the same compact row height as the menu rows, and
-  activating the settings row displays the settings menu
+- **THEN** they render at the same compact icon geometry as the menu rows,
+  and activating the settings control displays the settings menu
 
 #### Scenario: Collapsed rail stays operable
 
-- **WHEN** the rail is collapsed to the narrow icon rail
-- **THEN** the destination rows become icon-only and each control remains
-  operable with an accessible name matching its destination label
+- **WHEN** the rail shows at the desktop breakpoint
+- **THEN** every destination and control remains operable by icon with an
+  accessible name matching its label
 
 #### Scenario: Island is a flat canvas column
 
 - **WHEN** the desktop navigation island is shown at the desktop breakpoint
 - **THEN** it renders without its own bordered card or surface background
-  while its rows, selection pill, and bottom cluster keep the flat-menu
-  grammar, and the content island remains the carded surface
+  while its selection pill and bottom cluster keep the flat-menu grammar,
+  and the content island remains the carded surface
 
 #### Scenario: Narrow layout unaffected
 
 - **WHEN** the window is below the desktop breakpoint
 - **THEN** the horizontal top-bar navigation renders as before, without the
   island's flat-menu row grammar
-
 ### Requirement: Settings renders inside the content island
 
 Opening Settings (rail item, ⌘,, or the application menu) SHALL show the
@@ -342,3 +363,40 @@ message actually carries a diagram.
 - **WHEN** the transcript first renders a code block
 - **THEN** highlighting comes from an on-demand chunk (a post-paint warm is
   permitted), not from the entry bundle
+
+### Requirement: Server picker in the shell
+
+The shell SHALL provide a server picker affordance that lists the Local workspace first (always present) followed by configured remote gateways, and that opens the add-gateway flow. The picker SHALL be reachable from the shell chrome without leaving the current workspace context.
+
+#### Scenario: Picker reachable during remote work
+
+- **WHEN** the user is viewing a remote gateway's workspace
+- **THEN** the picker remains reachable from the shell chrome and switching does not require closing or reloading the app shell itself
+
+### Requirement: Sandbox child lifecycle on the server host
+
+When a sandbox implementation spawns child processes (virtual display servers, driver daemons), the host process SHALL own their lifecycle: children are started lazily, are killed with the host on shutdown, and are force-killed after a crash by a parent-liveness watchdog. Child OOM scores SHALL be raised above the host's so the kernel kills a runaway child before the gateway. Child failure SHALL NOT stop the host: a crashed display or daemon is restarted with its agent's sandbox on the next use.
+
+#### Scenario: Host shutdown kills sandbox children
+
+- **WHEN** the server host shuts down while agent displays are running
+- **THEN** every display and daemon child is terminated before the process exits
+
+#### Scenario: Runaway child dies first
+
+- **WHEN** a display-backed agent's child process exhausts memory
+- **THEN** the kernel selects the child, the host keeps running, and the agent's sandbox restarts on its next use
+
+### Requirement: Client actions switch in the shell
+
+The shell SHALL provide, per paired gateway, a client-actions switch (default off) controlling whether that gateway's workspace may invoke enumerated client actions. The switch SHALL be presented in the shell's server/gateway context and SHALL apply immediately: turning it off refuses in-flight and subsequent requests. Consent cards for client actions SHALL be presented by the shell above any workspace content, naming the gateway and the specific action, and SHALL require explicit acceptance per action.
+
+#### Scenario: Switch applies immediately
+
+- **WHEN** the user turns off client actions for a gateway while that gateway holds a takeover awaiting client resolution
+- **THEN** the pending client path is refused at once and the takeover card stops offering it
+
+#### Scenario: Consent names both parties
+
+- **WHEN** a client action consent card is shown
+- **THEN** it names the gateway making the request and the exact action, and requires explicit acceptance before any local effect

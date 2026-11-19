@@ -49,19 +49,31 @@ While the gateway is Running, every enabled schedule SHALL fire within one minut
 - **WHEN** the same schedule exists under the headless server host and its recurrence time passes
 - **THEN** it fires exactly as it does on the desktop host
 
-### Requirement: One session per run
+### Requirement: Fires run in the agent's thread
 
-Each fire SHALL create a new chat session for the schedule's agent, titled from the schedule name and the local fire time, and SHALL submit the schedule's prompt as that session's opening user message so the turn runs to completion unattended. The session SHALL appear in the ordinary chat surface with its complete transcript, including tool calls and approvals. Fires of the same schedule that overlap in time SHALL each get their own session; a still-running earlier run SHALL NOT block the next fire.
+Each fire SHALL submit the schedule's prompt as a user turn in the
+schedule's agent's live thread (see `conversations`), so the turn runs to
+completion unattended and its complete transcript — tool calls, approvals,
+and outcome — appears in the ordinary chat surface for that agent. The turn
+SHALL be stamped with the schedule origin, and the fire SHALL record the
+thread session on the schedule's last-run record as before. Fires whose
+agent's thread has a turn in flight SHALL queue per the session's busy
+rules in arrival order; queueing MUST NOT lose a fire's prompt.
 
-#### Scenario: Fire produces a visible titled session
+#### Scenario: Fire appears as a turn in the thread
 
-- **WHEN** the schedule `Standup digest` fires at 09:00 on 2026-10-21
-- **THEN** a session titled from `Standup digest` and `2026-10-21 09:00` exists for the schedule's agent, its first message is the schedule's prompt, and it is listed in the chat session list
+- **WHEN** a schedule titled `Standup digest` fires at 09:00 for an agent with an existing live thread
+- **THEN** the thread records a user turn carrying the schedule's prompt with the schedule origin, and the thread's transcript shows the completed run including its tool calls
 
-#### Scenario: Overlapping fires are independent
+#### Scenario: Overlapping fires queue instead of minting
 
-- **WHEN** a schedule's previous run is still in progress at its next recurrence time
-- **THEN** a second session is created and run without waiting for the first
+- **WHEN** a schedule fires while the agent's thread is still running an earlier fire's turn
+- **THEN** the new fire's prompt queues and submits when the running turn finishes, rather than a second session being created
+
+#### Scenario: Last run opens the thread
+
+- **WHEN** the user activates a schedule's last-run record with outcome `ran`
+- **THEN** the agent's live thread containing that run's transcript opens
 
 ### Requirement: Paused and missed fires are skipped
 

@@ -6,208 +6,230 @@ Provide the chat menu: per-agent session lists plus the chat view with its right
 
 ## Requirements
 
-### Requirement: Sessions organized per agent
+### Requirement: Buddy roster in the chat column
 
-The chat menu SHALL list every agent as a collapsible group in the session
+The chat menu SHALL list every agent as a flat roster row in the session
 layer, which renders as the content island's left column — separated from
 the conversation by a hairline border, between the navigation rail and the
-conversation — with a "Sessions" header row. The column SHALL be hidden
-below `md` widths and while Settings is open.
+conversation — with the column header. The column SHALL be hidden below `md`
+widths and while Settings is open, and SHALL remain drag-resizable by its
+right edge with the width persisted across restarts within sane bounds.
 
-Each group row SHALL show the agent's avatar, the agent's name, the number
-of the agent's sessions, and a new-session control; a group any of whose
-sessions has a turn in flight SHALL also show a group running dot. Groups
-SHALL be collapsed by default, and exactly one group SHALL be expanded at a
-time: the active agent's. Any action that moves the conversation context
-into an agent — selecting one of its sessions, creating a session for it,
-or the session restored at startup — SHALL expand that agent's group and
-collapse the previously expanded one.
+Each roster row SHALL be a two-line row: the agent's avatar, the agent's
+name as the title, and — when the agent has a live thread whose last
+user or assistant message carries text — a preview snippet of that message
+as the secondary line, single-line and truncated. A row whose agent has a
+turn in flight SHALL show the running dot and a working word in place of
+the snippet; a row whose agent has a turn paused on a pending approval
+SHALL show the waiting state in place of the snippet, so the roster reads
+who is working and who is waiting at a glance. The presence dot SHALL ride
+the row's trailing corner. An agent with no live thread SHALL render no
+snippet. A background agent's snippet SHALL follow its finished turn: when
+the app-wide running set changes, the rail's session rows refresh their
+previews. Activating a row SHALL move the whole conversation context to
+that agent's live thread; there are no per-agent session entries, no
+expand/collapse grammar, and no session switching — one live thread per
+agent (see `conversations`).
 
-An expanded group SHALL list that agent's sessions, most recent activity
-first, as compact session entries showing the session title and the entry's
-last activity as a compact relative time — minutes, hours, days, then a
-short calendar date — right-aligned beside the title without increasing the
-row's density. The active session SHALL be highlighted with the primary
-tint. The user SHALL be able to switch between sessions of any agent
-without losing history: selecting a session in another agent's group
-switches the whole conversation context to that agent.
+Each roster row SHALL offer a new-chat control that archives the agent's
+live thread and opens the agent's session-less empty state, subject to the
+`conversations` guards: the control MUST refuse while that agent's thread
+has a turn in flight or a pending approval, announcing the reason. The
+control MUST NOT require the agent to be active first. The column SHALL
+offer no per-session delete affordance in this change — archived threads
+have no chat-column path.
 
-Each group row's new-session control SHALL create a session for that agent
-and immediately open it — from collapsed and expanded rows alike — and the
-control MUST NOT require the agent to be active first.
+Group rows SHALL continue to list beside the agent rows under their own
+header, keeping the group grammar defined by agent-groups — single-line
+quiet rows, untouched by the roster's preview grammar.
 
-The unfiltered expanded list SHALL show the agent's five most recent
-sessions — plus the active session when it is older than those — behind a
-progressive "Load more sessions" control: each activation SHALL append the
-next batch of that agent's older sessions, and the control SHALL retire
-when the agent's sessions are exhausted. A non-empty search SHALL list
-every match regardless of the load-more state.
+#### Scenario: Roster reads presence at a glance
 
-An expanded group's list SHALL grow to its content — the column scrolls
-as one — and MUST NOT reserve an empty region for an inner scroll beneath
-a list shorter than the column.
+- **WHEN** one agent's thread has a turn streaming, a second has a turn paused on an approval, and a third is idle with a last message
+- **THEN** the roster shows the first row with a trailing running dot and the working word in place of a snippet, the second with the trailing waiting dot and word, and the third quiet with the message snippet as its secondary line
 
-Each session entry SHALL offer a delete affordance that removes the session
-and its transcript only after an explicit confirmation; deleting MUST NOT
-affect the agent's other sessions, and the backend MUST refuse the deletion
-of a session with a turn in flight. An entry whose session has a turn in
-flight SHALL show a running indicator: an inline spinner before the title
-with the title pulsing, both disabled under reduced motion. The column
-SHALL be drag-resizable by its right edge, with the width persisted across
-restarts within sane bounds.
+#### Scenario: Activating a row opens the live thread
 
-#### Scenario: Start a new session
+- **WHEN** the user activates an idle agent's roster row
+- **THEN** the conversation context switches to that agent and its live thread's transcript is displayed with the active tint on the row
 
-- **WHEN** the user activates the new-session control on an agent's group
-  row while a different agent's session is open
-- **THEN** an empty chat view opens for that agent's new session, the
-  context switches to that agent, its group expands, and the session
-  appears in its list
+#### Scenario: New-chat control archives and clears
 
-#### Scenario: Switch sessions
+- **WHEN** the user activates a row's new-chat control while that agent's thread has no running turn and no pending approval
+- **THEN** the thread is archived, the view lands on the agent's session-less empty state, and the next send mints the fresh thread
 
-- **WHEN** the user switches from one session to another of the same agent
-  within its expanded group
-- **THEN** the transcript of the selected session is displayed and the
-  selected entry carries the primary-tint active state
+#### Scenario: New-chat control refused mid-turn
 
-#### Scenario: Switch to another agent's session
+- **WHEN** the user activates a row's new-chat control while that agent's thread has a turn in flight
+- **THEN** the control announces the refusal and the thread's running turn continues untouched
 
-- **WHEN** the user expands another agent's group and selects one of its
-  sessions
-- **THEN** the whole conversation context switches to that agent, the
-  selected session's transcript is displayed with the active tint, and the
-  previously expanded group collapses
+#### Scenario: Group rows keep their place
 
-#### Scenario: Groups start collapsed
+- **WHEN** the chat view is open with at least one agent group defined
+- **THEN** the group rows render under the group header beside the agent roster rows as single-line rows with their existing busy indicator
 
-- **WHEN** the app opens on the chat view
-- **THEN** every agent's group is collapsed — showing avatar, name, session
-  count, and new-session control — except the active agent's, which is
-  expanded
+#### Scenario: Rows preview the last message
 
-#### Scenario: Expanding a group changes nothing else
+- **WHEN** an idle agent's live thread ends with an assistant message (or a user message) carrying text
+- **THEN** the agent's roster row shows that text's leading snippet as the secondary line under the agent's name, truncated to the row's width
 
-- **WHEN** the user activates a collapsed group row
-- **THEN** that group expands (the previously expanded one collapses), and
-  the open conversation and context are unchanged
+#### Scenario: Preview follows a finished turn
 
-#### Scenario: Group running dot
+- **WHEN** a background agent's turn completes while another conversation is open
+- **THEN** the running set changes and the agent's roster row swaps its presence word for the finished turn's last-message snippet
 
-- **WHEN** any session of a collapsed agent has a turn in flight
-- **THEN** the group row shows the running dot, and expanding the group
-  reveals the per-session indicator on the affected entry
+#### Scenario: Rows without messages stay quiet
 
-#### Scenario: Sessions column reads as its own region
+- **WHEN** an agent has no live thread, or its live thread carries no message text yet
+- **THEN** the agent's roster row renders the name alone with no snippet line
+### Requirement: Roster search
 
-- **WHEN** the chat view is open on desktop
-- **THEN** the session layer renders as a distinct column of the content
-  island with its own header, separated from the conversation surface by a
-  hairline border
+The chat column SHALL provide a search input that filters the roster rows by
+agent name as the user types; rows whose agent's name does not match SHALL
+be hidden while the filter is active. Clearing the input SHALL restore the
+full roster with the active agent's row highlighted. Filtering SHALL NOT
+change which thread is active or reload history.
 
-#### Scenario: Session entries carry their last activity
+#### Scenario: Filter roster by agent name
 
-- **WHEN** an expanded group lists sessions whose last activities are 3
-  minutes, 4 hours, and 9 days old
-- **THEN** the entries read "3m", "4h", and a short calendar date beside
-  their titles, and the rows keep their compact single-line height
-
-#### Scenario: Delete session with confirmation
-
-- **WHEN** the user activates a session entry's delete affordance and
-  confirms
-- **THEN** the session disappears from its group's list and its transcript
-  is no longer reachable, while the agent's other sessions remain
-
-#### Scenario: Delete cancelled at confirmation
-
-- **WHEN** the user cancels the delete confirmation
-- **THEN** the session and its transcript remain unchanged
-
-#### Scenario: Delete refused while a turn is in flight
-
-- **WHEN** the user confirms deleting a session that has a turn in flight
-- **THEN** the deletion is refused, the session and its transcript remain,
-  and the UI announces the refusal
-
-#### Scenario: Running session shows an indicator
-
-- **WHEN** a session has a turn in flight (including one paused on an
-  approval)
-- **THEN** its entry shows an inline spinner before a pulsing title until
-  the turn reaches a terminal outcome
-
-#### Scenario: Older sessions behind an expander
-
-- **WHEN** an agent has more than five sessions and no search text is
-  entered
-- **THEN** the expanded group shows the five most recent sessions and a
-  "Load more sessions" control; each activation appends the next batch of
-  that agent's older sessions, and the control retires once every session
-  of the agent is listed
-
-#### Scenario: Active older session stays visible
-
-- **WHEN** the active session is not among its agent's five most recent
-- **THEN** it is listed alongside the five most recent while the list is
-  capped
-
-#### Scenario: Search lifts the cap
-
-- **WHEN** the user types search text matching six sessions of one agent
-- **THEN** all six matches are listed in that group regardless of how many
-  load-more batches had been appended
-
-### Requirement: Session search filter
-
-The Sessions island SHALL provide a search input that filters the visible
-session entries by title as the user types. The search SHALL span every
-agent's sessions: each group with at least one match SHALL expand to list
-its matches, and groups without matches SHALL render as collapsed rows.
-Clearing the input SHALL restore the collapse grammar — the active agent's
-group expanded, the rest collapsed. Filtering SHALL NOT change which
-session is active or reload history.
-
-#### Scenario: Filter sessions by title
-
-- **WHEN** the user types search text matching sessions of two agents
-- **THEN** both agents' groups expand and list only their matching
-  sessions, while other agents' groups remain collapsed rows
+- **WHEN** the user types search text matching two agents' names
+- **THEN** only those two agents' roster rows remain visible, and the active agent's row keeps its highlight if it matches
 
 #### Scenario: Clearing the filter
 
 - **WHEN** the user clears the search input
-- **THEN** the full grouped list is restored — the active agent's group
-  expanded, the rest collapsed — with the previously active session still
-  selected
+- **THEN** the full roster is restored with the active agent's row still highlighted and the open thread unchanged
 
-### Requirement: Chat header
+### Requirement: Speaking header
 
-The chat view SHALL present a header above the transcript that is a quiet
-title bar: it shows the conversation's title — the active session's title,
-falling back to the agent's name before any session exists — and nothing
-else. The header SHALL carry no avatar, status, or configuration
-affordances: turn lifecycle surfaces on the sessions rail's running
-indicators and in the transcript, and the session's model and effort are
-visible in the composer's pickers. The header's right SHALL host the right
-sidebar's toggle, the minimized sidebar's only affordance. The header SHALL
-render in both themes and MUST NOT intercept clicks outside its actual
-controls.
+The chat view SHALL present a header above the transcript that carries the
+conversation's identity and a live status word. The identity SHALL show the
+agent's avatar and the conversation's title — the active session's title,
+falling back to the agent's name before any session exists. The status word
+SHALL derive from the backend-truth turn phase: `working…` while a turn is
+in flight, `waiting for you` while the turn is parked on a pending approval,
+and no word when idle; the word MUST agree with the roster's presence state,
+which derives from the same phase. The header SHALL carry no configuration
+affordances — model and effort live in the composer's pill — and its right
+SHALL continue to host the right sidebar's toggle. The header SHALL render
+in both themes, honor reduced motion for any status animation, and MUST NOT
+intercept clicks outside its actual controls.
 
 #### Scenario: Title follows the session selection
 
-- **WHEN** the user switches to another session of the agent
-- **THEN** the header shows the newly selected session's title
+- **WHEN** the user selects a differently titled session's thread
+- **THEN** the header's title updates to that session's title while the agent identity remains the roster-selected agent's
 
 #### Scenario: Untitled session names itself
 
-- **WHEN** the active session has no title set
-- **THEN** the header shows "Untitled session"
+- **WHEN** the active session has no title yet and its first turn completes far enough to name it
+- **THEN** the header's title updates to the minted name without a reload
 
 #### Scenario: Agent name before a session exists
 
-- **WHEN** the chat is open on an agent with no active session
-- **THEN** the header shows the agent's name
+- **WHEN** the conversation context sits on an agent with no live thread
+- **THEN** the header shows the agent's name as the title with the avatar beside it
+
+#### Scenario: Working word while a turn runs
+
+- **WHEN** the active thread's turn is streaming
+- **THEN** the header shows `working…` beside the identity, retiring the word at the terminal outcome
+
+#### Scenario: Waiting word while parked on an approval
+
+- **WHEN** the active thread's turn parks on a pending approval
+- **THEN** the header shows `waiting for you` until the approval resolves
+
+### Requirement: Composer controls
+
+The message composer SHALL support sending with Enter, newline insertion,
+slash commands, a skill picker, and an @-mention menu, matching onclaw-v2's
+composer behavior. Queued messages sent while the agent is busy MUST be
+delivered in order.
+
+The composer SHALL present ONE mode pill — a single control reading the
+model family name (the final `/`-delimited segment of the model id) and the
+effective effort, separated by a dot. When neither model nor effort is
+overridden the pill SHALL carry a quiet default marker indicating inheritance
+from the agent's configuration. Activating the pill SHALL open one popover
+with a MODEL section listing the session's provider's models, an EFFORT
+section listing only the selected model's supported reasoning-effort options
+(hidden when the model supports none), and a reset row returning both to the
+agent's defaults. An unset model or effort follows the agent's configured
+defaults; a chosen model or effort SHALL persist on the session, survive
+reloads, and become the starting default for that agent's newly created
+sessions. At narrow widths the pill SHALL ellipsize the model segment first.
+The composer MUST NOT present an agent picker; switching agents happens on
+the roster.
+
+While a turn is in flight the send control SHALL become a stop control;
+activating it cancels the turn, the partial transcript output remains, and
+the composer returns to its send state. If cancellation leaves queued
+messages, the next queued message SHALL dispatch without further user
+action.
+
+#### Scenario: Slash command menu
+
+- **WHEN** the user types "/" in the composer
+- **THEN** a menu of available slash commands opens and filters as the user types
+
+#### Scenario: Message queued while busy
+
+- **WHEN** the user sends a message while the agent is still responding
+- **THEN** the message is queued and delivered after the current turn completes, in send order
+
+#### Scenario: Model choice persists on the session
+
+- **WHEN** the user picks a different model in the pill's MODEL section and the page is reloaded
+- **THEN** the session still uses the chosen model for its next turn without changing the agent's configured default model
+
+#### Scenario: Effort offers only supported options
+
+- **WHEN** the user opens the pill's EFFORT section for the selected model
+- **THEN** only that model's supported reasoning-effort options are listed, and the section is absent when the model supports none
+
+#### Scenario: Pill reset returns to agent defaults
+
+- **WHEN** the user activates the pill's reset row after overriding model and effort
+- **THEN** both clear back to inheritance, the default marker returns, and the session's overrides are cleared
+
+#### Scenario: Pill squeeze drops the model first
+
+- **WHEN** the conversation narrows so the pill cannot fit its full label
+- **THEN** the model segment ellipsizes before the effort segment, and the full values remain available in the popover and tooltip
+
+#### Scenario: Stop control cancels the turn
+
+- **WHEN** the user activates the stop control while a turn is running
+- **THEN** the turn cancels, the partial output remains in the transcript, and the composer returns to its send state
+
+### Requirement: User message authoring cue
+
+User messages SHALL render in the transcript's shared column measure — the
+same left edge and width discipline as the assistant's flat surface — with a
+compact author cue naming the author and the message time. A user message
+MUST NOT render as a contrast bubble that breaks the column measure, and the
+cue MUST make authorship unambiguous when scanning a multi-turn thread.
+
+#### Scenario: User row keeps the measure
+
+- **WHEN** a user message renders between assistant turns
+- **THEN** it aligns to the shared column edge with its author cue, distinct from the assistant's rows without a bordered or filled bubble of its own
+
+### Requirement: Preset task chips on the empty state
+
+The empty-transcript greeting SHALL render 2–3 preset task chips beneath the
+identity block, drawn from the agent's own material — its description lines
+and its most-used skills. Activating a chip SHALL fill the composer with the
+chip's prompt for editing; it MUST NOT send. The chips SHALL ride the theme
+tokens for both themes, stagger with the greeting's entrance, and flatten
+under reduced motion; an agent with no usable material SHALL render no chips
+rather than placeholders.
+
+#### Scenario: Chips fill, never send
+
+- **WHEN** the user activates a preset chip on an empty thread
+- **THEN** the composer fills with the chip's prompt and focus lands there, and no message is sent
 
 ### Requirement: Chat transcript rendering
 
@@ -432,61 +454,6 @@ no usage has been reported.
 
 - **WHEN** the session has no reported usage yet
 - **THEN** no context indicator is shown and no popover can open
-
-### Requirement: Composer affordances
-
-The message composer SHALL support sending with Enter, newline insertion, slash commands, a skill picker, and an @-mention menu, matching onclaw-v2's composer behavior. Queued messages sent while the agent is busy MUST be delivered in order.
-
-The composer SHALL also present three session controls: an agent picker that
-switches the chat to the chosen agent's conversation context — that agent's
-session list — without changing the stored agent binding of any existing
-session; a model picker listing the models available from the session's
-provider; and an effort picker offering only the reasoning-effort options the
-selected model supports, hidden when the model supports none. An unset model
-or effort follows the agent's configured defaults. Once chosen, a choice
-SHALL persist on the session, survive reloads, and become the starting
-default for that agent's newly created sessions.
-
-While a turn is in flight the send control SHALL become a stop control;
-activating it cancels the turn, the partial transcript output remains, and
-the composer returns to its send state. If cancellation leaves queued
-messages, the next queued message SHALL dispatch without further user
-action.
-
-#### Scenario: Slash command menu
-
-- **WHEN** the user types "/" in the composer
-- **THEN** a menu of available slash commands opens and filters as the user types
-
-#### Scenario: Message queued while busy
-
-- **WHEN** the user sends a message while the agent is still responding
-- **THEN** the message is queued and delivered after the current turn completes, in send order
-
-#### Scenario: Model choice persists on the session
-
-- **WHEN** the user picks a different model in the composer and the page is reloaded
-- **THEN** the session still uses the chosen model for its next turn without
-  changing the agent's configured default model
-
-#### Scenario: Effort offers only supported options
-
-- **WHEN** the user opens the effort picker for the selected model
-- **THEN** only that model's supported reasoning-effort options are listed,
-  and no picker is shown when the model supports none
-
-#### Scenario: Agent picker switches conversation context
-
-- **WHEN** the user chooses another agent in the composer's agent picker
-- **THEN** the chat switches to that agent and its sessions, and the session
-  previously being viewed remains unchanged and bound to its own agent
-
-#### Scenario: Stop control cancels the turn
-
-- **WHEN** the user activates the stop control during streaming
-- **THEN** streaming ends, the partial text stays in the transcript, a
-  cancelled outcome is recorded for the turn, and the control returns to
-  send; with a queued message waiting, it dispatches next
 
 ### Requirement: Theme parity
 
@@ -901,3 +868,36 @@ An empty agent transcript SHALL render a centered identity greeting in place of 
 
 - **WHEN** the chat view switches to a session whose transcript history is still loading
 - **THEN** the transcript shows the loading skeleton, and the identity greeting MUST NOT render before the history lands
+
+### Requirement: Compact composer command
+
+The composer's slash command catalogue SHALL include `/compact` alongside
+`/new`, matched with the same start-of-text rule and inserted literally on
+selection. Submitting `/compact` SHALL invoke the runtime's manual
+compaction for the current session instead of sending a message; refusals
+and the quiet no-op SHALL surface as inline composer notices, and a success
+SHALL clear the composer. The command MUST NOT appear in a group send
+context, where there is no single session to compact.
+
+#### Scenario: Submitting the command
+
+- **WHEN** the user types `/compact` at the start of the composer and submits
+- **THEN** the current session compacts, the transcript's compaction marker appears, and the composer clears
+
+#### Scenario: Refusal surfaces inline
+
+- **WHEN** the user submits `/compact` while the session's turn is in flight
+- **THEN** an inline notice states the refusal reason and the composer keeps its text
+
+### Requirement: Compaction marker summary affordance
+
+The compaction marker rendered in the transcript SHALL offer a control that
+reveals the checkpoint's summary text — what the marker stands for — without
+leaving the thread. Revealing the summary MUST NOT affect the model's
+working context or the stored log.
+
+#### Scenario: Reading the summary from the thread
+
+- **WHEN** the user activates the compaction marker's summary control
+- **THEN** the summary text the checkpoint holds is displayed in place, and the thread and session state are unchanged
+

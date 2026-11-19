@@ -99,7 +99,6 @@ Each tool activity's terminal record SHALL also carry the call's arguments exact
 - **WHEN** a provider streams one tool call as several frames whose argument text arrives on frames that identify the call incompletely
 - **THEN** the frames merge into that call's single record with the full argument text, and no orphan record is persisted for the unidentifiable frames
 
-
 ### Requirement: Turn cancellation
 
 The runtime SHALL support cancelling an in-flight turn for a session through a bound call. Cancellation SHALL stop further model and tool activity for that turn, persist a terminal cancelled outcome with the partial output retained in the transcript, and release the session so the next queued or new message dispatches normally. Cancelling a turn paused on a pending approval MUST discard the run and clear the pending approval. Invoking cancellation when no turn is in flight MUST be safe and MUST NOT disturb session state.
@@ -119,7 +118,6 @@ The runtime SHALL support cancelling an in-flight turn for a session through a b
 - **WHEN** cancellation is invoked while the session has no turn in flight
 - **THEN** the call completes safely without altering the transcript or session state
 
-
 ### Requirement: Multi-turn context
 
 Within a session, each turn SHALL include the session's prior context so the agent can refer to earlier messages. Context MUST persist across app restarts.
@@ -128,7 +126,6 @@ Within a session, each turn SHALL include the session's prior context so the age
 
 - **WHEN** the user asks a follow-up that references an earlier message in the same session
 - **THEN** the agent's answer is consistent with that earlier message
-
 
 ### Requirement: Context-window accounting
 
@@ -144,7 +141,6 @@ The runtime SHALL track token usage for the session's current context and expose
 - **WHEN** a turn completes
 - **THEN** the exposed context usage includes that turn's input and output token counts alongside the used total and the limit
 
-
 ### Requirement: Compaction
 
 When a session's context approaches the model's limit, the runtime SHALL compact the session: summarize older history into a checkpoint, persist it, and continue the session within the limit. The user MUST NOT lose the visible transcript; compaction affects the model's working context, not the stored history.
@@ -153,7 +149,6 @@ When a session's context approaches the model's limit, the runtime SHALL compact
 
 - **WHEN** a session's context exceeds the compaction threshold
 - **THEN** the runtime compacts, the transcript in the UI shows a compaction marker, and the next turn succeeds within the context limit
-
 
 ### Requirement: Tool-output reduction
 
@@ -174,7 +169,6 @@ A turn SHALL bound the model-facing size of tool results. A tool output exceedin
 - **WHEN** storing an oversized output fails
 - **THEN** the original tool result stays on the transcript and the turn proceeds
 
-
 ### Requirement: In-run context safety net
 
 Checkpoint compaction remains the persisted cross-turn mechanism. Additionally, when a single turn's working state crosses a safety threshold of the model's context limit mid-turn, the runtime SHALL summarize that state and continue the turn within the limit. An in-run summary is ephemeral: it MUST NOT be persisted as the session checkpoint, MUST NOT advance the checkpoint boundary, and the stored transcript MUST NOT be truncated.
@@ -188,7 +182,6 @@ Checkpoint compaction remains the persisted cross-turn mechanism. Additionally, 
 
 - **WHEN** a session's context crosses the compaction threshold between turns
 - **THEN** the runtime compacts into a persisted checkpoint exactly as before, regardless of any in-run summary
-
 
 ### Requirement: In-flight turn state query
 
@@ -215,7 +208,6 @@ session SHALL be safe and read as not busy.
 
 - **WHEN** the turn state of a session with no turn in flight is queried
 - **THEN** the answer reports the session not busy
-
 
 ### Requirement: Subscribe-time live-state catch-up
 
@@ -385,3 +377,40 @@ to detect missed deltas exactly rather than inferring loss from silence.
 
 - **WHEN** a session whose turn streamed with beacons is reloaded later
 - **THEN** the transcript contains no beacon rows
+
+### Requirement: Manual compaction
+
+The user SHALL be able to invoke compaction of a session on demand, outside
+any turn. The invocation SHALL resolve the session's effective model through
+the runtime's existing selection path, take the log boundary at the last
+complete turn edge, and produce the same persisted checkpoint as the
+automatic gate — including the memory flush the summarizer performs. The
+stored transcript MUST NOT be truncated, and the visible marker the UI
+already renders SHALL appear as for an automatic compaction.
+
+The invocation SHALL refuse while the session has a turn in flight (the
+boundary would slice a live turn), announcing the reason, and SHALL report a
+quiet no-op when the session has no compactable view rather than writing an
+empty checkpoint. A summarizer failure SHALL surface as an error to the
+invoker and MUST NOT mutate the session.
+
+#### Scenario: User compacts a heavy thread
+
+- **WHEN** the user invokes manual compaction on a session below the automatic threshold but with compactable history
+- **THEN** a checkpoint is persisted with a summary covering the history up to the last turn edge, the durable facts ride to agent memory, and the transcript shows the compaction marker
+
+#### Scenario: Refused while a turn is in flight
+
+- **WHEN** the user invokes manual compaction while the session's turn is running or parked on an approval
+- **THEN** the invocation is refused with a visible reason and neither the checkpoint nor the log changes
+
+#### Scenario: Nothing to compact
+
+- **WHEN** the user invokes manual compaction on a session whose log holds no compactable messages beyond any existing checkpoint
+- **THEN** the invocation reports a quiet no-op and no new checkpoint is written
+
+#### Scenario: Summarizer failure leaves no trace
+
+- **WHEN** the summarizer model call fails during manual compaction
+- **THEN** the invocation reports the error, no checkpoint is written, and the session's log and existing checkpoint are unchanged
+

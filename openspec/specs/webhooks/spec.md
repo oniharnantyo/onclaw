@@ -20,14 +20,26 @@ An active webhook listener SHALL run while the gateway is Running, bound to the 
 - **WHEN** the app is closed
 - **THEN** the listener closes (deliveries during teardown get connection errors, the normal "receiver down" condition every sender already handles)
 
-### Requirement: Endpoints target an agent or a group
+### Requirement: Deliveries route to their target's thread
 
-A webhook endpoint SHALL carry a unique name, a target resolving to either an existing agent or an existing group, a required prompt template, an enabled flag, and at least one credential. An agent-targeted delivery SHALL start a fresh titled session per delivery (titled `<endpoint name> — <delivery time>`), submit the prompt template with the payload appended as its payload block, and stamp the turn with the webhook origin so hooks and prompt context treat it as an autonomous run. A group-targeted delivery SHALL append the rendered text as an ordinary user message into the group's shared transcript through the group's normal send path — mentions route to named members, untargeted messages route to the lead and task machinery, and every member turn spawned reads as a user turn. A delivery whose target no longer resolves SHALL answer 4xx (misconfiguration, per sender-retry semantics) and be recorded as failed.
+A webhook endpoint SHALL carry a unique name, a target resolving to either
+an existing agent or an existing group, a required prompt template, an
+enabled flag, and at least one credential. An agent-targeted delivery SHALL
+submit the prompt template with the payload appended as its payload block as
+a turn in the target agent's live thread, stamped with the webhook origin so
+hooks and prompt context treat it as an autonomous run; the delivery MUST
+NOT mint a fresh session per delivery. A group-targeted delivery SHALL
+append the rendered text as an ordinary user message into the group's shared
+transcript through the group's normal send path — mentions route to named
+members, untargeted messages route to the lead and task machinery, and every
+member turn spawned reads as a user turn. A delivery whose target no longer
+resolves SHALL answer 4xx (misconfiguration, per sender-retry semantics) and
+be recorded as failed.
 
-#### Scenario: Agent target fires a fresh session
+#### Scenario: Agent target fires a turn in the live thread
 
-- **WHEN** a delivery arrives for an enabled endpoint targeting an agent
-- **THEN** a new session is created and titled for this delivery, the turn is submitted with the rendered prompt and webhook origin, and the response is 202 once the turn is accepted
+- **WHEN** an authenticated delivery targets an agent whose live thread has history
+- **THEN** the rendered prompt is submitted as a webhook-origin turn in that thread, the response is 202 once the turn is accepted, and no new session is created
 
 #### Scenario: Group target speaks as the user
 
@@ -79,13 +91,17 @@ Each endpoint SHALL hold an ordered set of verifiers; saving requires at least o
 
 ### Requirement: Retry dedupe on sender delivery ids
 
-When a sender provides a stable delivery id (the Standard Webhooks `webhook-id` family, stable across that sender's retries), a repeat delivery with the same id for the same endpoint within the log's retention SHALL answer 200 with a duplicate marker and SHALL NOT fire a second session or message. The duplicate delivery SHALL be recorded. Senders that provide no id (bare scripts) SHALL NOT be deduplicated.
+When a sender provides a stable delivery id (the Standard Webhooks
+`webhook-id` family, stable across that sender's retries), a repeat delivery
+with the same id for the same endpoint within the log's retention SHALL
+answer 200 with a duplicate marker and SHALL NOT fire a second turn into the
+target's thread. The duplicate delivery SHALL be recorded. Senders that
+provide no id (bare scripts) SHALL NOT be deduplicated.
 
 #### Scenario: GitLab retries after a dropped response
 
-- **WHEN** GitLab re-sends a webhook with the same `webhook-id` after the first delivery already fired a session
-- **THEN** the repeat answers 200 duplicate without creating a second session, and both deliveries appear in the log
-
+- **WHEN** GitLab re-sends a webhook with the same `webhook-id` after the first delivery already fired its turn
+- **THEN** the repeat answers 200 duplicate without submitting a second turn, and both deliveries appear in the log
 ### Requirement: Deliveries are recorded and inspectable
 
 Every delivery attempt SHALL append a bounded (oldest-evicted) record per endpoint: timestamp, HTTP status answered, outcome (accepted / auth-failed / paused / too-large / duplicate / failed / ran), the session id or transcript message id it produced, the verifier (preset label) that authenticated it, and the sender delivery id when present. The UI SHALL list an endpoint's recent deliveries with their outcomes and link accepted ones to the session or group they produced.
