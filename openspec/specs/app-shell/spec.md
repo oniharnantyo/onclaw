@@ -252,9 +252,9 @@ Both states SHALL render legibly in both themes.
 ### Requirement: Frontend navigation menu
 
 The shell's persistent navigation island (desktop rail) SHALL present the
-app's destinations — chat, agents, schedules, knowledge, and settings — as a
-single flat menu of icon controls: each destination renders as one compact
-icon control with an accessible name matching its destination, with no group
+app's destinations — chat, schedules, knowledge, and settings — as a single
+flat menu of icon controls: each destination renders as one compact icon
+control with an accessible name matching its destination, with no group
 headings and no text labels at any rail state. The active destination SHALL
 be marked by a tinted selection pill on its icon control. The island SHALL
 render as a flat column on the window canvas — with no bordered card,
@@ -262,8 +262,11 @@ surface background, or rounded chrome of its own — so the menu reads as part
 of the window edge, while the content island remains the carded surface.
 The island's bottom cluster (theme control, settings) SHALL use the same
 compact icon geometry so the island reads as one menu. The
-below-desktop-breakpoint horizontal top-bar navigation is unaffected by this
-requirement.
+below-desktop-breakpoint horizontal top-bar navigation follows the same
+destination list — an agent-configuration destination SHALL NOT appear in
+the shell's navigation: agent creation lives in the chat column's roster
+create control and per-agent configuration in the chat right bar's agent
+home (see `agent-management`, `chat-view`).
 
 #### Scenario: Flat icon rows in the expanded island
 
@@ -303,6 +306,13 @@ requirement.
 - **WHEN** the window is below the desktop breakpoint
 - **THEN** the horizontal top-bar navigation renders as before, without the
   island's flat-menu row grammar
+
+#### Scenario: No agents destination
+
+- **WHEN** the user looks at the shell's navigation at any breakpoint
+- **THEN** no agents destination is offered — chat, schedules, knowledge,
+  and settings are the only destinations, and the configuration surfaces
+  they retired are reachable from the chat column and the agent home
 ### Requirement: Settings renders inside the content island
 
 Opening Settings (rail item, ⌘,, or the application menu) SHALL show the

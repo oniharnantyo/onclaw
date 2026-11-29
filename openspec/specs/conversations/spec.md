@@ -6,84 +6,6 @@ Give every agent one live conversation thread shared by all entry surfaces — d
 
 ## Requirements
 
-### Requirement: One live thread per agent
-
-Each agent SHALL have at most one live (non-archived) session. Every entry
-surface — the desktop send path, a telegram DM chat, a scheduled fire, and
-an agent-targeted webhook delivery — SHALL resolve its inbound turn to that
-live thread: the agent's latest non-archived session when one exists, minting
-a new session only when none exists. Group member sessions are run-scoped and
-MUST NOT participate in this rule. A turn submitted by one surface SHALL be
-visible in the thread opened from any other surface, subject to the existing
-initiator delivery rules for remote push.
-
-#### Scenario: Desktop send continues the live thread
-
-- **WHEN** the user sends a message from the desktop composer while the agent's live thread is not the currently selected conversation
-- **THEN** the turn runs on the agent's live thread, and opening the agent's roster row shows the sent message in its transcript
-
-#### Scenario: Scheduled fire lands in the live thread
-
-- **WHEN** a schedule fires for an agent whose live thread already has history
-- **THEN** the schedule's prompt is submitted as a turn in that same thread rather than minting a new session
-
-#### Scenario: First inbound turn after archive mints fresh
-
-- **WHEN** an inbound turn arrives for an agent with no non-archived session
-- **THEN** a new session is minted for the agent and the turn runs on it as the live thread
-
-### Requirement: New chat archives the thread
-
-The new-chat action (the composer's `/new` or a roster row's new-chat
-control) SHALL mark the agent's live thread archived rather than deleting
-or replacing it. Archiving SHALL record an archive marker on the session;
-the archived session SHALL retain its full event log, compaction checkpoint,
-title, and workspace directories, and MUST NOT be reachable from the chat
-column in this change. After archiving, the conversation context SHALL move
-to the agent's session-less empty state, and the next inbound turn mints the
-fresh live thread.
-
-#### Scenario: Archive preserves everything
-
-- **WHEN** the user triggers new chat on an agent with a long live thread
-- **THEN** the thread is marked archived with its log, checkpoint, and workspace directories intact, and the view lands on the agent's session-less empty state
-
-### Requirement: New-chat guards
-
-The new-chat action SHALL refuse while the live thread has a turn in flight,
-announcing the refusal, and SHALL refuse while the thread has a pending
-approval, since archiving would orphan the approval card. The refusals MUST
-NOT mutate the thread.
-
-#### Scenario: Refuse while a turn is in flight
-
-- **WHEN** the user triggers new chat while the agent's live thread has a running turn
-- **THEN** the action is refused with a visible reason and the thread and its running turn are unchanged
-
-#### Scenario: Refuse while an approval is pending
-
-- **WHEN** the user triggers new chat while the live thread has a parked approval
-- **THEN** the action is refused with a visible reason naming the pending approval, and the approval remains resolvable
-
-### Requirement: Tidy-then-archive memory flush
-
-Before archiving, the new-chat action SHALL run the existing compaction
-summarizer over the live thread so its durable facts are flushed to agent
-memory. The flush SHALL be best-effort: a summarizer failure (provider
-unavailable, empty view) MUST NOT block the archive and SHALL be surfaced as
-a note; the thread still archives and the fresh thread starts without the
-flushed facts.
-
-#### Scenario: New chat flushes memory
-
-- **WHEN** the user triggers new chat on a thread with substantial history
-- **THEN** a summarizer call records the conversation's durable facts to agent memory before the archive marker is written
-
-#### Scenario: Flush failure still archives
-
-- **WHEN** the summarizer call fails during new chat
-- **THEN** the archive proceeds, the failure is surfaced as a note, and no partial memory write is left behind
-
 ### Requirement: Migration of pre-existing sessions
 
 The store migration SHALL, for each agent with more than one session, mark
@@ -95,3 +17,92 @@ session, log, checkpoint, or workspace directory, and MUST be idempotent.
 
 - **WHEN** the migration runs for an agent whose five existing sessions include one with the most recent activity
 - **THEN** that session remains live, the other four are marked archived, and all five keep their logs and workspace directories
+
+### Requirement: Live threads
+
+An agent MAY hold any number of live (non-archived) sessions at once, each
+with its own transcript, compaction checkpoint, title, and workspace
+directories, each independently turn-capable. Every entry surface — the
+desktop send path with no explicit session, a telegram DM chat, a
+scheduled fire, and an agent-targeted webhook delivery — SHALL resolve its
+inbound turn to the agent's most recently active live session, minting a
+new live session only when the agent has none. Group member sessions are
+run-scoped and MUST NOT participate in this rule. A turn submitted by one
+surface SHALL be visible in the thread opened from any other surface,
+subject to the existing initiator delivery rules for remote push.
+Archived sessions (the v25 backfill's rows; nothing new archives) remain
+browsable, resumable, and turn-proof.
+
+#### Scenario: Ambient inbound lands in the most recent live thread
+
+- **WHEN** a webhook delivery arrives for an agent holding several live sessions
+- **THEN** the delivery appends to and dispatches on the agent's most recently active live session
+
+#### Scenario: Scheduled fire lands in the most recent live thread
+
+- **WHEN** a schedule fires for an agent whose most recently active live session already has history
+- **THEN** the schedule's prompt is submitted as a turn in that same thread rather than minting a new session
+
+#### Scenario: First inbound turn for a session-less agent mints fresh
+
+- **WHEN** an inbound turn arrives for an agent with no live session
+- **THEN** a new session is minted for the agent and the turn runs on it as a live thread
+
+#### Scenario: Several live threads coexist
+
+- **WHEN** an agent holds multiple live sessions
+- **THEN** each keeps its own log, checkpoint, title, and workspace directories, and turns may run on them independently
+
+### Requirement: New chat starts a thread
+
+The new-chat action (the composer's `/new` command, a telegram `/new`,
+and any surface's fresh-thread path) SHALL mint a new untitled live
+session for the agent immediately and move that surface's conversation to
+it. No existing session SHALL be archived, mutated, or refused: a thread
+with a turn in flight or a parked approval keeps running untouched. The
+minted session participates in the live-thread routing as the agent's most
+recently created live session, so ambient inbound lands in it. The runtime
+SHALL title the session from its first message.
+
+#### Scenario: New chat spawns a parallel live thread
+
+- **WHEN** the user triggers new chat on an agent whose live thread has long history
+- **THEN** a new untitled live session is minted, the conversation moves to it, and the previous thread stays live and listed
+
+#### Scenario: New chat while a turn streams
+
+- **WHEN** the user triggers new chat while one of the agent's live threads has a turn in flight
+- **THEN** the new session is still minted and the streaming turn is untouched
+
+### Requirement: Archived threads accept no turns
+
+A turn submitted against an archived session SHALL be refused at the send
+path regardless of the calling surface, with a visible reason naming the
+archive. The refusal MUST NOT mutate the archived session or any of the
+agent's live threads. This guard holds even though no shipped surface
+offers a send into an archived session — it makes the turn-proofness an
+invariant rather than an accident of the frontend's missing entry point.
+
+#### Scenario: Direct send to an archived session is refused
+
+- **WHEN** a send or regenerate call names an archived session
+- **THEN** the call is refused with a reason naming the archive, and neither the archived session nor any live thread changes
+
+### Requirement: Resume unarchives a thread
+
+The resume action on an archived session SHALL clear that session's
+archive marker, making it live again alongside the agent's other live
+sessions — no other session is archived or mutated, and the resumed
+transcript continues where it left off. The resume SHALL be refused for a
+session that is already live (there is nothing to resume) and for a
+session that does not belong to the agent.
+
+#### Scenario: Resume joins the live set
+
+- **WHEN** the user resumes an archived session on an agent that already holds a live thread
+- **THEN** the resumed session is live again with its history intact, the previous live thread is untouched, and both are listed as live
+
+#### Scenario: Resume refused on a live target
+
+- **WHEN** the resume action names a session that is already live
+- **THEN** the call is refused and nothing changes

@@ -9,26 +9,28 @@ Provide the agents menu: a card grid for browsing agents and full agent configur
 ### Requirement: Create agent
 
 The user SHALL create a new agent through a three-step wizard — Identity,
-Model, Capabilities. Creation SHALL require a name, a slug, and a
-goal-and-behavior brief; description SHALL be optional and entered as
-multi-line text. The slug SHALL follow DNS-label rules, be unique among
-agents, be suggested automatically from the name, and be immutable after
-creation. The wizard SHALL validate each step before advancing. Creating
-SHALL persist the agent row with prompt status `generating` and complete only
-after synchronous prompt generation, showing a rotating informal onboarding
-loader while in flight. The Identity step SHALL present an AvatarPicker — a
-procedural-avatar preview with Randomize and a Customize trait grid — whose
-full config the wizard submits and the agent row stores verbatim; avatar
-surfaces SHALL render the stored config when present and fall back to the
-deterministic id-derived avatar when the row has none. The agent SHALL be
-immediately usable in chat once a provider and model are selected in the
-Model step.
+Model, Capabilities, opened from the chat column's roster header create
+control (see `chat-view`, "Roster header create control"). Creation SHALL
+require a name, a slug, and a goal-and-behavior brief; description SHALL be
+optional and entered as multi-line text. The slug SHALL follow DNS-label
+rules, be unique among agents, be suggested automatically from the name, and
+be immutable after creation. The wizard SHALL validate each step before
+advancing. Creating SHALL persist the agent row with prompt status
+`generating` and complete only after synchronous prompt generation, showing
+a rotating informal onboarding loader while in flight. The Identity step
+SHALL present an AvatarPicker — a procedural-avatar preview with Randomize
+and a Customize trait grid — whose full config the wizard submits and the
+agent row stores verbatim; avatar surfaces SHALL render the stored config
+when present and fall back to the deterministic id-derived avatar when the
+row has none. The agent SHALL be immediately usable in chat once a provider
+and model are selected in the Model step. On completion the created agent
+SHALL appear in the chat roster; there is no card-grid list to land on.
 
 #### Scenario: Create minimal agent
 
 - **WHEN** the user creates an agent named "Scout" with a suggested slug and
   a one-sentence brief, accepting the defaults elsewhere
-- **THEN** the agent appears in the agent list with its own generated avatar
+- **THEN** the agent appears in the chat roster with its own generated avatar
   and can be configured
 
 #### Scenario: Wizard collects identity in three steps
@@ -61,8 +63,9 @@ Model step.
 #### Scenario: Failed generation keeps the wizard's agent
 
 - **WHEN** prompt generation fails during create
-- **THEN** the agent appears in the agent list with the failed indicator and
-  stays editable
+- **THEN** the agent appears in the chat roster, its configuration editor
+  shows the failed generation status with a retry affordance, and the
+  documents stay editable after a successful retry
 
 ### Requirement: Edit agent configuration
 
@@ -116,46 +119,17 @@ confirmation and MUST NOT delete the agent's past session history.
 
 ### Requirement: Theme parity
 
-The agents menu SHALL render correctly in both the light and dark app themes, including cards, avatars, and all configuration sections.
+Agent creation and agent configuration — the creation wizard, the
+configuration editor in its panel presentation inside the chat right bar,
+and the agent home sections — SHALL render correctly in both the light and
+dark app themes.
 
 #### Scenario: Theme switch
 
-- **WHEN** the user toggles between light and dark themes while viewing the agents menu
-- **THEN** all cards and configuration sections render legibly in the selected theme
-
-### Requirement: Agent list layout
-
-The agents menu SHALL present a master-detail layout: an agent list column
-and a detail column for the selected agent. Each list entry SHALL show the
-agent's generated avatar, its name, its configured model,
-and a prompt-generation status indicator while documents are generating or
-failed, with a retry affordance on failure. Selecting an entry SHALL show that
-agent's configuration in the detail column — the full configuration editor
-(see "Edit agent configuration") with its section navigation — without a
-modal dialog; configuration changes MUST reflect back on the list entry. A
-chat affordance per entry MUST navigate to that agent's chat. With no agents,
-the menu SHALL show the create empty state.
-
-#### Scenario: Entry reflects configuration
-
-- **WHEN** an agent's model or description is changed in its configuration
-- **THEN** its list entry shows the updated model
-
-#### Scenario: Entry opens chat
-
-- **WHEN** the user activates an agent list entry's chat affordance
-- **THEN** the chat menu opens that agent's most recent session
-
-#### Scenario: Failed generation shows retry on the entry
-
-- **WHEN** an agent's prompt generation has failed
-- **THEN** the entry shows the failed indicator with a retry affordance
-
-#### Scenario: Selecting an agent shows its configuration
-
-- **WHEN** the user selects an agent in the list column
-- **THEN** the detail column shows that agent's configuration editor and no
-  modal dialog is involved
+- **WHEN** the user toggles between light and dark themes while creating an
+  agent or viewing an agent home with its configuration editor open
+- **THEN** the wizard, the editor's sections, and the home's sections all
+  render legibly in the selected theme
 
 ### Requirement: Agent workspace skills management
 

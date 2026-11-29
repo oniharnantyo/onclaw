@@ -6,94 +6,31 @@ Provide the chat menu: per-agent session lists plus the chat view with its right
 
 ## Requirements
 
-### Requirement: Buddy roster in the chat column
-
-The chat menu SHALL list every agent as a flat roster row in the session
-layer, which renders as the content island's left column — separated from
-the conversation by a hairline border, between the navigation rail and the
-conversation — with the column header. The column SHALL be hidden below `md`
-widths and while Settings is open, and SHALL remain drag-resizable by its
-right edge with the width persisted across restarts within sane bounds.
-
-Each roster row SHALL be a two-line row: the agent's avatar, the agent's
-name as the title, and — when the agent has a live thread whose last
-user or assistant message carries text — a preview snippet of that message
-as the secondary line, single-line and truncated. A row whose agent has a
-turn in flight SHALL show the running dot and a working word in place of
-the snippet; a row whose agent has a turn paused on a pending approval
-SHALL show the waiting state in place of the snippet, so the roster reads
-who is working and who is waiting at a glance. The presence dot SHALL ride
-the row's trailing corner. An agent with no live thread SHALL render no
-snippet. A background agent's snippet SHALL follow its finished turn: when
-the app-wide running set changes, the rail's session rows refresh their
-previews. Activating a row SHALL move the whole conversation context to
-that agent's live thread; there are no per-agent session entries, no
-expand/collapse grammar, and no session switching — one live thread per
-agent (see `conversations`).
-
-Each roster row SHALL offer a new-chat control that archives the agent's
-live thread and opens the agent's session-less empty state, subject to the
-`conversations` guards: the control MUST refuse while that agent's thread
-has a turn in flight or a pending approval, announcing the reason. The
-control MUST NOT require the agent to be active first. The column SHALL
-offer no per-session delete affordance in this change — archived threads
-have no chat-column path.
-
-Group rows SHALL continue to list beside the agent rows under their own
-header, keeping the group grammar defined by agent-groups — single-line
-quiet rows, untouched by the roster's preview grammar.
-
-#### Scenario: Roster reads presence at a glance
-
-- **WHEN** one agent's thread has a turn streaming, a second has a turn paused on an approval, and a third is idle with a last message
-- **THEN** the roster shows the first row with a trailing running dot and the working word in place of a snippet, the second with the trailing waiting dot and word, and the third quiet with the message snippet as its secondary line
-
-#### Scenario: Activating a row opens the live thread
-
-- **WHEN** the user activates an idle agent's roster row
-- **THEN** the conversation context switches to that agent and its live thread's transcript is displayed with the active tint on the row
-
-#### Scenario: New-chat control archives and clears
-
-- **WHEN** the user activates a row's new-chat control while that agent's thread has no running turn and no pending approval
-- **THEN** the thread is archived, the view lands on the agent's session-less empty state, and the next send mints the fresh thread
-
-#### Scenario: New-chat control refused mid-turn
-
-- **WHEN** the user activates a row's new-chat control while that agent's thread has a turn in flight
-- **THEN** the control announces the refusal and the thread's running turn continues untouched
-
-#### Scenario: Group rows keep their place
-
-- **WHEN** the chat view is open with at least one agent group defined
-- **THEN** the group rows render under the group header beside the agent roster rows as single-line rows with their existing busy indicator
-
-#### Scenario: Rows preview the last message
-
-- **WHEN** an idle agent's live thread ends with an assistant message (or a user message) carrying text
-- **THEN** the agent's roster row shows that text's leading snippet as the secondary line under the agent's name, truncated to the row's width
-
-#### Scenario: Preview follows a finished turn
-
-- **WHEN** a background agent's turn completes while another conversation is open
-- **THEN** the running set changes and the agent's roster row swaps its presence word for the finished turn's last-message snippet
-
-#### Scenario: Rows without messages stay quiet
-
-- **WHEN** an agent has no live thread, or its live thread carries no message text yet
-- **THEN** the agent's roster row renders the name alone with no snippet line
 ### Requirement: Roster search
 
-The chat column SHALL provide a search input that filters the roster rows by
-agent name as the user types; rows whose agent's name does not match SHALL
-be hidden while the filter is active. Clearing the input SHALL restore the
-full roster with the active agent's row highlighted. Filtering SHALL NOT
-change which thread is active or reload history.
+The chat column SHALL provide a search input that filters the column's rows
+as the user types: agent roster rows match on the agent's name, and group
+rows match on the group's title-or-name; rows that do not match SHALL be
+hidden while the filter is active, and a section whose rows all fail the
+filter SHALL collapse to its header. Clearing the input SHALL restore the
+full roster with the active agent's row highlighted. When the filter matches
+nothing, the column SHALL say so in one line naming both kinds. Filtering
+SHALL NOT change which thread is active or reload history.
 
 #### Scenario: Filter roster by agent name
 
 - **WHEN** the user types search text matching two agents' names
 - **THEN** only those two agents' roster rows remain visible, and the active agent's row keeps its highlight if it matches
+
+#### Scenario: Filter reaches group rows
+
+- **WHEN** the user types search text matching a group's title but no agent's name
+- **THEN** the agent rows hide and the matching group's row stays visible under the group header
+
+#### Scenario: Filter with no matches
+
+- **WHEN** the user types search text that matches neither any agent's name nor any group's title-or-name
+- **THEN** the column shows a single quiet line saying no agents or groups match, with both sections' rows hidden
 
 #### Scenario: Clearing the filter
 
@@ -401,16 +338,46 @@ From any assistant message the user SHALL be able to regenerate the answer: a ne
 
 ### Requirement: Chat right sidebar
 
-The chat view SHALL provide a single right bar showing the current session's
-identity — the agent (with its avatar) and the session's effective model: its
-override when set, otherwise the agent's configured model, with its effort
-when set — whenever the bar holds no preview. Opening a preview SHALL replace
-the identity view in place: the identity and the preview MUST NOT render as
-separate columns, and closing the last preview SHALL restore the identity. The
-context-window usage indicator SHALL live on the composer's rail, not in the
-bar. Collapsing the bar MUST NOT interrupt an in-flight turn, and the docked
-bar SHALL be drag-resizable by its left edge with one width persisted across
-restarts.
+The chat view SHALL provide a single right bar whose home — shown whenever
+the bar holds no preview — is the active agent's home. The home SHALL present
+the agent's identity header — the avatar as the session's live face, the
+agent's name, its description when one exists, and the session's effective
+model: its override when set, otherwise the agent's configured model, with
+its effort when set — followed by the agent's stacked sections:
+
+- **Schedules** — the agent's scheduled runs, each as a row carrying the
+  schedule's name, its human-readable recurrence, and a toggle that enables
+  or disables it through the scheduler's existing enable action. A toggle
+  failure MUST be announced and leave the row's state truthful. Schedule
+  creation, editing, deletion, and run-now remain the Schedules menu's
+  grammar — this section reads and toggles only.
+- **Skills** — the agent's workspace skills with name and description, whose
+  promote and delete actions ride the existing skills actions and their
+  rules unchanged.
+- **Knowledge** — the documents scoped to the agent, each opening the
+  existing knowledge-doc preview tab; the section SHALL afford the existing
+  knowledge browsing surface (upload, description editing) in place.
+- **Files/Computer** — the agent's workspace browser (directory navigation
+  with file preview through the panel's existing preview sources) and a live
+  computer peek rendering the agent's computer screenshot; the peek SHALL
+  afford entry into the existing takeover flow to control the computer.
+
+A section whose data cannot load SHALL show its error state without blanking
+the other sections. A section with no content SHALL collapse to a quiet
+empty line rather than placeholder rows. The home SHALL afford a Configure
+entry that renders the agent's configuration editor in place — the editor's
+panel presentation inside the bar, no modal dialog — with the editor's save
+and delete semantics unchanged (see `agent-management`).
+
+Opening a preview SHALL replace the home view in place: the home and the
+preview MUST NOT render as separate columns, and closing the last preview
+SHALL restore the home. Activating another agent on the roster SHALL re-scope
+the home to that agent. The context-window usage indicator SHALL live on the
+composer's rail, not in the bar. Collapsing the bar MUST NOT interrupt an
+in-flight turn, and the docked bar SHALL be drag-resizable by its left edge
+with one width persisted across restarts. The home's avatar SHALL remain the
+transcript's only live avatar instance (see the turn-attribution
+requirement).
 
 Activating the context indicator SHALL open a breakdown popover above the
 composer showing: the used total against the limit, a stacked bar and legend
@@ -423,32 +390,65 @@ reported used value. The popover SHALL render in both themes, its opening
 animation MUST be disabled under reduced motion, and it SHALL NOT open when
 no usage has been reported.
 
+#### Scenario: Agent home renders the identity and sections
+
+- **WHEN** the user opens an agent session with schedules, skills, knowledge, and workspace files defined
+- **THEN** the bar's home shows the identity header followed by the Schedules, Skills, Knowledge, and Files/Computer sections stacked below it
+
+#### Scenario: Schedules toggle flips the schedule
+
+- **WHEN** the user activates a schedule row's toggle in the agent home
+- **THEN** the schedule is enabled or disabled through the scheduler's existing enable action and the row reflects the new state; a refusal announces itself and the row keeps its prior state
+
+#### Scenario: Skills ride the existing actions
+
+- **WHEN** the user promotes or deletes a workspace skill from the Skills section
+- **THEN** the behavior and outcome reporting match the existing skills surface, including the collision rejection
+
+#### Scenario: Knowledge opens the doc preview
+
+- **WHEN** the user activates a document in the Knowledge section
+- **THEN** the existing knowledge-doc preview tab opens in the bar and closing it restores the home
+
+#### Scenario: Files browse and the peek opens the takeover door
+
+- **WHEN** the user navigates the Files/Computer section into a directory while the agent's computer has captured a screenshot
+- **THEN** files preview through the existing preview sources and the peek renders the live screenshot with the take-control affordance into the existing takeover flow
+
+#### Scenario: Configure renders the editor in place
+
+- **WHEN** the user activates the home's Configure entry
+- **THEN** the agent's configuration editor renders inside the bar without a modal dialog, and leaving it restores the home
+
+#### Scenario: Switching agents re-scopes the home
+
+- **WHEN** the user activates another agent's roster row while an agent home is open
+- **THEN** the home re-scopes to the newly active agent — identity header and sections — and any session-scoped open tabs are swept per the panel's scope grammar
+
+#### Scenario: Section error isolation
+
+- **WHEN** the Schedules listing fails to load
+- **THEN** the Schedules section shows its error state while the identity header, Skills, Knowledge, and Files/Computer sections keep rendering
+
 #### Scenario: Context indicator
 
 - **WHEN** the user views a session with accumulated turns
-- **THEN** the composer's rail shows context usage relative to the model's
-  limit
+- **THEN** the composer's rail shows context usage relative to the model's limit
 
 #### Scenario: Sidebar reflects the session override
 
-- **WHEN** the user picks a session-level model different from the agent's
-  default
-- **THEN** the bar shows the session's effective model, and the context
-  indicator uses that model's context limit
+- **WHEN** the user picks a session-level model different from the agent's default
+- **THEN** the bar shows the session's effective model in the identity header, and the context indicator uses that model's context limit
 
 #### Scenario: Context breakdown popover
 
-- **WHEN** the user activates the context indicator on a session with
-  accumulated turns
-- **THEN** a popover opens showing the used total against the limit, the
-  stacked composition bar with its legend, the headroom, and the last turn's
-  input and output tokens
+- **WHEN** the user activates the context indicator on a session with accumulated turns
+- **THEN** a popover opens showing the used total against the limit, the stacked composition bar with its legend, the headroom, and the last turn's input and output tokens
 
 #### Scenario: Estimates are labeled
 
 - **WHEN** the popover shows a composition row derived from a client estimate
-- **THEN** the row carries an "estimated" caption and the rows together never
-  exceed or get stretched to the reported used total
+- **THEN** the row carries an "estimated" caption and the rows together never exceed or get stretched to the reported used total
 
 #### Scenario: No popover before the first turn
 
@@ -900,4 +900,258 @@ working context or the stored log.
 
 - **WHEN** the user activates the compaction marker's summary control
 - **THEN** the summary text the checkpoint holds is displayed in place, and the thread and session state are unchanged
+
+### Requirement: Agent roster in the chat column
+
+The chat menu SHALL list every agent as a flat roster row in the session
+layer, which renders as the content island's left column — separated from
+the conversation by a hairline border, between the navigation rail and the
+conversation — with the column header. The column SHALL be hidden below `md`
+widths and while Settings is open, and SHALL remain drag-resizable by its
+right edge with the width persisted across restarts within sane bounds. The
+column's default width SHALL give the two-line rows room to breathe (280px),
+wider than the plain conversation text needs, within the same resize bounds.
+
+Each roster row SHALL be a two-line row with generous vertical spacing: the
+agent's avatar rendered larger than the group rows' icon slot, the agent's
+name as the title, and — when the agent has a live thread whose last user or
+assistant message carries text — a preview snippet of that message as the
+secondary line, single-line and truncated. A row whose agent has a turn in
+flight SHALL show the running dot and a working word in place of the
+snippet; a row whose agent has a turn paused on a pending approval SHALL
+show the waiting state in place of the snippet, so the roster reads who is
+working and who is waiting at a glance. The presence dot SHALL ride the
+row's trailing corner beside the row's disclosure chevron (see "Per-agent
+session expansion"). An agent with no live thread SHALL render no snippet.
+A background agent's snippet SHALL follow its finished turn: when the
+app-wide running set changes, the rail's session rows refresh their
+previews. Activating a row's body SHALL move the whole conversation context
+to that agent's most recently active live thread (see `conversations`);
+activating the row's disclosure chevron SHALL expand or collapse the
+agent's session list in place, without moving the conversation — several
+live threads may coexist (see `conversations`).
+
+The roster row SHALL carry exactly one inline control, its disclosure
+chevron — no per-row new-chat control, no per-row create or details
+affordances. The fresh-thread path is the composer's `/new` command, which
+mints a fresh live session for the active agent and moves the conversation
+to it (see `conversations`). Per-session affordances — delete, resume —
+live on the expanded session list, not the agent row.
+
+Group rows SHALL continue to list beside the agent rows under their own
+header, keeping the group grammar defined by agent-groups — single-line
+quiet rows, untouched by the roster's preview grammar and by the agent
+rows' expansion grammar.
+
+#### Scenario: Roster reads presence at a glance
+
+- **WHEN** one agent's thread has a turn streaming, a second has a turn paused on an approval, and a third is idle with a last message
+- **THEN** the roster shows the first row with a trailing running dot and the working word in place of a snippet, the second with the trailing waiting dot and word, and the third quiet with the message snippet as its secondary line
+
+#### Scenario: Activating a row opens the live thread
+
+- **WHEN** the user activates an idle agent's roster row body
+- **THEN** the conversation context switches to that agent and its most recently active live thread's transcript is displayed with the active tint on the row
+
+#### Scenario: The chevron expands without moving the conversation
+
+- **WHEN** the user activates a roster row's disclosure chevron while another conversation is open
+- **THEN** that agent's session list expands in place, the open conversation is unchanged, and the row keeps no active tint
+
+#### Scenario: Fresh thread via the composer command
+
+- **WHEN** the user submits `/new` in the composer while an agent conversation is open — even with a turn streaming
+- **THEN** a new untitled live session is minted and opened in the conversation column, and the previous live thread stays live and listed
+
+#### Scenario: Rows carry only the disclosure chevron
+
+- **WHEN** the user hovers or focuses any roster row
+- **THEN** the row presents no per-row action buttons besides its disclosure chevron; the trailing corner holds the presence dot when a presence exists, with the chevron beside it
+
+#### Scenario: Group rows keep their place
+
+- **WHEN** the chat view is open with at least one agent group defined
+- **THEN** the group rows render under the group header beside the agent roster rows as single-line rows with their existing busy indicator
+
+#### Scenario: Rows preview the last message
+
+- **WHEN** an idle agent's most recent live thread ends with an assistant message (or a user message) carrying text
+- **THEN** the agent's roster row shows that text's leading snippet as the secondary line under the agent's name, truncated to the row's width
+
+#### Scenario: Preview follows a finished turn
+
+- **WHEN** a background agent's turn completes while another conversation is open
+- **THEN** the running set changes and the agent's roster row swaps its presence word for the finished turn's last-message snippet
+
+#### Scenario: Rows without messages stay quiet
+
+- **WHEN** an agent has no live thread, or none of its live threads carries message text yet
+- **THEN** the agent's roster row renders the name alone with no snippet line
+
+### Requirement: Roster header create control
+
+The chat column header SHALL offer one create control — a single `+`
+affordance beside the column's label — that opens a choice between creating
+an agent and creating a group. Choosing the agent path SHALL open the
+existing three-step agent creation wizard; choosing the group path SHALL
+open the existing group creation pane, and completing either flow SHALL
+behave exactly as its existing creation surface behaves today (validation,
+success opening the created conversation, cancel leaving nothing behind).
+The Groups section header SHALL carry no create control of its own;
+creation for both kinds lives in the header control. The control MUST be
+reachable without hover-only discovery and render in both themes.
+
+#### Scenario: One control creates both kinds
+
+- **WHEN** the user activates the roster header's create control
+- **THEN** a choice between New agent and New group is offered, and activating either opens that kind's existing creation flow
+
+#### Scenario: Completing creation lands in the new conversation
+
+- **WHEN** the user completes the group creation flow from the roster header control
+- **THEN** the created group conversation opens exactly as it does from the existing group creation surface, and the dialog leaves nothing behind
+
+#### Scenario: Group header keeps its place without a control
+
+- **WHEN** the user looks at the Groups section header with the roster visible
+- **THEN** the header renders its label only — no per-section create button competes with the header's single create control
+
+### Requirement: Group thread expansion in the chat column
+
+Activating a group row's disclosure chevron SHALL reveal the group's
+thread list beneath the row — the live thread pinned first with an accent
+dot (the running pulse while a group turn is in flight) and a `now`
+marker, then archived threads most-recent first with truncated titles,
+relative last-activity times, and the hover delete affordance — following
+the agent rows' expansion grammar: the same windowing and load-more, the
+same one-branch-at-a-time anchoring on context moves, the same
+reduced-motion contract. Activating the group row's body SHALL open the
+group conversation on its live thread; activating an archived child SHALL
+open that thread's transcript read-only, the composer replaced by an
+archived banner whose one action starts a new thread (see `group-threads`).
+Submitting `/new` while a group conversation is open SHALL start a new
+group thread under the same guards, refused visibly while a group turn or
+task is in flight.
+
+#### Scenario: Expanding a group lists its threads
+
+- **WHEN** the user expands a group row after a chapter was started
+- **THEN** the live thread is the first child with its accent dot, and the archived thread follows with its relative time
+
+#### Scenario: New thread via the composer command
+
+- **WHEN** the user submits `/new` while a group conversation is open and no group turn or task is in flight
+- **THEN** the live thread archives, an untitled successor mints, and the conversation opens on the empty new thread
+
+#### Scenario: New thread refused mid-turn
+
+- **WHEN** the user submits `/new` while the group has a member turn or task in flight
+- **THEN** the refusal is announced with the reason and neither thread changes
+
+#### Scenario: Archived thread opens read-only
+
+- **WHEN** the user activates an archived thread in a group's expanded list
+- **THEN** the transcript displays read-only with the banner replacing the composer
+
+### Requirement: Per-agent session expansion
+
+Activating a roster row's disclosure chevron SHALL reveal that agent's
+session list as an in-place expansion beneath the row — the agent's live
+sessions first, most-recent first, each marked with an accent dot (the
+running pulse while that session's own turn streams), the newest carrying
+a `now` last-activity marker and the rest relative last-activity times;
+then the agent's archived sessions most-recent first, each a compact
+indented row with its truncated title and a right-aligned relative
+last-activity time. Every live child SHALL be listed — the live children
+are never windowed — while the archived children start behind a window of
+the four most recent, and a load-more control SHALL append further batches
+of eight until the agent's archived sessions are exhausted. Exactly one
+branch SHALL be expanded at a time, and every conversation-context move
+SHALL expand the moved-to agent's branch and collapse the others;
+expansion SHALL be rail-local view state that never touches the store.
+Roster search SHALL filter rows by name exactly as today and MUST NOT
+toggle any branch's expansion. The reveal SHALL follow the shared motion
+grammar (a grid-rows height reveal with the chevron's rotation riding the
+same tokens), static under reduced motion. Each child — live or archived —
+SHALL offer a hover delete affordance, trading places with its time marker
+and guarded by the app's confirmation dialog, removing the thread
+permanently; deleting a live child whose turn is in flight refuses with
+the visible reason and changes nothing.
+
+#### Scenario: Expansion lists the live threads over history
+
+- **WHEN** the user expands an agent holding two live sessions and older archived history
+- **THEN** both live sessions are the first children, most-recent first with accent dots and the newest reading `now`, and the archived sessions follow most-recent first with relative times
+
+#### Scenario: A live child streams its own turn
+
+- **WHEN** one of the agent's live sessions has a turn in flight while its branch is expanded
+- **THEN** that live child's accent dot pulses and the row's other live children stay still
+
+#### Scenario: Load more extends the window
+
+- **WHEN** the user activates load-more on an agent with more archived sessions than the window shows
+- **THEN** the next batch of archived sessions appends in place, and the control retires once every archived session is listed
+
+#### Scenario: Expansion anchors to context moves
+
+- **WHEN** the conversation context moves to another agent while a branch is expanded
+- **THEN** the moved-to agent's branch expands and the previously expanded branch collapses
+
+#### Scenario: Delete confirms before removing
+
+- **WHEN** the user activates a child's delete affordance and confirms the dialog
+- **THEN** the thread is removed permanently, and cancelling leaves everything unchanged
+
+#### Scenario: Delete refuses on a streaming live child
+
+- **WHEN** the user confirms deleting a live child whose turn is in flight
+- **THEN** the refusal is announced with its reason and the child is unchanged
+
+### Requirement: Archived session browsing
+
+Activating an archived child SHALL open that session's transcript in the
+conversation column read-only: the transcript renders with the existing
+windowing grammar, the speaking header names the archived session under an
+Archived chip with no presence word, and the composer area SHALL be
+replaced by an archived banner that offers no message input — only the
+resume affordance (see `conversations`) — so a send can never target the
+archived thread from the surface. Activating the agent's row body SHALL
+return the conversation to its most recently active live session, and
+activating any live child SHALL open that live session. Deleting the
+archived session currently being viewed SHALL land the view on the agent's
+most recently active live session.
+
+#### Scenario: Opening an archived session is read-only
+
+- **WHEN** the user activates an archived child in an agent's expanded list
+- **THEN** that session's transcript is displayed with an Archived chip in the header and the composer replaced by the banner, with no message input offered
+
+#### Scenario: Returning to the live thread
+
+- **WHEN** the user activates the agent's row body while an archived session is being viewed
+- **THEN** the conversation context returns to the agent's most recently active live session and the normal composer returns
+
+#### Scenario: Switching between live children
+
+- **WHEN** the user activates one of the agent's live children while another of its live sessions is open
+- **THEN** the conversation moves to that child's session with the full transcript and composer, and nothing is archived or minted
+
+#### Scenario: Deleting the viewed archived session
+
+- **WHEN** the user confirms deletion of the archived session currently open
+- **THEN** the session is removed and the view lands on the agent's most recently active live session
+
+### Requirement: Resume from the archived banner
+
+The archived banner SHALL offer a resume affordance. Activating it SHALL
+unarchive the viewed session (see `conversations`) — the agent's other
+live threads are neither archived nor refused — and land the conversation
+on the resumed session with the active row treatment, both sessions now
+listed as live.
+
+#### Scenario: Resume lands the resumed thread
+
+- **WHEN** the user activates resume on an archived session while the agent holds another live thread
+- **THEN** the resumed session goes live with its history intact, the conversation opens it with the active row treatment, and the previous live thread stays live and listed
 
