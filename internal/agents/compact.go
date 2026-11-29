@@ -114,3 +114,21 @@ func (m *manager) CompactSession(ctx context.Context, sessionID string) (Compact
 	m.broadcast(sess.ID, marker)
 	return CompactResult{Compacted: true, Note: "compacted: the conversation was summarized"}, nil
 }
+
+// turnBlocker reports the session's in-flight turn state: busy with the
+// parked approval's command when the turn is parked on one, busy with an
+// empty command for an ordinary running turn, and idle otherwise. Compact
+// Session is its remaining caller (the archive path's guard retired with
+// the swap, refine-roster-session-history 2026-11-21 revision).
+func (m *manager) turnBlocker(sessionID string) (command string, parked, busy bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rt, inFlight := m.running[sessionID]
+	if !inFlight {
+		return "", false, false
+	}
+	if rt.pending != nil {
+		return rt.pending.command, true, true
+	}
+	return "", false, true
+}

@@ -68,7 +68,7 @@ func (m *fakeAgentsManager) CreateSession(ctx context.Context, agentID string) (
 
 // SessionForInbound mirrors the manager's live-thread seam (task 2.2): the
 // agent's live session returns as-is, a missing one mints (recorded in
-// created). ArchiveSession stays unexpected: the trigger adapters never
+// created). StartSession stays unexpected: the trigger adapters never
 // archive.
 func (m *fakeAgentsManager) SessionForInbound(ctx context.Context, agentID string) (sessions.Session, error) {
 	if m.createErr != nil {
@@ -89,8 +89,11 @@ func (m *fakeAgentsManager) SessionForInbound(ctx context.Context, agentID strin
 	m.created = append(m.created, sess.ID)
 	return sess, nil
 }
-func (m *fakeAgentsManager) ArchiveSession(context.Context, string) (agents.ArchiveResult, error) {
-	return agents.ArchiveResult{}, panicUnexpected()
+func (m *fakeAgentsManager) StartSession(context.Context, string) (sessions.Session, error) {
+	return sessions.Session{}, panicUnexpected()
+}
+func (m *fakeAgentsManager) ResumeSession(context.Context, string, string) (sessions.Session, error) {
+	return sessions.Session{}, panicUnexpected()
 }
 func (m *fakeAgentsManager) CompactSession(context.Context, string) (agents.CompactResult, error) {
 	return agents.CompactResult{}, panicUnexpected()

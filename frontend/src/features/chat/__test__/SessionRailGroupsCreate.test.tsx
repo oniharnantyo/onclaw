@@ -1,14 +1,20 @@
 /**
  * Session rail create-group tests (spec agent-groups "Group entity and
- * membership", scenario "Create a group with members"): the Groups header
- * carries a "+" affordance that stays reachable with zero groups — the
- * section only hides with zero agents, where there is nothing to roster —
- * and opens the settings pane's create mode in a dialog. Filling the dialog
+ * membership", scenario "Create a group with members"): the Sessions
+ * header carries the section's ONE create control (refine-roster-space-
+ * search design D4) — a "+" opening a New agent / New group choice
+ * popover — while the Groups header renders bare. New group opens the
+ * settings pane's create mode in a dialog (reachable with zero groups,
+ * where the bare section still renders; the section only hides with zero
+ * agents, where there is nothing to roster). Filling the dialog
  * and creating calls the groups create binding with the entered fields and
  * roster; on success the store selects the created group (activeGroupID),
  * the rail lists its named row under the Groups header, and the dialog
  * closes. Name gates the Create button; a refused create toasts the failure
- * and keeps the form.
+ * and keeps the form. New agent routes to the agents menu's create wizard
+ * (its success landing rides the nav store's openChat); the choice closes
+ * on selection, outside-press, or Escape, and cancel leaves nothing
+ * behind.
  */
 import { act } from "react";
 import { fireEvent, screen, waitFor } from "@testing-library/dom";
@@ -107,6 +113,7 @@ function messageRow(): AgentGroupMessage {
     AuthorKind: "user",
     AuthorAgentID: null,
     TaskID: null,
+    ThreadID: "t1",
     Payload: JSON.stringify({ text: "hello" }),
     OccurredAt: "2026-01-01T00:00:00Z",
   };
@@ -144,6 +151,12 @@ type MockedClient = Client & {
     tasks: MockFn;
     onGroupEvent: MockFn;
   };
+  settings: {
+    providers: MockFn;
+    skills: MockFn;
+    tools: MockFn;
+    mcpServers: MockFn;
+  };
 };
 
 function makeClient(): Client {
@@ -166,6 +179,15 @@ function makeClient(): Client {
       ]),
       tasks: vi.fn(async (): Promise<AgentGroupTask[]> => [taskRow()]),
       onGroupEvent: vi.fn((): (() => void) => (): void => undefined),
+    },
+    settings: {
+      // The New agent choice mounts the agents menu's create wizard, whose
+      // mount effect reads these registries; the routing tests only mount
+      // and close it, so the empty registries suffice.
+      providers: vi.fn(async () => []),
+      skills: vi.fn(async () => []),
+      tools: vi.fn(async () => []),
+      mcpServers: vi.fn(async () => []),
     },
   };
 
@@ -207,12 +229,16 @@ beforeEach(() => {
 });
 
 describe("the rail's create-group affordance (spec: Create a group with members)", () => {
-  it("shows the Groups header with its + affordance when zero groups exist", async () => {
+  it("shows the bare Groups header and the header create control when zero groups exist", async () => {
     await renderRail();
 
     expect(screen.queryByTestId("group-list")).toBeNull();
     expect(screen.getByText("Groups")).not.toBeNull();
-    expect(screen.getByTestId("btn-new-group")).not.toBeNull();
+    // The Groups header renders bare (refine-roster-space-search design
+    // D4): its old "+" is gone, and the Sessions header's create control
+    // keeps group creation reachable with zero groups.
+    expect(screen.queryByTestId("btn-new-group")).toBeNull();
+    expect(screen.getByTestId("roster-create")).not.toBeNull();
   });
 
   it("hides the Groups section entirely when there are no agents to roster", async () => {
@@ -223,16 +249,33 @@ describe("the rail's create-group affordance (spec: Create a group with members)
 
     await renderRail();
 
+    // Not searching keeps the section's zero-agents gate exactly (design
+    // D3): no Groups label, no rows. The Sessions header's create control
+    // is Sessions chrome, not the Groups section, and still renders.
+    expect(screen.queryByText("Groups")).toBeNull();
+    expect(screen.queryByTestId("group-list")).toBeNull();
     expect(screen.queryByTestId("btn-new-group")).toBeNull();
+    expect(screen.getByTestId("roster-create")).not.toBeNull();
   });
 
-  it("the + opens the create dialog with empty fields and every agent offered", async () => {
+  it("the New group choice opens the create dialog with empty fields and every agent offered", async () => {
     await renderRail();
 
     await act(async () => {
-      fireEvent.click(screen.getByTestId("btn-new-group"));
+      fireEvent.click(screen.getByTestId("roster-create"));
     });
 
+    // The choice popover renders both routes before the pick.
+    expect(screen.getByTestId("roster-create-menu")).not.toBeNull();
+    expect(screen.getByTestId("roster-create-agent")).not.toBeNull();
+    expect(screen.getByTestId("roster-create-group")).not.toBeNull();
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("roster-create-group"));
+    });
+
+    // A selection closes the choice and mounts the pane's create mode.
+    expect(screen.queryByTestId("roster-create-menu")).toBeNull();
     expect(screen.getByTestId("group-create-modal")).not.toBeNull();
     expect(screen.getByTestId("group-create-pane")).not.toBeNull();
     // SAFETY: the pane's fields are the kit Input/Textarea by contract.
@@ -260,7 +303,10 @@ describe("the rail's create-group affordance (spec: Create a group with members)
     await renderRail();
 
     await act(async () => {
-      fireEvent.click(screen.getByTestId("btn-new-group"));
+      fireEvent.click(screen.getByTestId("roster-create"));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("roster-create-group"));
     });
 
     // SAFETY: the confirm control is the kit Button's button by contract.
@@ -284,7 +330,10 @@ describe("the rail's create-group affordance (spec: Create a group with members)
     await renderRail();
 
     await act(async () => {
-      fireEvent.click(screen.getByTestId("btn-new-group"));
+      fireEvent.click(screen.getByTestId("roster-create"));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("roster-create-group"));
     });
     await act(async () => {
       fireEvent.change(screen.getByTestId("group-name-input"), {
@@ -337,7 +386,10 @@ describe("the rail's create-group affordance (spec: Create a group with members)
     await renderRail();
 
     await act(async () => {
-      fireEvent.click(screen.getByTestId("btn-new-group"));
+      fireEvent.click(screen.getByTestId("roster-create"));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("roster-create-group"));
     });
     await act(async () => {
       fireEvent.change(screen.getByTestId("group-name-input"), {
@@ -366,5 +418,86 @@ describe("the rail's create-group affordance (spec: Create a group with members)
       (screen.getByTestId("group-name-input") as HTMLInputElement).value
     ).toBe("research");
     expect(useChatStore.getState().activeGroupID).toBeNull();
+  });
+
+  it("cancelling the create-group dialog leaves nothing behind", async () => {
+    await renderRail();
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("roster-create"));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("roster-create-group"));
+    });
+    expect(screen.getByTestId("group-create-modal")).not.toBeNull();
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("btn-cancel-group"));
+    });
+
+    // Cancel drops the dialog; no conversation opened, no row minted.
+    expect(screen.queryByTestId("group-create-modal")).toBeNull();
+    expect(useChatStore.getState().activeGroupID).toBeNull();
+    expect(screen.queryByTestId("group-list")).toBeNull();
+  });
+
+  it("the New agent choice routes to the agents menu's create wizard and cancel leaves nothing behind", async () => {
+    await renderRail();
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("roster-create"));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("roster-create-agent"));
+    });
+
+    // The choice closed and the wizard mounted — the group dialog did not
+    // (the routes are exclusive; refine-roster-space-search design D4).
+    expect(screen.queryByTestId("roster-create-menu")).toBeNull();
+    expect(screen.getByTestId("create-agent-modal")).not.toBeNull();
+    expect(screen.queryByTestId("group-create-modal")).toBeNull();
+
+    // Cancel (the shell's close affordance) leaves nothing behind.
+    await act(async () => {
+      fireEvent.click(screen.getByLabelText("Close dialog"));
+    });
+
+    expect(screen.queryByTestId("create-agent-modal")).toBeNull();
+    expect(useChatStore.getState().activeGroupID).toBeNull();
+  });
+
+  it("the choice closes on Escape and outside-press without mounting anything", async () => {
+    await renderRail();
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("roster-create"));
+    });
+    expect(screen.getByTestId("roster-create-menu")).not.toBeNull();
+
+    // Escape closes; nothing mounts.
+    await act(async () => {
+      fireEvent.keyDown(document.body, { key: "Escape" });
+    });
+    expect(screen.queryByTestId("roster-create-menu")).toBeNull();
+    expect(screen.queryByTestId("group-create-modal")).toBeNull();
+    expect(screen.queryByTestId("create-agent-modal")).toBeNull();
+
+    // Reopen: an outside press closes it the same way.
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("roster-create"));
+    });
+    expect(screen.getByTestId("roster-create-menu")).not.toBeNull();
+    await act(async () => {
+      // A press outside the anchor (trigger + card). A plain MouseEvent
+      // carrying the pointerdown type: the dismissal listener is
+      // type-based, and jsdom need not construct a real PointerEvent.
+      fireEvent(
+        document.body,
+        new MouseEvent("pointerdown", { bubbles: true })
+      );
+    });
+    expect(screen.queryByTestId("roster-create-menu")).toBeNull();
+    expect(screen.queryByTestId("group-create-modal")).toBeNull();
+    expect(screen.queryByTestId("create-agent-modal")).toBeNull();
   });
 });

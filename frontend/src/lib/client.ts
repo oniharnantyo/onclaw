@@ -20,8 +20,8 @@ import type {
   BrowserConfig,
   BrowserProfile,
   BrowserScreenshotContent,
-  ChatArchiveResult,
   ChatCompactResult,
+  ChatResumeResult,
   ChannelChangedEvent,
   ChannelChatView,
   ChannelInput,
@@ -78,6 +78,7 @@ import type {
   AgentGroupMember,
   AgentGroupMessage,
   AgentGroupTask,
+  AgentGroupThread,
   ChannelPairing,
   GatewaySettings,
   Hook,
@@ -359,14 +360,23 @@ export interface Client {
     parkedSessions(): Promise<string[]>;
     createSession(agentID: string): Promise<Session>;
     /**
-     * Archives the agent's live thread — the desktop's /new (adopt-single-
-     * thread-per-agent design D4/D5): the row is marked archived (hidden
-     * from the live-only listings) and the best-effort tidy flush's outcome
-     * rides the result's note. Refused while a turn is in flight or parked
-     * on a pending approval — the delete guard's two messages — with the
-     * archived state left intact.
+     * Mints the agent's fresh live thread — the desktop's /new (refine-
+     * roster-session-history "New chat starts a thread", the 2026-11-21
+     * multi-live revision): a new untitled live session is created
+     * immediately; nothing is archived and nothing is refused, even while a
+     * turn streams on another of the agent's threads. The runtime titles it
+     * from its first message.
      */
-    archiveSession(agentID: string): Promise<ChatArchiveResult>;
+    startSession(agentID: string): Promise<Session>;
+    /**
+     * Unarchives the chosen archived session (refine-roster-session-history
+     * "Resume unarchives a thread"): the stamp clears and the session joins
+     * the agent's live set alongside its other live threads — nothing else
+     * is archived or refused. The result names the resumed session as the
+     * store now holds it. Refused for a target that is already live or
+     * foreign.
+     */
+    resumeSession(agentID: string, sessionID: string): Promise<ChatResumeResult>;
     /**
      * Compacts one session on the user's explicit /compact (add-manual-
      * compaction design D1): the runtime resolves the session's effective
@@ -874,6 +884,36 @@ export interface Client {
     /** The group's tasks, ordered by task id. */
     tasks(groupID: string): Promise<AgentGroupTask[]>;
     /**
+     * The group's threads — archived chapters included — most recent first,
+     * the live chapter pinned by its position at the front (add-group-threads
+     * design D1): the rail expansion's listing.
+     */
+    threads(groupID: string): Promise<AgentGroupThread[]>;
+    /**
+     * Begins a new chapter (add-group-threads design D5): the live thread
+     * archives with its transcript and summary intact, an untitled successor
+     * mints, and the members' read positions re-baseline. A member turn or
+     * group task in flight rejects with the backend's named reason verbatim.
+     */
+    startThread(groupID: string): Promise<AgentGroupThread | null>;
+    /**
+     * One thread's transcript window (the session windowing contract, the
+     * archived chapter's read-only browse — add-group-threads design D6): the
+     * newest `limit` rows strictly below `beforeSeq` — or the newest page
+     * when 0 — in transcript order.
+     */
+    groupThreadTranscript(
+      threadID: string,
+      beforeSeq: number,
+      limit: number
+    ): Promise<AgentGroupMessage[]>;
+    /**
+     * Removes one thread and its messages permanently; the group's live
+     * thread rejects with the backend's refusal (archive it by starting a
+     * successor instead).
+     */
+    deleteGroupThread(threadID: string): Promise<void>;
+    /**
      * Submits one user message into the group (design D4): the text with
      * optional attachment metadata, an optional explicit recipient from the
      * mention picker, and an optional reply target.
@@ -1244,8 +1284,13 @@ export function createClient(transport: Transport = wailsTransport): Client {
         unwrap(await transport.chat.ParkedSessions()),
       createSession: (agentID: string): Promise<Session> =>
         transport.chat.CreateSession(agentID),
-      archiveSession: (agentID: string): Promise<ChatArchiveResult> =>
-        transport.chat.ArchiveSession(agentID),
+      startSession: (agentID: string): Promise<Session> =>
+        transport.chat.StartSession(agentID),
+      resumeSession: (
+        agentID: string,
+        sessionID: string
+      ): Promise<ChatResumeResult> =>
+        transport.chat.ResumeSession(agentID, sessionID),
       compactSession: (sessionID: string): Promise<ChatCompactResult> =>
         transport.chat.CompactSession(sessionID),
       send: (
@@ -1721,6 +1766,24 @@ export function createClient(transport: Transport = wailsTransport): Client {
         ),
       tasks: async (groupID: string): Promise<AgentGroupTask[]> =>
         unwrap(await transport.groups.Tasks(groupID)),
+      threads: async (groupID: string): Promise<AgentGroupThread[]> =>
+        unwrap(await transport.groups.Threads(groupID)),
+      startThread: (groupID: string): Promise<AgentGroupThread | null> =>
+        transport.groups.StartThread(groupID),
+      groupThreadTranscript: async (
+        threadID: string,
+        beforeSeq: number,
+        limit: number
+      ): Promise<AgentGroupMessage[]> =>
+        unwrap(
+          await transport.groups.GroupThreadTranscript(
+            threadID,
+            beforeSeq,
+            limit
+          )
+        ),
+      deleteGroupThread: (threadID: string): Promise<void> =>
+        transport.groups.DeleteGroupThread(threadID),
       send: (req: GroupSendRequest): Promise<void> =>
         transport.groups.Send(req),
       stopTask: (taskID: string, reason: string): Promise<void> =>

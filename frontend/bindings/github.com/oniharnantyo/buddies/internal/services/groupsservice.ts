@@ -69,10 +69,31 @@ export function DeleteGroup(groupID: string): $CancellablePromise<void> {
 }
 
 /**
+ * DeleteGroupThread removes one thread and its messages permanently — the
+ * read-only archive's per-entry delete (add-group-threads design D5); the
+ * store's refusal for the group's live thread surfaces verbatim (archive
+ * it by starting a successor instead).
+ */
+export function DeleteGroupThread(threadID: string): $CancellablePromise<void> {
+    return $Call.ByID(2733863661, threadID);
+}
+
+/**
  * Group returns one group; store.ErrNotFound when absent.
  */
 export function Group(groupID: string): $CancellablePromise<store$0.AgentGroup> {
     return $Call.ByID(4268300136, groupID);
+}
+
+/**
+ * GroupThreadTranscript returns one window of one thread's transcript —
+ * the archived chapter's read-only browse (add-group-threads design D6) —
+ * under the chat view's windowing contract: the newest limit rows strictly
+ * below beforeSeq, or the newest overall when beforeSeq is 0, in transcript
+ * order. No other thread's rows leak in.
+ */
+export function GroupThreadTranscript(threadID: string, beforeSeq: number, limit: number): $CancellablePromise<store$0.AgentGroupMessage[] | null> {
+    return $Call.ByID(753057322, threadID, beforeSeq, limit);
 }
 
 /**
@@ -127,6 +148,17 @@ export function SetLead(groupID: string, agentID: string): $CancellablePromise<v
 }
 
 /**
+ * StartThread begins a new chapter (add-group-threads design D5): the live
+ * thread archives with its transcript and summary intact, an untitled
+ * successor mints, and the members' read positions re-baseline — member
+ * sessions are untouched. A turn or task in flight refuses the start and
+ * the refusal surfaces verbatim; neither thread is mutated.
+ */
+export function StartThread(groupID: string): $CancellablePromise<store$0.AgentGroupThread | null> {
+    return $Call.ByID(213170187, groupID);
+}
+
+/**
  * StopTask pauses the task and its descendants with a visible reason
  * (design D8), interrupting the owners' active member turns; an empty reason
  * reads as "stopped by user".
@@ -141,6 +173,15 @@ export function StopTask(taskID: string, reason: string): $CancellablePromise<vo
  */
 export function Tasks(groupID: string): $CancellablePromise<store$0.AgentGroupTask[] | null> {
     return $Call.ByID(938170185, groupID);
+}
+
+/**
+ * Threads returns the group's threads — archived chapters included — most
+ * recent first (add-group-threads design D1): the expanded rail row's
+ * listing, the live chapter pinned by its position at the front.
+ */
+export function Threads(groupID: string): $CancellablePromise<store$0.AgentGroupThread[] | null> {
+    return $Call.ByID(3952490642, groupID);
 }
 
 /**

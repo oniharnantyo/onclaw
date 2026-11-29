@@ -10,6 +10,7 @@ import type {
   AgentGroupMember,
   AgentGroupMessage,
   AgentGroupTask,
+  AgentGroupThread,
   Session,
 } from "../../../bindings/github.com/oniharnantyo/buddies/internal/store/models";
 import type {
@@ -262,6 +263,20 @@ export interface ChatStore {
   /** The member the group mention picker addressed (design D4); rides the
    * next group send, then clears. */
   groupRecipient: string | null;
+  /**
+   * Each fetched group's thread listing, keyed by group id (add-group-threads
+   * tasks 3.1): most recent first with the live chapter at the front — the
+   * rail expansion's children and the archived-browse banner's source. A
+   * group never listed is simply absent from the record.
+   */
+  groupThreads: Record<string, AgentGroupThread[]>;
+  /**
+   * The archived thread currently browsed read-only in the open group's
+   * conversation (add-group-threads tasks 3.1); null while the live thread
+   * is the view — the archived banner renders from it, and every live-append
+   * ingest stands down while it is set.
+   */
+  viewedGroupThreadID: string | null;
 
   /** The active agent's provider models with their capability data
    * (task 2.2) — the composer's model/effort pickers render from it. */
@@ -289,6 +304,15 @@ export interface ChatStore {
 
   /** Loads reference data and consumes the nav store's chat target. */
   init: () => Promise<void>;
+  /**
+   * Replaces one agent's roster row in place (refine-right-bar-agent-home
+   * task 6.4, design D4): the right bar's in-place config pane bubbles its
+   * save here, so the home identity header — the model · effort line, the
+   * description — re-derives from the saved row without an init roundtrip.
+   * An unknown id is a no-op: creation flows through init/selectAgent,
+   * never through this seam.
+   */
+  updateAgent: (agent: Agent) => void;
   /** Loads the agent and opens sessionID; without one, the agent's most
    * recent session — or the fresh-chat empty state when the agent has none.
    * An explicit null forces that fresh-chat state (no session picked or
@@ -324,17 +348,56 @@ export interface ChatStore {
   /** Refetches the open group's tasks (the live task-updated path and the
    * task controls' post-mutation refresh). */
   refreshGroupTasks: () => Promise<void>;
+  /**
+   * Fetches the group's thread listing into `groupThreads` (add-group-threads
+   * tasks 3.1): the group-open call site, the post-mutation refresh after a
+   * start or delete, and the rail expansion's refresh. Keep-going — a failed
+   * fetch keeps the current listing for the next open or mutation to retry.
+   */
+  listGroupThreads: (groupID: string) => Promise<void>;
+  /**
+   * The chapter boundary (add-group-threads tasks 3.1, design D5): begins a
+   * new chapter for the group — the live thread archives with its transcript
+   * and summary intact, an untitled successor mints. A member turn or group
+   * task in flight refuses: the backend's reason surfaces VERBATIM through
+   * the store's `error` (the resumeSession precedent) and NOTHING mutates —
+   * the view stays exactly as it was. On success the threads listing
+   * refreshes and the conversation lands on the fresh live thread through
+   * the existing group open path — the minted thread's transcript pages
+   * empty (TranscriptPage is live-scoped).
+   */
+  startGroupThread: (groupID: string) => Promise<void>;
+  /**
+   * Removes one thread and its messages permanently (add-group-threads
+   * tasks 3.1): the listing refreshes; deleting the VIEWED archived thread
+   * lands the view on the group's live thread (the deleteSession landing
+   * mirrored — the existing group open path). A live-thread delete is
+   * refused: the backend's reason surfaces VERBATIM through the store's
+   * `error` and nothing changes.
+   */
+  deleteGroupThread: (groupID: string, threadID: string) => Promise<void>;
+  /**
+   * Opens one archived thread read-only (add-group-threads tasks 3.1,
+   * design D6): the thread's transcript pages through the same windowing
+   * machinery as the live open — `viewedGroupThreadID` marks the read-only
+   * view (the banner's source; live appends stand down). Going back to live
+   * is the existing group open path (openGroup), which clears the marker.
+   */
+  openGroupThread: (groupID: string, threadID: string) => Promise<void>;
   /** Records (or clears) the mention picker's explicit recipient for the
    * next group send (design D4). */
   setGroupRecipient: (agentID: string | null) => void;
   /**
-   * The /new flow for `agentID` — the active agent when omitted (adopt-
-   * single-thread-per-agent design D4/D5): archives the agent's live thread
-   * through client.chat.archiveSession and lands on its session-less empty
-   * state; the send path mints the fresh thread on the first send. A skipped
-   * tidy flush's note surfaces through the store's `error`; a refusal (turn
-   * in flight, or parked on a pending approval) surfaces its reason there
-   * and leaves every view state untouched.
+   * The /new flow, routed by the open conversation (add-group-threads design
+   * D8, task 3.2): with a group conversation open and no explicit agent
+   * target it starts a group thread (startGroupThread — the same guards, the
+   * same refusal surfacing); for an agent (the active agent when omitted,
+   * refine-roster-session-history "New chat starts a thread", the
+   * 2026-11-21 multi-live revision) it mints a fresh untitled live session
+   * through client.chat.startSession and lands the conversation on it —
+   * nothing is archived, nothing is refused, and the previous live thread
+   * stays live and listed. Only a backend failure surfaces through the
+   * store's `error`, leaving the open view untouched.
    */
   newChat: (agentID?: string) => Promise<void>;
   /** Sends now, queues while a turn is in flight, or — with no open session

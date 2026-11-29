@@ -6,7 +6,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/oniharnantyo/buddies/internal/agents"
 	"github.com/stretchr/testify/require"
 )
 
@@ -72,53 +71,58 @@ func TestStopWithoutSession(t *testing.T) {
 	require.Contains(t, fx.bot.callsOf("sendMessage")[0].Text, "Nothing is running.")
 }
 
-// TestNewRefusesWhileTurnRunning pins the archive guard's busy refusal
-// (adopt-single-thread-per-agent design D4): /new mid-turn reports the
-// refusal with its reason, mutates nothing, and the running turn continues.
-func TestNewRefusesWhileTurnRunning(t *testing.T) {
+// TestNewMintsAndPinsFreshThread pins the /new seam (refine-roster-session-
+// history "New chat starts a thread", the 2026-11-21 revision): even with a
+// turn in flight, /new mints a fresh session, pins the chat to it, and
+// leaves the running turn and the old thread untouched — nothing is
+// archived or refused.
+func TestNewMintsAndPinsFreshThread(t *testing.T) {
 	fx := newFixture(t)
 
 	dispatchOne(t, fx, dmUpdate(1, 42, "long running"))
 	eventually(t, "the turn", func() bool { return len(fx.rt.submittedReqs()) == 1 })
-	sess := fx.rt.firstSession()
+	old := fx.rt.firstSession()
 
 	fx.svc.handleMessage(context.Background(), dmUpdate(2, 42, "/new").Message)
 
-	eventually(t, "the refusal", func() bool {
+	eventually(t, "the acknowledgement", func() bool {
 		for _, c := range fx.bot.callsOf("sendMessage") {
-			if strings.Contains(c.Text, "Could not start a new session") &&
-				strings.Contains(c.Text, "turn in flight") {
+			if strings.Contains(c.Text, "Started a new session.") {
 				return true
 			}
 		}
 		return false
 	})
-	require.Empty(t, fx.rt.archived, "a refusal archives nothing")
+	require.Equal(t, []string{"agent-default"}, fx.rt.started, "the mint happened")
 	chat, err := fx.st.Channels().GetChannelChat(context.Background(), 42)
 	require.NoError(t, err)
-	require.Equal(t, sess, chat.SessionID, "the binding stays intact")
+	require.NotEqual(t, old, chat.SessionID, "the chat is pinned to the fresh thread")
+
+	// The old thread was not archived, and the running turn is untouched.
+	got, err := fx.st.Sessions().ByID(context.Background(), old)
+	require.NoError(t, err)
+	require.True(t, got.ArchivedAt.IsZero(), "the old thread stays live")
 	require.Len(t, fx.rt.submittedReqs(), 1, "the running turn is untouched")
 }
 
-// TestNewRefusesWhileApprovalPending pins the distinct "waiting on you"
-// refusal (design D4): the message names the parked approval's command.
-func TestNewRefusesWhileApprovalPending(t *testing.T) {
+// TestNewFailureReportsReason pins the failure path: an injected mint
+// failure reports the reason and leaves the chat's binding intact.
+func TestNewFailureReportsReason(t *testing.T) {
 	fx := newFixture(t)
-	fx.rt.archiveErr = fmt.Errorf("%w: awaiting approval of %q",
-		agents.ErrArchiveApprovalPending, "rm -rf /tmp/scratch")
+	fx.rt.startErr = fmt.Errorf("store unavailable")
 
 	fx.svc.handleMessage(context.Background(), dmUpdate(1, 42, "/new").Message)
 
-	eventually(t, "the refusal naming the approval", func() bool {
+	eventually(t, "the failure notice", func() bool {
 		for _, c := range fx.bot.callsOf("sendMessage") {
 			if strings.Contains(c.Text, "Could not start a new session") &&
-				strings.Contains(c.Text, "rm -rf /tmp/scratch") {
+				strings.Contains(c.Text, "store unavailable") {
 				return true
 			}
 		}
 		return false
 	})
-	require.Empty(t, fx.rt.archived, "a refusal archives nothing")
+	require.Empty(t, fx.rt.started, "a failed /new mints nothing")
 }
 
 // TestStatusCommand pins /status: agent, pin, model, busy — no turn starts.

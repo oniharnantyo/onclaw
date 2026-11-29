@@ -10,7 +10,15 @@ import (
 	"github.com/oniharnantyo/buddies/internal/store"
 )
 
-type sessionsStore struct{ e executor }
+// sessionsStore is the sessions aggregate's adapter. parent is the owning
+// *Store, set only on the connection-rooted instance (newStore): stores
+// whose writes need their own transaction wrap them through it. The
+// transaction-derived instance (tx.go) leaves it nil and joins the caller's
+// ambient transaction.
+type sessionsStore struct {
+	e      executor
+	parent *Store
+}
 
 // sessionColumns is the read projection shared by every session read; the
 // order mirrors scanSession. archived_at is nullable (NULL = live, design
@@ -60,9 +68,10 @@ VALUES (?, ?, ?, ?, ?, ?, ?)`,
 	)
 	if err != nil {
 		if isUniqueConstraintErr(err) {
-			// The agent already holds a live session (schema v25's partial
-			// unique index): the adopt-single-thread-per-agent design D2
-			// race guard. Callers re-resolve the winner on this sentinel.
+			// An ID collision (several live sessions per agent are allowed
+			// since schema v27 dropped the v25 partial unique index). The
+			// mint paths surface this sentinel; a collision is effectively
+			// unreachable with random ids.
 			return fmt.Errorf("create session: %w", store.ErrDuplicate)
 		}
 		return fmt.Errorf("create session: %w", err)
@@ -85,9 +94,10 @@ FROM sessions WHERE id = ?`, id)
 	return session, nil
 }
 
-// LiveByAgent returns the agent's live (non-archived) session — the most
-// recently active one when several exist, per the per-agent listing order;
-// ErrNotFound when the agent has none (adopt-single-thread-per-agent 1.3).
+// LiveByAgent returns the agent's most recently active live (non-archived)
+// session — the ambient-inbound routing target now that several live
+// sessions per agent may coexist (schema v27); ErrNotFound when the agent
+// has none (adopt-single-thread-per-agent 1.3).
 func (s *sessionsStore) LiveByAgent(ctx context.Context, agentID string) (*store.Session, error) {
 	row := s.e.QueryRowContext(ctx, `
 SELECT `+sessionColumns+`
@@ -121,6 +131,30 @@ UPDATE sessions SET archived_at = ? WHERE id = ? AND archived_at IS NULL`,
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return fmt.Errorf("archive session %s: %w", id, store.ErrNotFound)
+	}
+	return nil
+}
+
+// Unarchive clears the session's archived marker (refine-roster-session-
+// history task 2.1; the 2026-11-21 revision's resume primitive): the stamp
+// is removed and the session is live again. ErrNotFound when the session is
+// absent; an already-live session (archived_at NULL) affects zero rows and
+// succeeds — the resume manager validates archived-first, so the primitive
+// stays minimal. The agent's other live sessions are untouched: several
+// live rows per agent are allowed (schema v27).
+func (s *sessionsStore) Unarchive(ctx context.Context, id string) error {
+	res, err := s.e.ExecContext(ctx, `
+UPDATE sessions SET archived_at = NULL WHERE id = ? AND archived_at IS NOT NULL`, id)
+	if err != nil {
+		return fmt.Errorf("unarchive session %s: %w", id, err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		// Zero rows is either an absent session or an already-live one; the
+		// read separates them — absent is the not-found sentinel, live is the
+		// documented no-op.
+		if _, err := s.ByID(ctx, id); err != nil {
+			return err
+		}
 	}
 	return nil
 }

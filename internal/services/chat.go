@@ -83,34 +83,41 @@ func (s *ChatService) CreateSession(ctx context.Context, agentID string) (store.
 	return session, nil
 }
 
-// ChatArchiveResult is one archive's outcome (adopt-single-thread-per-agent
-// design D5): whether the tidy flush summarized the thread before the
-// archive landed, and the human-readable note the fresh-start flow renders
-// — the flush's result, or why it was skipped. The archive always
-// proceeded when the error is nil.
-type ChatArchiveResult struct {
-	Flushed bool   `json:"flushed"`
-	Note    string `json:"note"`
+// StartSession mints the agent's fresh live thread — the desktop's /new
+// (refine-roster-session-history "New chat starts a thread", the 2026-11-21
+// multi-live revision): a new untitled live session is created immediately,
+// nothing is archived or refused (a turn streaming on another of the
+// agent's threads is untouched), and the runtime titles the session from
+// its first message. store.ErrNotFound when the agent does not exist.
+func (s *ChatService) StartSession(ctx context.Context, agentID string) (store.Session, error) {
+	session, err := s.turns.StartSession(ctx, agentID)
+	if err != nil {
+		return store.Session{}, fmt.Errorf("start session for agent %s: %w", agentID, err)
+	}
+	return session, nil
 }
 
-// ArchiveSession archives the agent's live thread — the desktop's /new
-// (adopt-single-thread-per-agent design D4/D5): nothing is deleted, the
-// thread's row is marked archived so the agent's next send mints a fresh
-// one, and the best-effort tidy flush's outcome rides the result's note. A
-// thread with a turn in flight is refused — agents.ErrArchiveBusy, or
-// agents.ErrArchiveApprovalPending wrapping the parked approval's command —
-// with the archived state left intact (the delete guard's precedent, two
-// messages).
-func (s *ChatService) ArchiveSession(ctx context.Context, agentID string) (ChatArchiveResult, error) {
-	res, err := s.turns.ArchiveSession(ctx, agentID)
+// ChatResumeResult is one resume's outcome (refine-roster-session-history
+// "Resume unarchives a thread", the 2026-11-21 revision): the session that
+// is now live again, exactly as the store holds it after the unarchive.
+type ChatResumeResult struct {
+	Live store.Session `json:"live"`
+}
+
+// ResumeSession unarchives the chosen archived session — the archived
+// banner's "Resume here" (refine-roster-session-history "Resume unarchives
+// a thread"): the stamp clears and the session joins the agent's live set
+// alongside its other live threads; nothing else is archived, mutated, or
+// refused. An already-live target is refused with agents.ErrResumeLive; a
+// foreign or absent target (or an unknown agent) with store.ErrNotFound.
+func (s *ChatService) ResumeSession(ctx context.Context, agentID, sessionID string) (ChatResumeResult, error) {
+	res, err := s.turns.ResumeSession(ctx, agentID, sessionID)
 	if err != nil {
-		// The refusals surface as their sentinels (the delete guard's
-		// mapping): callers distinguish busy from approval-pending with
-		// errors.Is, and the wrapped reason — the parked approval's
-		// command — rides the text.
-		return ChatArchiveResult{}, fmt.Errorf("archive session for agent %s: %w", agentID, err)
+		// The refusals surface as their sentinels (the guard mapping):
+		// callers distinguish already-live from not-found with errors.Is.
+		return ChatResumeResult{}, fmt.Errorf("resume session for agent %s: %w", agentID, err)
 	}
-	return ChatArchiveResult{Flushed: res.Flushed, Note: res.Note}, nil
+	return ChatResumeResult{Live: res}, nil
 }
 
 // ChatCompactResult is one manual compaction's outcome (add-manual-
@@ -279,8 +286,21 @@ func (s *ChatService) AttachmentContent(ctx context.Context, key string) (Attach
 // rejected, as is more than four keys or an unknown key. Turn progress flows
 // as events named SessionEventName(sessionID); the turn's terminal outcome
 // surfaces as a turn_completed, turn_error, or turn_cancelled event. Fails
-// with agents.ErrTurnInProgress when the session is busy.
+// with agents.ErrSessionArchived for an archived session (refine-roster-
+// session-history design D5, spec conversations "Archived threads accept no
+// turns": the fence is an invariant for any calling surface, checked before
+// any turn dispatch, and the refusal mutates nothing) and with
+// agents.ErrTurnInProgress when the session is busy.
 func (s *ChatService) Send(ctx context.Context, sessionID, message string, attachmentKeys []string) (string, error) {
+	// The archived fence (design D5): one indexed row read ahead of the
+	// dispatch — an archived session accepts no turns, whatever the surface.
+	archived, err := s.sessions.Archived(ctx, sessionID)
+	if err != nil {
+		return "", fmt.Errorf("send message: %w", err)
+	}
+	if archived {
+		return "", fmt.Errorf("send message: session %s: %w", sessionID, agents.ErrSessionArchived)
+	}
 	turn, err := s.turns.Send(ctx, sessionID, message, attachmentKeys...)
 	if err != nil {
 		return "", fmt.Errorf("send message: %w", err)
@@ -293,9 +313,21 @@ func (s *ChatService) Send(ctx context.Context, sessionID, message string, attac
 // original user text (and attachments, re-sent from stored content) and its
 // reply events carry the variant_of marker; the duplicate prompt is not
 // re-persisted. Regeneration is a real turn — it consumes model capacity and
-// streams live; Fails with agents.ErrTurnInProgress when the session is busy
-// or when the turn has no user message to re-run.
+// streams live; Fails with agents.ErrSessionArchived for an archived session
+// (refine-roster-session-history design D5: the send path's archived fence
+// covers regeneration too — it is the same turn dispatch) with
+// agents.ErrTurnInProgress when the session is busy, or when the turn has no
+// user message to re-run.
 func (s *ChatService) Regenerate(ctx context.Context, sessionID, turnID string) (string, error) {
+	// The archived fence (design D5): a regeneration is a real turn, so an
+	// archived session refuses it exactly like a send, before any dispatch.
+	archived, err := s.sessions.Archived(ctx, sessionID)
+	if err != nil {
+		return "", fmt.Errorf("regenerate: %w", err)
+	}
+	if archived {
+		return "", fmt.Errorf("regenerate: session %s: %w", sessionID, agents.ErrSessionArchived)
+	}
 	turn, err := s.turns.Regenerate(ctx, sessionID, turnID)
 	if err != nil {
 		return "", fmt.Errorf("regenerate: %w", err)

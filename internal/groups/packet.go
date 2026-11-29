@@ -168,12 +168,20 @@ func (s *Service) buildPacket(ctx context.Context, task *store.AgentGroupTask, a
 	}
 
 	// The bounded recent window: already-delivered rows only, so the packet
-	// never duplicates unread rows.
+	// never duplicates unread rows. The window reads the live thread's rows
+	// (add-group-threads design D6); a group with no live thread reads as an
+	// empty window.
 	var recent []store.AgentGroupMessage
 	if !full && cursor.ThroughSeq > 0 {
-		recent, err = s.deps.Store.Groups().ListMessages(ctx, g.ID, cursor.ThroughSeq+1, recentWindow)
-		if err != nil {
-			return agents.GroupPacket{}, "", fmt.Errorf("build packet: %w", err)
+		live, lerr := s.deps.Store.Groups().LiveThreadByGroup(ctx, g.ID)
+		if lerr != nil && !errors.Is(lerr, store.ErrNotFound) {
+			return agents.GroupPacket{}, "", fmt.Errorf("build packet: %w", lerr)
+		}
+		if live != nil {
+			recent, err = s.deps.Store.Groups().ListMessagesByThread(ctx, live.ID, cursor.ThroughSeq+1, recentWindow)
+			if err != nil {
+				return agents.GroupPacket{}, "", fmt.Errorf("build packet: %w", err)
+			}
 		}
 	}
 
@@ -211,14 +219,23 @@ func (s *Service) buildPacket(ctx context.Context, task *store.AgentGroupTask, a
 	return packet, cursor.SessionID, nil
 }
 
-// readTranscriptRange reads the rows with Seq in (afterSeq, throughSeq],
-// oldest first, paging down from the top. The result is empty (not nil) when
-// the range is empty.
+// readTranscriptRange reads the LIVE thread's rows (add-group-threads
+// design D6: the packet's transcript windows are the live chapter's) with
+// Seq in (afterSeq, throughSeq], oldest first, paging down from the top.
+// The result is empty (not nil) when the range is empty or the group has no
+// live thread.
 func (s *Service) readTranscriptRange(ctx context.Context, groupID string, afterSeq, throughSeq int64) ([]store.AgentGroupMessage, error) {
+	live, err := s.deps.Store.Groups().LiveThreadByGroup(ctx, groupID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return make([]store.AgentGroupMessage, 0), nil
+		}
+		return nil, fmt.Errorf("build packet: read transcript: %w", err)
+	}
 	var pages [][]store.AgentGroupMessage
 	beforeSeq := throughSeq + 1
 	for {
-		page, err := s.deps.Store.Groups().ListMessages(ctx, groupID, beforeSeq, transcriptReadPage)
+		page, err := s.deps.Store.Groups().ListMessagesByThread(ctx, live.ID, beforeSeq, transcriptReadPage)
 		if err != nil {
 			return nil, fmt.Errorf("build packet: read transcript: %w", err)
 		}
@@ -596,7 +613,7 @@ func (s *Service) appendResultRow(ctx context.Context, groupID, taskID, agentID,
 		TaskID:        &taskID,
 		Payload:       payload,
 	}
-	if err := s.deps.Store.Groups().AppendMessage(ctx, msg); err != nil {
+	if err := s.appendToLive(ctx, msg); err != nil {
 		return "", fmt.Errorf("append result row: %w", err)
 	}
 	s.fireGroupEvent(GroupEvent{Kind: GroupEventMessageAppended, GroupID: groupID, MessageID: msg.MessageID, Seq: msg.Seq, Message: msg})

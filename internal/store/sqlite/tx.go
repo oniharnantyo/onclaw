@@ -30,7 +30,7 @@ func (s *Store) WithTx(ctx context.Context, fn func(store.Store) error) error {
 	txStore := &Store{
 		db:          s.db,
 		agents:      &agentStore{tx},
-		sessions:    &sessionsStore{tx},
+		sessions:    &sessionsStore{e: tx},
 		providers:   &providerStore{tx},
 		mcp:         &mcpServerStore{tx},
 		mcpTokens:   &mcpOAuthTokenStore{e: tx, locks: s.mcpTokens.locks},
@@ -50,7 +50,7 @@ func (s *Store) WithTx(ctx context.Context, fn func(store.Store) error) error {
 		templates:   s.templates,
 		models:      &providerModelStore{tx},
 		memory:      &memoryStore{tx},
-		groups:      &agentGroupStore{tx},
+		groups:      &agentGroupStore{e: tx},
 		vault:       &vaultItemStore{tx},
 		webhooks:    &webhookStore{tx},
 		devices:     &deviceStore{tx},

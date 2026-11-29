@@ -1,5 +1,4 @@
 import {
-  Bot,
   CalendarClock,
   Library,
   MessagesSquare,
@@ -17,7 +16,6 @@ import {
 import { IconButton } from "./components";
 import { ThemeCycleButton } from "./components/ui/ThemeCycleButton";
 import { Toasts } from "./components/ui/Toasts";
-import AgentsView from "./features/agents";
 import ChatView from "./features/chat";
 import { SessionRail } from "./features/chat/components/SessionRail";
 import { ConnectGate } from "./features/servers/ConnectGate";
@@ -37,18 +35,21 @@ import { usePlatformStore } from "./stores/platform";
 interface MenuItem {
   key: Menu;
   label: string;
-  icon: typeof Bot;
+  icon: typeof MessagesSquare;
 }
 
+// refine-right-bar-agent-home design D7: no agents destination — chat,
+// schedules, knowledge, and settings are the only menus; the agents view's
+// configuration surfaces live behind the chat column and the agent home.
 const menus: MenuItem[] = [
   { key: "chat", label: "Chat", icon: MessagesSquare },
-  { key: "agents", label: "Agents", icon: Bot },
   { key: "schedules", label: "Schedules", icon: CalendarClock },
   { key: "knowledge", label: "Knowledge", icon: Library },
 ];
 
 // Settings sits below the theme toggle in the desktop rail's bottom cluster;
-// the mobile top bar keeps it in the horizontal nav after Chat and Agents.
+// the mobile top bar keeps it in the horizontal nav after the three
+// workspace destinations.
 const barMenus: MenuItem[] = [
   ...menus,
   { key: "settings", label: "Settings", icon: Settings },
@@ -214,11 +215,14 @@ function RailSettingsItem(): ReactElement {
 }
 
 // Shell routes from the shared nav store so any menu can switch views (e.g.
-// the agents menu's "open chat" affordance flips `menu` to "chat").
+// the scheduler rows' openChat flips `menu` to "chat"). No agents route:
+// refine-right-bar-agent-home design D7 retired the agents menu — chat,
+// schedules, knowledge, and settings are the only destinations.
 // The content island runs the full work-area height (no strip row above
 // it): at lg+ a quiet strip band overlays the island's top instead —
-// pointer-events-none, no copy on chat (the header below carries the live
-// state), only the view title on agents, schedules, and settings — because
+// pointer-events-none, textless on every menu (each remaining view names
+// itself with a PaneHeader inside the island; no strip title can collide
+// with the hidden rail's corner expand button) — because
 // the window's top 25px is
 // the macOS invisible titlebar (InvisibleTitleBarHeight in main.go) whose
 // first click is consumed as a drag
@@ -432,8 +436,6 @@ function Shell(): ReactElement {
               </div>
               <ChatView />
             </div>
-          ) : menu === "agents" ? (
-            <AgentsView />
           ) : menu === "schedules" ? (
             <SchedulesView />
           ) : menu === "knowledge" ? (

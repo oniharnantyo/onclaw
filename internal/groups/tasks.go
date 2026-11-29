@@ -385,7 +385,7 @@ func (s *Service) appendErrorLine(ctx context.Context, groupID, taskID, text str
 		TaskID:     &taskID,
 		Payload:    payload,
 	}
-	if err := s.deps.Store.Groups().AppendMessage(ctx, msg); err != nil {
+	if err := s.appendToLive(ctx, msg); err != nil {
 		return "", fmt.Errorf("append error line: %w", err)
 	}
 	s.fireGroupEvent(GroupEvent{Kind: GroupEventMessageAppended, GroupID: groupID, MessageID: msg.MessageID, Seq: msg.Seq, Message: msg})
@@ -581,7 +581,7 @@ func (s *Service) ContinueTask(ctx context.Context, taskID, message string) erro
 		TaskID:     &taskID,
 		Payload:    payload,
 	}
-	if err := s.deps.Store.Groups().AppendMessage(ctx, msg); err != nil {
+	if err := s.appendToLive(ctx, msg); err != nil {
 		return fmt.Errorf("continue task: %w", err)
 	}
 	s.fireGroupEvent(GroupEvent{Kind: GroupEventMessageAppended, GroupID: task.GroupID, MessageID: msg.MessageID, Seq: msg.Seq, Message: msg})

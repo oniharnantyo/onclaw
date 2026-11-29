@@ -33,13 +33,26 @@ import { client } from "../../lib/client";
 import type { SchedulesChangedEvent } from "../../lib/events";
 import { useNavStore } from "../../stores/nav";
 import type { ChatStore } from "./types";
-import { connectGroups, connectRunningSessions, useChatStore } from "./store";
+import {
+  connectGroups,
+  connectRunningSessions,
+  useChatStore,
+  type ExtendedChatStore,
+} from "./store";
 import { ChatRuntimeProvider } from "./runtime/ChatRuntimeProvider";
 import { useFocusReport } from "./useFocusReport";
 import { ChatHeader } from "./components/ChatHeader";
 import { RightBar } from "./components/RightBar";
+import { ArchivedGroupThreadBanner } from "./composer/ArchivedGroupThreadBanner";
+import { ArchivedSessionBanner } from "./composer/ArchivedSessionBanner";
 import { ChatComposer } from "./composer/ChatComposer";
 import { ChatThread } from "./thread/ChatThread";
+
+/**
+ * The zero time as the bindings marshal a Go time.Time — the same zero-check
+ * grammar the store slice and SessionRail's live/archived joins match on.
+ */
+const LIVE_THREAD_ZERO_TIME = "0001-01-01T00:00:00Z";
 
 /** Mobile stand-in for the session rail (below md). */
 function MobileSessionBar(): ReactElement {
@@ -89,6 +102,27 @@ function MobileSessionBar(): ReactElement {
 export default function ChatView(): ReactElement {
   const init = useChatStore((s: ChatStore) => s.init);
   const agents = useChatStore((s: ChatStore) => s.agents);
+
+  // The archived fence (refine-roster-session-history design D4, tasks
+  // 5.1/5.2): when the viewed session row is stamped the composer area is
+  // REPLACED by the archived banner — no input element at all, so a send can
+  // never target the archived thread from the surface. A group open leaves
+  // activeSessionID null, so the group surface never reads as archived.
+  const sessions = useChatStore((s: ChatStore) => s.sessions);
+  const activeSessionID = useChatStore((s: ChatStore) => s.activeSessionID);
+
+  const viewedArchived =
+    activeSessionID !== null &&
+    (sessions.find((s: Session) => s.ID === activeSessionID)
+      ?.ArchivedAt ?? LIVE_THREAD_ZERO_TIME) !== LIVE_THREAD_ZERO_TIME;
+
+  // The group archived fence (add-group-threads task 4.2): while an archived
+  // group chapter is browsed read-only, the composer area is REPLACED by the
+  // group banner — same structural fence as the agent side above; a group
+  // open leaves activeSessionID null, so the two fences cannot co-occur.
+  const viewedGroupThreadID = useChatStore(
+    (s: ExtendedChatStore) => s.viewedGroupThreadID
+  );
 
   const chatTarget = useNavStore(
     (s: ReturnType<typeof useNavStore.getState>) => s.chatTarget
@@ -171,7 +205,18 @@ export default function ChatView(): ReactElement {
             <MobileSessionBar />
             <ChatHeader />
             <ChatThread />
-            <ChatComposer />
+            {/* The composer area's archived fences: viewing an archived
+                session (refine-roster-session-history design D4) or an
+                archived group chapter (add-group-threads task 4.2) REPLACES
+                the composer with its banner — the input element does not
+                exist in the tree, it is not disabled. */}
+            {viewedArchived ? (
+              <ArchivedSessionBanner />
+            ) : viewedGroupThreadID !== null ? (
+              <ArchivedGroupThreadBanner />
+            ) : (
+              <ChatComposer />
+            )}
             {/* Drag-over affordance: pointer-events-none in both states, so
                 it can never swallow the drop it announces; opacity-only
                 transition keeps the reduced-motion toggle a no-op. */}

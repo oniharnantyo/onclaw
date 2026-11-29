@@ -1,22 +1,33 @@
 /**
  * RightBar tests (merge-right-bar-previews, designs D1–D2): ONE right bar
- * with two states. With no tabs open it renders the session identity (the
- * old right sidebar's agent + effective-model row; no tab strip), and the
- * model row reflects the session override with the effort appended. Opening
- * a preview swaps the SAME aside in place to the old right panel's tab
- * strip + content — exactly one bar in the document, identity gone — and
- * closing the last tab returns the identity. The store's session switch
- * resets the tabs (identity returns), collapsing (refine-chat-surface-
- * identity D8) folds the bar to zero inline size while it stays mounted —
- * nothing paints, the transition stands down only while a drag is live —
- * and the restore animates from the same nodes, and the single width
- * preference persists under `buddies.chatSidebarWidth` (default 280, drag
- * clamped to 220–560) through the same CSS var in both states. The model
- * line distills to provider + family (D4) with the full id on hover. The
- * knowledge browsing state
- * (add-knowledge-corpus) rides the container too: the identity view's opener
- * swaps in the panel, a document activation opens its preview tab, and
- * closing the last tab returns the identity — never the browsing state.
+ * with two states. With no tabs open it renders the agent home (the
+ * identity header + the four self-fetching sections; no tab strip), and the
+ * model row reflects the session override with the effort appended
+ * (refine-right-bar-agent-home task 1.2's carrier rule). Opening a preview
+ * swaps the SAME aside in place to the tab strip + content — exactly one
+ * bar in the document, home gone — and closing the last tab returns the
+ * home. The store's session switch resets the tabs (home returns),
+ * collapsing (refine-chat-surface-identity D8) folds the bar to zero inline
+ * size while it stays mounted — nothing paints, the transition stands down
+ * only while a drag is live — and the restore animates from the same nodes,
+ * and the single width preference persists under `buddies.chatSidebarWidth`
+ * (default 280, drag clamped to 220–560) through the same CSS var in both
+ * states. The model line distills to provider + family (D4) with the full
+ * id on hover.
+ *
+ * The knowledge browse (refine-right-bar-agent-home design D5) lives in the
+ * Knowledge section's header now: the opener swaps the SECTION's listing
+ * for the panel in place (identity header + sibling sections stay), a
+ * document activation opens its preview tab, and closing the last tab
+ * returns the home — never the browsing state.
+ *
+ * The agent home describe (refine-right-bar-agent-home tasks 1.1/1.3/6.1–
+ * 6.4) owns the home stack's own contract: identity + four sections, quiet
+ * empty lines, per-section error isolation, one representative case per
+ * section affordance, and the Configure door's round-trip (pane in place,
+ * Done restores, save reflects in the header via the store's updateAgent,
+ * delete re-runs the init sweep).
+ *
  * Renderer internals (markdown modes, refusal/empty states, trajectory) live
  * with the renderers in panelRenderers — this suite owns the container
  * contract.
@@ -32,8 +43,17 @@ import type {
   Agent,
   Session,
 } from "../../../../bindings/github.com/oniharnantyo/buddies/internal/store/models";
-import type { ProviderView } from "../../../../bindings/github.com/oniharnantyo/buddies/internal/services/models";
-import type { Client, KnowledgeDocument } from "../../../lib/client";
+import type {
+  PromptDocuments,
+  ProviderView,
+  WorkspaceEntry,
+  WorkspaceSkill,
+} from "../../../../bindings/github.com/oniharnantyo/buddies/internal/services/models";
+import type {
+  Client,
+  KnowledgeDocument,
+  ScheduleView,
+} from "../../../lib/client";
 import { usePanelStore } from "../../panel/store";
 import { applyEvent } from "../entries";
 import { RightBar } from "../components/RightBar";
@@ -104,6 +124,45 @@ const knowledgeDoc: KnowledgeDocument = {
   createdAt: "2026-01-01T00:00:00Z",
 };
 
+// The home sections' fixtures (refine-right-bar-agent-home): the shapes the
+// four sections fetch through their own client seams.
+const scheduleRow: ScheduleView = {
+  id: "s1",
+  name: "Morning brief",
+  agentId: "a1",
+  prompt: "Do the thing",
+  cron: "0 9 * * *",
+  description: "At 9:00 AM, every day",
+  enabled: true,
+  nextFireAt: null,
+  lastRunAt: null,
+  lastRunStatus: "",
+  lastRunError: "",
+  lastRunSessionId: "",
+  createdAt: "2026-01-01T00:00:00Z",
+  updatedAt: "2026-01-01T00:00:00Z",
+};
+
+const workspaceSkill: WorkspaceSkill = {
+  Name: "fix",
+  Description: "repairs things",
+};
+
+const workspaceEntry: WorkspaceEntry = {
+  name: "notes",
+  dir: true,
+  size: 0,
+};
+
+const promptDocs: PromptDocuments = {
+  Identity: "",
+  IdentityExists: false,
+  Soul: "",
+  SoulExists: false,
+  Bootstrap: "",
+  BootstrapExists: false,
+};
+
 type MockFn = ReturnType<typeof vi.fn>;
 
 /** The mocked client shape: the Client surface with vi.fn mock members. */
@@ -111,9 +170,11 @@ type MockedClient = Client & {
   chat: {
     subscribe: MockFn;
     transcriptPage: MockFn;
+    transcript: MockFn;
     turnState: MockFn;
     contextUsage: MockFn;
     workspaceFile: MockFn;
+    listWorkspace: MockFn;
   };
   knowledge: {
     list: MockFn;
@@ -122,6 +183,30 @@ type MockedClient = Client & {
   events: {
     onKnowledgeChanged: MockFn;
   };
+  schedules: {
+    list: MockFn;
+    setEnabled: MockFn;
+  };
+  agents: {
+    list: MockFn;
+    listWorkspaceSkills: MockFn;
+    promoteWorkspaceSkill: MockFn;
+    deleteWorkspaceSkill: MockFn;
+    update: MockFn;
+    get: MockFn;
+    delete: MockFn;
+    regeneratePrompts: MockFn;
+    getPromptDocuments: MockFn;
+  };
+  settings: {
+    providers: MockFn;
+    skills: MockFn;
+    tools: MockFn;
+    mcpServers: MockFn;
+    hooks: MockFn;
+    agentHooks: MockFn;
+    providerModels: MockFn;
+  };
 };
 
 vi.mock("../../../lib/client", () => ({
@@ -129,6 +214,9 @@ vi.mock("../../../lib/client", () => ({
     chat: {
       subscribe: vi.fn(async (): Promise<() => void> => () => undefined),
       transcriptPage: vi.fn(async (): Promise<never[]> => []),
+      // The computer peek's transcript read (the home's Files/Computer
+      // section) — empty means no observations, the peek's quiet state.
+      transcript: vi.fn(async (): Promise<never[]> => []),
       turnState: vi.fn(
         async (): Promise<{ busy: boolean; turn_id: string }> => ({
           busy: false,
@@ -147,6 +235,8 @@ vi.mock("../../../lib/client", () => ({
         async (_agentID: string, relPath: string): Promise<string> =>
           `content of ${relPath}`
       ),
+      // The workspace browser's jailed directory read.
+      listWorkspace: vi.fn(async (): Promise<never[]> => []),
     },
     knowledge: {
       list: vi.fn(async (): Promise<never[]> => []),
@@ -161,6 +251,39 @@ vi.mock("../../../lib/client", () => ({
       // The takeover availability store registers its gateway-presence
       // subscription at import time (add-client-takeover task 4.1).
       onClientPresence: vi.fn((): (() => void) => () => undefined),
+    },
+    // The home sections' seams (refine-right-bar-agent-home): the four
+    // sections fetch on every mount, and the config pane's mount reads the
+    // settings/agents surfaces — quiet defaults here, per-test overrides
+    // where a test drives rows.
+    schedules: {
+      list: vi.fn(async (): Promise<never[]> => []),
+      setEnabled: vi.fn(
+        async (_id: string, enabled: boolean): Promise<boolean> => enabled
+      ),
+    },
+    agents: {
+      // The chat store's init fetch (the delete sweep's fresh roster).
+      list: vi.fn(async (): Promise<never[]> => []),
+      listWorkspaceSkills: vi.fn(async (): Promise<never[]> => []),
+      promoteWorkspaceSkill: vi.fn(async (): Promise<void> => undefined),
+      deleteWorkspaceSkill: vi.fn(async (): Promise<void> => undefined),
+      update: vi.fn(async (a: Agent): Promise<Agent> => a),
+      get: vi.fn(async (): Promise<Agent> => agent),
+      delete: vi.fn(async (): Promise<void> => undefined),
+      regeneratePrompts: vi.fn(async (): Promise<void> => undefined),
+      getPromptDocuments: vi.fn(
+        async (): Promise<PromptDocuments> => promptDocs
+      ),
+    },
+    settings: {
+      providers: vi.fn(async (): Promise<ProviderView[]> => [provider]),
+      skills: vi.fn(async (): Promise<never[]> => []),
+      tools: vi.fn(async (): Promise<never[]> => []),
+      mcpServers: vi.fn(async (): Promise<never[]> => []),
+      hooks: vi.fn(async (): Promise<never[]> => []),
+      agentHooks: vi.fn(async (): Promise<never[]> => []),
+      providerModels: vi.fn(async (): Promise<never[]> => []),
     },
   },
 }));
@@ -876,25 +999,27 @@ describe("RightBar", () => {
   });
 });
 
-describe("RightBar — knowledge panel (add-knowledge-corpus)", () => {
-  it("swaps the identity island for the knowledge panel on the opener", async () => {
+describe("RightBar — knowledge section (refine-right-bar-agent-home design D5)", () => {
+  it("swaps the section listing for the knowledge panel on the opener; identity and siblings stay", async () => {
     const { unmount } = await renderUI(<RightBar />);
 
     await act(async () => {
       fireEvent.click(screen.getByTestId("knowledge-opener"));
     });
 
-    // Still one bar: the panel replaced the identity in place.
+    // Still one bar: the panel replaced the SECTION BODY in place — the
+    // identity header and the sibling sections of the stack stay mounted.
     expect(screen.getAllByTestId("chat-right-bar")).toHaveLength(1);
     expect(screen.getByTestId("knowledge-panel")).toBeTruthy();
-    expect(screen.queryByTestId("sidebar-agent-name")).toBeNull();
+    expect(screen.getByTestId("sidebar-agent-name")).toBeTruthy();
+    expect(screen.getByTestId("home-knowledge")).toBeTruthy();
     expect(mockedClient.knowledge.list).toHaveBeenCalled();
 
     await unmount();
     await clearTabs();
   });
 
-  it("returns to the identity view with Back", async () => {
+  it("returns to the section listing with Back", async () => {
     const { unmount } = await renderUI(<RightBar />);
 
     await act(async () => {
@@ -921,14 +1046,12 @@ describe("RightBar — knowledge panel (add-knowledge-corpus)", () => {
 
     const { unmount } = await renderUI(<RightBar />);
 
-    await act(async () => {
-      fireEvent.click(screen.getByTestId("knowledge-opener"));
-    });
-
-    await waitFor(() => screen.getByTestId("knowledge-doc-d1"));
+    // The scoped listing renders the document row directly (no opener hop —
+    // the browse affordance reaches the full corpus, design D5).
+    await waitFor(() => screen.getByTestId("home-knowledge-doc-d1"));
 
     await act(async () => {
-      fireEvent.click(screen.getByTestId("knowledge-doc-d1"));
+      fireEvent.click(screen.getByTestId("home-knowledge-doc-d1"));
     });
 
     // The browsing state yields to the tabs view; the store holds the
@@ -950,7 +1073,13 @@ describe("RightBar — knowledge panel (add-knowledge-corpus)", () => {
     await clearTabs();
   });
 
-  it("an externally opened tab leaves the browsing state, and closing returns the identity view", async () => {
+  it("an externally opened tab leaves the browsing state, and closing returns the section listing", async () => {
+    // The previous test's scoped-row override leaks into this one; the
+    // empty listing here is the deterministic state this test asserts on.
+    mockedClient.knowledge.list.mockImplementation(
+      async (): Promise<KnowledgeDocument[]> => []
+    );
+
     const { unmount } = await renderUI(<RightBar />);
 
     await act(async () => {
@@ -966,14 +1095,16 @@ describe("RightBar — knowledge panel (add-knowledge-corpus)", () => {
     expect(screen.getByTestId("panel-tabs")).toBeTruthy();
     expect(screen.queryByTestId("knowledge-panel")).toBeNull();
 
-    // Closing the last tab returns the IDENTITY view — the opener, never
-    // the browsing state (it does not persist across that boundary).
+    // Closing the last tab returns the HOME — the identity header and the
+    // section's listing, never the browsing state (it does not persist
+    // across that boundary; the rule lives inside the section now).
     await act(async () => {
       fireEvent.click(closeButton(0));
     });
 
     expect(screen.getByTestId("sidebar-agent-name")).toBeTruthy();
     expect(screen.queryByTestId("knowledge-panel")).toBeNull();
+    expect(screen.getByTestId("home-knowledge-empty")).toBeTruthy();
 
     await unmount();
     await clearTabs();
@@ -1172,14 +1303,16 @@ describe("RightBar — pinned identity tab (add-pinned-identity-tab)", () => {
     expect(usePanelStore.getState().tabs).toHaveLength(2);
     expect(usePanelStore.getState().tabs[1]?.kind).toBe("knowledge-doc");
 
-    // Returning via the pinned tab shows the identity content, never the
-    // browser (the browsing state does not survive leaving the surface).
+    // Returning via the pinned tab shows the identity content and the
+    // section's listing, never the browser (the browsing state does not
+    // survive leaving the surface).
     await act(async () => {
       fireEvent.click(screen.getByTestId("panel-identity-tab"));
     });
 
     expect(screen.getByTestId("sidebar-agent-name")).toBeTruthy();
     expect(screen.queryByTestId("knowledge-panel")).toBeNull();
+    expect(screen.getByTestId("home-knowledge-doc-d1")).toBeTruthy();
 
     await unmount();
     await clearTabs();
@@ -1268,5 +1401,363 @@ describe("RightBar — collapsed-bar restore (add-panel-host 3.1)", () => {
 
     await unmount();
     await clearTabs();
+  });
+});
+
+describe("RightBar — agent home (refine-right-bar-agent-home tasks 1.1/1.3/6.1–6.4)", () => {
+  /** Seeds the four home sections' reads for one test (rows or empty): the
+   * per-test mockResolvedValue overrides persist across tests in this file,
+   * so every home test states its full expectation set instead of relying
+   * on the factory defaults or the previous test's leftovers. */
+  function seedHome(
+    data: Partial<{
+      schedules: ScheduleView[];
+      skills: WorkspaceSkill[];
+      docs: KnowledgeDocument[];
+      entries: WorkspaceEntry[];
+    }> = {}
+  ): void {
+    mockedClient.schedules.list.mockResolvedValue(data.schedules ?? []);
+    mockedClient.agents.listWorkspaceSkills.mockResolvedValue(
+      data.skills ?? []
+    );
+    mockedClient.knowledge.list.mockResolvedValue(data.docs ?? []);
+    mockedClient.chat.listWorkspace.mockResolvedValue(data.entries ?? []);
+  }
+
+  it("renders the identity header and the four home sections with their rows", async () => {
+    seedHome({
+      schedules: [scheduleRow],
+      skills: [workspaceSkill],
+      docs: [knowledgeDoc],
+      entries: [workspaceEntry],
+    });
+
+    await renderUI(<RightBar />);
+
+    // The identity header (one scrollable stack, design D1): name and the
+    // effective-model line — the agent's configured model here, the
+    // session's override carrier is asserted by the override test above.
+    expect(screen.getByTestId("sidebar-agent-name").textContent).toBe("Scout");
+    expect(screen.getByTestId("sidebar-model").textContent).toBe(
+      "Prov Co/gpt-test"
+    );
+
+    // The four sections, each with its own row grammar (each fetch lands on
+    // its own seam, so each row gets its own waitFor).
+    await waitFor(() =>
+      expect(screen.getByTestId("home-schedule-s1")).toBeTruthy()
+    );
+    expect(screen.getByTestId("home-schedule-s1").textContent).toContain(
+      "Morning brief"
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("buddy-library-skill-fix")).toBeTruthy()
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("home-knowledge-doc-d1")).toBeTruthy()
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("buddy-computer-entry-notes")).toBeTruthy()
+    );
+
+    // The Configure door closes the stack.
+    expect(screen.getByTestId("agent-home-configure")).toBeTruthy();
+    // Zero tabs: no strip.
+    expect(screen.queryByTestId("panel-tabs")).toBeNull();
+  });
+
+  it("collapses contentless sections to their quiet lines", async () => {
+    seedHome();
+
+    await renderUI(<RightBar />);
+
+    await waitFor(() =>
+      expect(screen.getByTestId("home-schedules-empty")).toBeTruthy()
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("buddy-library-empty")).toBeTruthy()
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("home-knowledge-empty")).toBeTruthy()
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("buddy-computer-empty")).toBeTruthy()
+    );
+    // The peek's own quiet state (no session observations).
+    await waitFor(() =>
+      expect(screen.getByTestId("buddy-computer-peek-empty")).toBeTruthy()
+    );
+  });
+
+  it("a section's fetch failure isolates — the error line renders beside intact siblings", async () => {
+    seedHome({ skills: [workspaceSkill], docs: [knowledgeDoc] });
+    // The next (mount-time) schedules read fails; the Once covers exactly
+    // this render's fetch and falls back to the seeded read afterwards.
+    mockedClient.schedules.list.mockRejectedValueOnce(new Error("boom"));
+
+    await renderUI(<RightBar />);
+
+    await waitFor(() =>
+      expect(screen.getByTestId("home-schedules-error").textContent).toBe(
+        "boom"
+      )
+    );
+    // The failed section's siblings keep their rows (design D4 isolation).
+    expect(screen.getByTestId("buddy-library-skill-fix")).toBeTruthy();
+    expect(screen.getByTestId("home-knowledge-doc-d1")).toBeTruthy();
+    expect(screen.getByTestId("buddy-computer-browser")).toBeTruthy();
+    // The identity header never blanks either.
+    expect(screen.getByTestId("sidebar-agent-name")).toBeTruthy();
+  });
+
+  it("toggles a schedule from the section and re-renders from the fresh read", async () => {
+    seedHome({ schedules: [scheduleRow] });
+
+    await renderUI(<RightBar />);
+    await waitFor(() =>
+      expect(screen.getByTestId("home-schedule-s1")).toBeTruthy()
+    );
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("home-schedule-toggle-s1"));
+    });
+
+    expect(mockedClient.schedules.setEnabled).toHaveBeenCalledWith("s1", false);
+    // The toggle rides the same list seam: initial read + the fresh read
+    // after the set settles (never optimistic).
+    await waitFor(() =>
+      expect(mockedClient.schedules.list.mock.calls).toHaveLength(2)
+    );
+  });
+
+  it("promotes a workspace skill from the section", async () => {
+    seedHome({ skills: [workspaceSkill] });
+
+    await renderUI(<RightBar />);
+    await waitFor(() =>
+      expect(screen.getByTestId("buddy-library-skill-fix")).toBeTruthy()
+    );
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("buddy-library-promote-fix"));
+    });
+
+    expect(mockedClient.agents.promoteWorkspaceSkill).toHaveBeenCalledWith(
+      "a1",
+      "fix"
+    );
+    // The refreshed list is the announcement — one promote, one refetch.
+    await waitFor(() =>
+      expect(mockedClient.agents.listWorkspaceSkills.mock.calls).toHaveLength(2)
+    );
+  });
+
+  it("browses into a workspace directory from the Files/Computer section", async () => {
+    seedHome({ entries: [workspaceEntry] });
+
+    await renderUI(<RightBar />);
+    await waitFor(() =>
+      expect(screen.getByTestId("buddy-computer-entry-notes")).toBeTruthy()
+    );
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("buddy-computer-entry-notes"));
+    });
+
+    // The in-place navigation re-reads the jailed listing for the child path.
+    await waitFor(() =>
+      expect(mockedClient.chat.listWorkspace).toHaveBeenCalledWith(
+        "a1",
+        "notes"
+      )
+    );
+    expect(screen.getByTestId("buddy-computer-path").textContent).toBe("notes");
+  });
+
+  it("shows the description line when set and drops it when empty", async () => {
+    seedHome();
+
+    await act(async () => {
+      useChatStore.setState({
+        agents: [{ ...agent, Description: "Scouts the workspace." }],
+      });
+    });
+
+    const { unmount } = await renderUI(<RightBar />);
+
+    expect(screen.getByTestId("sidebar-agent-description").textContent).toBe(
+      "Scouts the workspace."
+    );
+
+    await unmount();
+
+    // The field is optional: an empty description renders no line at all.
+    await act(async () => {
+      useChatStore.setState({ agents: [agent] });
+    });
+
+    const second = await renderUI(<RightBar />);
+
+    expect(screen.queryByTestId("sidebar-agent-description")).toBeNull();
+
+    await second.unmount();
+  });
+
+  it("the Configure door opens the pane in place and Done restores the home", async () => {
+    seedHome();
+
+    const { unmount } = await renderUI(<RightBar />);
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("agent-home-configure"));
+    });
+
+    // The pane renders INSIDE the bar (no modal) — the home stack is gone,
+    // Save/Delete semantics ride their unchanged testids, and the Done
+    // affordance exists because this host passes onClose (design D4).
+    expect(screen.getByTestId("agent-config-pane")).toBeTruthy();
+    expect(screen.queryByTestId("delete-agent-modal")).toBeNull();
+    expect(screen.getByTestId("btn-save-agent")).toBeTruthy();
+    expect(screen.getByTestId("btn-config-delete-agent")).toBeTruthy();
+    expect(screen.getByTestId("btn-config-done")).toBeTruthy();
+    expect(screen.queryByTestId("home-schedules")).toBeNull();
+    expect(screen.queryByTestId("sidebar-agent-name")).toBeNull();
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("btn-config-done"));
+    });
+
+    // Done restores the home stack (no save roundtrip).
+    expect(screen.queryByTestId("agent-config-pane")).toBeNull();
+    expect(screen.getByTestId("sidebar-agent-name").textContent).toBe("Scout");
+    expect(screen.getByTestId("home-schedules-empty")).toBeTruthy();
+
+    await unmount();
+  });
+
+  it("saving in the pane reflects in the header's model line and restores the home", async () => {
+    seedHome();
+    mockedClient.agents.update.mockImplementation(
+      async (saved: Agent): Promise<Agent> => ({
+        ...saved,
+        Model: "big-model",
+        Effort: "high",
+      })
+    );
+
+    const { unmount } = await renderUI(<RightBar />);
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("agent-home-configure"));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("btn-save-agent"));
+    });
+
+    // The save bubbles through the chat store's updateAgent (task 6.4), so
+    // the home header re-derives from the saved row — and the pane's
+    // post-save onClose lands the user back on the home.
+    await waitFor(() =>
+      expect(screen.getByTestId("sidebar-model").textContent).toBe(
+        "Prov Co/big-model · high"
+      )
+    );
+    expect(screen.queryByTestId("agent-config-pane")).toBeNull();
+    expect(useChatStore.getState().agents[0]?.Model).toBe("big-model");
+
+    await unmount();
+  });
+
+  it("a confirmed delete re-runs the init sweep and lands on the quiet empty home", async () => {
+    seedHome();
+    // The sweep's fresh all-agents list: the deleted agent is gone.
+    mockedClient.agents.list.mockResolvedValue([]);
+
+    const { unmount } = await renderUI(<RightBar />);
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("agent-home-configure"));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("btn-config-delete-agent"));
+    });
+
+    // The confirmation modal is unchanged (type-the-name, then confirm).
+    expect(screen.getByTestId("delete-agent-modal")).toBeTruthy();
+    await act(async () => {
+      fireEvent.change(screen.getByTestId("delete-agent-name-input"), {
+        target: { value: "Scout" },
+      });
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("btn-confirm-delete"));
+    });
+
+    expect(mockedClient.agents.delete).toHaveBeenCalledWith("a1");
+    // onDeleted re-runs the chat store's init — the fresh list is the one
+    // seam a deletion reaches (design D4), and its generalized workspace-
+    // file sweep closes the dead agent's tabs.
+    await waitFor(() =>
+      expect(mockedClient.agents.list.mock.calls.length).toBeGreaterThan(0)
+    );
+    // The fresh list dropped the row: the home renders null (no island, no
+    // pane) until the user picks another roster row.
+    expect(screen.queryByTestId("agent-config-pane")).toBeNull();
+    expect(screen.queryByTestId("chat-right-bar")).toBeNull();
+    expect(useChatStore.getState().agents).toHaveLength(0);
+
+    await unmount();
+    await clearTabs();
+  });
+
+  it("the failed prompts status renders a Retry that reconciles through the store seam", async () => {
+    seedHome();
+    await act(async () => {
+      useChatStore.setState({
+        agents: [
+          { ...agent, PromptsStatus: "failed", PromptsError: "no provider" },
+        ],
+      });
+    });
+    // The reconcile read returns the settled row (the backend's truth).
+    mockedClient.agents.get.mockResolvedValue({
+      ...agent,
+      PromptsStatus: "ready",
+      PromptsError: "",
+    });
+
+    const { unmount } = await renderUI(<RightBar />);
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("agent-home-configure"));
+    });
+
+    const failedRow = screen.getByTestId("config-prompts-failed");
+
+    expect(failedRow.textContent).toContain("no provider");
+    expect(screen.getByTestId("config-prompts-retry")).toBeTruthy();
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("config-prompts-retry"));
+    });
+
+    // The ported retry (task 6.2): the empty-instruction regenerate, then
+    // the fresh row through onSaved — the header dot and this row re-derive
+    // together.
+    await waitFor(() =>
+      expect(mockedClient.agents.regeneratePrompts).toHaveBeenCalledWith(
+        "a1",
+        ""
+      )
+    );
+    await waitFor(() =>
+      expect(useChatStore.getState().agents[0]?.PromptsStatus).toBe("ready")
+    );
+    await waitFor(() =>
+      expect(screen.queryByTestId("config-prompts-failed")).toBeNull()
+    );
+
+    await unmount();
   });
 });

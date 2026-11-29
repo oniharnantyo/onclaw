@@ -7,6 +7,7 @@ export type {
     AgentGroupMember,
     AgentGroupMessage,
     AgentGroupTask,
+    AgentGroupThread,
     ChannelPairing,
     GatewaySettings,
     Hook,

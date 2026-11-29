@@ -135,6 +135,7 @@ func TestService_TranscriptPage(t *testing.T) {
 	for i := 0; i < 5; i++ {
 		require.NoError(t, h.st.Groups().AppendMessage(h.ctx, &store.AgentGroupMessage{
 			GroupID:    g.ID,
+			ThreadID:   h.liveThreadID(g.ID),
 			Kind:       store.GroupMessageKindMessage,
 			AuthorKind: store.GroupAuthorKindUser,
 			Payload:    mustPayload(t, "row"),

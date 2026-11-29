@@ -3,11 +3,9 @@
  * 5.1–5.3, design D7): one row per agent INSIDE the content island — the
  * island's own hairline border (border-e) separates it from the
  * conversation; the shell mounts it as the conversation column's left
- * neighbor. With one live thread per agent there are no session entries to
- * organize: the accordion groups, per-agent session lists, load-more
- * expander, and per-entry delete are retired — archived threads have no
- * chat-column path. Each roster row is the two-line preview grammar
- * (chat-session-previews design D1): the agent's avatar and name, and —
+ * neighbor. Each roster row is the two-line preview grammar
+ * (chat-session-previews design D1): the agent's avatar (28px,
+ * refine-roster-space-search design D2) and name, and —
  * when the agent's live thread row (joined from the store's all-session
  * listing) carries a derived last-message Preview — that snippet as the
  * muted truncated second line. Presence rides the same line slot and
@@ -21,26 +19,83 @@
  * one whose last message carries no text — render the name alone.
  * Activating a row moves the whole
  * conversation context to that agent's live thread through `selectAgent`
- * (the row keeps the accent tint while active); there is no session
- * switching and nothing expands. Every row carries a new-chat control (the
- * archive flow, design D4/D5) that works whether or not the agent is active:
- * it calls store.newChat(agentID), which archives the agent's live thread
- * and lands on its session-less empty state — the store surfaces a refusal
- * (turn in flight, or parked on a pending approval) or a skipped tidy-flush
- * note through its error slot, and the control announces it as a danger
- * toast while the view state stays untouched. Every row also carries a
- * details affordance (add-buddy-panel, task 1.1): a row-button sibling that
- * opens the agent's buddy tab in the right panel through the panel store's
- * `open`, scoped to that row's agent — re-activating raises the open tab,
- * another agent's stacks its own (the store's per-subject grammar). The
- * column search now filters
- * the ROSTER ROWS by agent name as the user types; clearing restores the
+ * (the row keeps the accent tint while active).
+ * The per-agent session branch is back (refine-roster-session-history,
+ * tasks 4.1–4.4, design D1/D2/D3/D7), rendered — with the group rows' —
+ * through the SHARED RosterBranch component (add-group-threads task 4.1,
+ * design D7): one implementation of the disclosure grammar so the two row
+ * kinds cannot drift. The rail owns the expansion state: a trailing
+ * disclosure chevron rides the row's corner BESIDE the trailing dot (dot
+ * inboard, chevron outboard — D1), rotating right-collapsed ↔
+ * down-expanded on the same motion tokens as the reveal it fronts,
+ * `aria-expanded` reporting the state. Exactly one branch is expanded at
+ * a time ACROSS THE WHOLE RAIL (D2, and add-group-threads task 4.1 — an
+ * agent branch and a group branch are mutually exclusive): rail-local
+ * useState, toggled in place by the chevron WITHOUT any conversation
+ * write, and overwritten by an effect anchored on `activeAgentID` and
+ * `activeGroupID` — every conversation-context move expands the moved-to
+ * row's branch and collapses the others (opening a group conversation
+ * expands that group's branch, like the agent anchor); the search needle
+ * never touches it (D2 — expansion survives a search round-trip). The
+ * reveal is the old rail's `grid-template-rows` 0fr↔1fr height
+ * transition on the shared tokens, static under reduced motion; rows
+ * stay mounted through both states so the close keeps its animation,
+ * inert while collapsed.
+ * The expanded branch lists the row's children from the store's slices
+ * (D3 — no new selectors): the agent's sessions from the `sessions`
+ * slice with no listing call, the group's threads from the `groupThreads`
+ * record with ONE expand-time `listGroupThreads` fetch (keep-going).
+ * Either way the live thread is pinned FIRST with an accent dot (the
+ * running pulse rides the row's own busy machinery — the agent's store
+ * phase, the group's busy set) and a `now` last-activity marker, then
+ * the archived rows most-recent-first in the store's own order — each a
+ * compact indented row, truncated title plus a right-aligned relative
+ * time (the shared relativeTime helper; the agents read LastActivityAt,
+ * the chapters their CreatedAt). The initial window is the four most
+ * recent archived rows and a load-more control appends batches of eight
+ * until exhausted, then retires; the window counter is component-local
+ * (namespaced per row kind). Each archived child carries a hover delete
+ * affordance (D7 — the old rail's cross-fade trading places with the
+ * relative time) guarded by the app's ConfirmDialog; the backend's
+ * refusal surfaces as a danger toast. Clicking the live child returns
+ * the conversation to the live thread and clicking an archived child
+ * opens it read-only — `selectAgent(agentID, sessionID)` for the agents
+ * (explicit, since the listing includes archived rows and the plain
+ * agent call resolves the newest row), `openGroupThread` for the group
+ * chapters; the group's live child and its row body land the live
+ * thread through `openGroup`.
+ * The rows carry NO new-chat control any
+ * more (refine-roster-space-search design D5): the composer's `/new`
+ * command is the fresh-thread path (store.newChat still backs it, its
+ * guards living in the conversations slice), and the details affordance
+ * retired with the buddy tab kind (refine-right-bar-agent-home design
+ * D6: per-agent detail reading moved into the agent home the bar
+ * renders), leaving each row exactly two buttons — its activation and
+ * the disclosure chevron (the spec's "exactly one inline control": the
+ * chevron). The
+ * SESSIONS header carries the section's one create control (refine-roster-
+ * space-search design D4): a "+" opening a New agent / New group choice —
+ * the agents menu's create wizard (a created agent's chat lands through
+ * the nav store's openChat, whose target re-runs the chat init and pulls
+ * the new row into the roster) and the group pane's create mode; the
+ * Groups header renders bare. The column search is a UNIFIED filter
+ * (refine-roster-space-search design D3): the same needle narrows the
+ * ROSTER ROWS by agent name AND the GROUP ROWS by title-or-name — the
+ * Groups header stays up while searching even when nothing matches (the
+ * section collapses to its header), and the no-match line reads "No
+ * matching agents or groups". Clearing restores the
  * full roster with the active agent's row highlighted — a pure client-side
  * filter that never moves the active thread or reloads history. Group rows
- * keep their EXISTING grammar untouched (add-agent-groups design D9) under
- * their own header, beside the agent rows: the same quiet SideRow with the
- * group's title-or-name and a member's-turn-in-flight busy dot, opening
- * through openGroup. Hidden below md — the mobile chat header takes over
+ * keep their add-agent-groups design D9 body — the quiet single-line
+ * SideRow with the group's title-or-name and a member's-turn-in-flight
+ * busy dot, opening through openGroup — now under their own disclosure
+ * chevron (add-group-threads task 4.1: the busy dot rides the trailing
+ * corner beside it, dot inboard, chevron outboard, matching the agent
+ * rows) and the SAME branch grammar the agent rows render, one shared
+ * implementation: expanding lists the live chapter pinned first and the
+ * archived chapters most-recent-first with their chapter times and the
+ * hover delete; the group row stays single-line — the agents' preview
+ * grammar does not apply to it. Hidden below md — the mobile chat header takes over
  * session switching. At lg+ the column clears the native invisible-titlebar
  * band (the window's first 25px drag; pt-2 plus the label's own mt-4 puts
  * the first row at the same height as the chat header's). When the nav rail
@@ -48,15 +103,16 @@
  * `buddies.railHidden`), this column also hosts the rail's expand control
  * in a row above the label — the rail's own 80px shell is reserved for the
  * traffic lights. The column is drag-resizable by its right edge (the same
- * pattern as the right preview panel): the width persists under
- * `buddies.sessionRailWidth` and clamps to sane bounds, so a stray drag can
+ * pattern as the right preview panel): the width defaults to 280px
+ * (refine-roster-space-search design D1), persists under
+ * `buddies.sessionRailWidth`, and clamps to sane bounds, so a stray drag can
  * never squeeze the column away or swallow the conversation. Structural
  * motion follows the shared grammar: the column's inline width animates on
  * `--motion-base` + `--ease-standard` with the transition dropped while a
  * drag is live so it tracks the pointer 1:1, and the running dot pulses on
  * the od-live primitive — static under prefers-reduced-motion.
  */
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type {
   ChangeEvent,
   CSSProperties,
@@ -64,22 +120,35 @@ import type {
   PointerEvent as ReactPointerEvent,
   ReactElement,
 } from "react";
-import { Info, PanelLeftOpen, Plus, Search, Users } from "lucide-react";
+import {
+  PanelLeftOpen,
+  Plus,
+  Search,
+  Users,
+} from "lucide-react";
 
 import type {
   Agent,
   AgentGroup,
+  AgentGroupThread,
   Session,
 } from "../../../../bindings/github.com/oniharnantyo/buddies/internal/store/models";
 import { useNavStore } from "../../../stores/nav";
 
-import { AgentAvatar, IconButton } from "../../../components";
+import { AgentAvatar, ConfirmDialog, IconButton } from "../../../components";
 import { GroupSettingsPane } from "../../groups/GroupSettingsPane";
+import { CreateAgentModal } from "../../agents/components/CreateAgentModal";
 import { cn } from "../../../lib/cn";
+import { toast } from "../../../lib/toasts";
 import { SectionLabel } from "../../../components/ui/SectionLabel";
 import { SideRow } from "../../../components/ui/SideRow";
 import { StatusDot } from "../../../components/ui/StatusDot";
-import { toast } from "../../../lib/toasts";
+import {
+  INITIAL_WINDOW,
+  LOAD_MORE_BATCH,
+  RosterBranch,
+  type RosterBranchChild,
+} from "./RosterBranch";
 import { useLocalNumberPreference } from "../../../lib/useLocalPreference";
 import {
   turnPhaseOf,
@@ -88,12 +157,15 @@ import {
   type TurnPhase,
 } from "../store";
 import type { ChatStore } from "../types";
-import { usePanelStore, type PanelStoreState } from "../../panel/store";
-import { buddyTab } from "./buddy/BuddyPanel";
 
 const RAIL_WIDTH_KEY = "buddies.sessionRailWidth";
 
-const DEFAULT_RAIL_WIDTH = 224;
+/**
+ * The default column width (refine-roster-space-search design D1): 280px
+ * gives the two-line preview rows their reading room. A persisted width
+ * under the preference key keeps winning over this default.
+ */
+const DEFAULT_RAIL_WIDTH = 280;
 
 const MIN_RAIL_WIDTH = 176;
 
@@ -116,6 +188,27 @@ const LIVE_THREAD_ZERO_TIME = "0001-01-01T00:00:00Z";
  * rail-local state.
  */
 type RosterPresence = "idle" | "working" | "waiting";
+
+/**
+ * The rail's ONE expanded branch (design D2, extended by add-group-threads
+ * task 4.1): either an agent's session branch or a group's thread branch —
+ * never both, so expanding a group collapses an agent branch and vice
+ * versa across the whole rail.
+ */
+type ExpandedBranch =
+  | { kind: "agent"; id: string }
+  | { kind: "group"; id: string }
+  | null;
+
+/**
+ * The archived child whose delete confirmation is open (one at a time,
+ * design D7) — either row kind's (add-group-threads task 4.1): the agent
+ * session delete and the group chapter delete share the dialog grammar,
+ * each with its own store action and refusal surfacing.
+ */
+type Deleting =
+  | { kind: "agent"; session: Session }
+  | { kind: "group"; groupID: string; thread: AgentGroupThread };
 
 /**
  * Reads the OS reduce-motion setting. Environments without the API (jsdom,
@@ -141,6 +234,14 @@ export function SessionRail(): ReactElement {
   // identity changes only, so a streaming delta never re-renders the
   // roster.
   const sessions = useChatStore((s: ChatStore) => s.sessions);
+
+  // The per-session running join (refine-roster-session-history section 7,
+  // the 2026-11-21 multi-live revision): an agent may hold several live
+  // children, each with its own pulse — the app-wide running set keyed by
+  // session id is the per-child pulse source the shared branch consumes.
+  const runningSessions = useChatStore(
+    (s: ExtendedChatStore) => s.runningSessions
+  );
 
   // The roster's phases in ONE subscription (refine-main-chat-surface design
   // D1): every row's word comes from the store's single turn-phase selector —
@@ -188,22 +289,164 @@ export function SessionRail(): ReactElement {
     (s: ReturnType<typeof useNavStore.getState>) => s.toggleRail
   );
 
+  // The New agent landing (refine-roster-space-search design D4): the nav
+  // store's openChat targets the created agent's chat — the chat view's
+  // init re-run consumes the target, refetches the all-agents list (the
+  // created row lands in this roster), and selects the agent.
+  const openChat = useNavStore(
+    (s: ReturnType<typeof useNavStore.getState>) => s.openChat
+  );
+
   const chatGroups = useChatStore((s: ExtendedChatStore) => s.groups);
   const activeGroupID = useChatStore((s: ExtendedChatStore) => s.activeGroupID);
   const busyGroups = useChatStore((s: ExtendedChatStore) => s.busyGroups);
   const openGroup = useChatStore((s: ExtendedChatStore) => s.openGroup);
+  // The group branch's children (add-group-threads tasks 3.1/4.1): the
+  // per-group listings keyed by group id — live chapter at the front, the
+  // archived ones most-recent-first — fetched by the expand-time call
+  // below and by the store's group-open path. The browsed chapter's id
+  // marks the read-only view (the archived child's viewed tint).
+  const groupThreads = useChatStore((s: ExtendedChatStore) => s.groupThreads);
+  const viewedGroupThreadID = useChatStore(
+    (s: ExtendedChatStore) => s.viewedGroupThreadID
+  );
+  const listGroupThreads = useChatStore(
+    (s: ExtendedChatStore) => s.listGroupThreads
+  );
+  const openGroupThread = useChatStore(
+    (s: ExtendedChatStore) => s.openGroupThread
+  );
+  const deleteGroupThread = useChatStore(
+    (s: ExtendedChatStore) => s.deleteGroupThread
+  );
 
   const selectAgent = useChatStore((s: ChatStore) => s.selectAgent);
-  const newChat = useChatStore((s: ChatStore) => s.newChat);
-  // The details affordance's open action (add-buddy-panel, task 1.1): the
-  // panel kit's store — the rail only opens tabs, the host owns the shell.
-  const openTab = usePanelStore((s: PanelStoreState) => s.open);
+  // The viewed session (the archived child's open-transcript tint rides it
+  // too — SideRow's active state is view state, not live-only state).
+  const activeSessionID = useChatStore((s: ChatStore) => s.activeSessionID);
+  // The archived child's delete (design D7): the same store action the old
+  // rail drove; refusals surface through the store's error slot and the
+  // rail toasts them.
+  const deleteSession = useChatStore(
+    (s: ExtendedChatStore) => s.deleteSession
+  );
   const [query, setQuery] = useState("");
-  // The create-group dialog's open flag (spec "Create a group with
-  // members"): the Groups header's "+" hosts the pane's create mode; the
-  // dialog closes on success (the store opens the created conversation) and
-  // cancel/dismiss leaves nothing behind.
+  // The branch expansion (design D2, extended by add-group-threads task
+  // 4.1): rail-local view state — exactly one branch expanded at a time
+  // ACROSS the whole rail (an agent branch and a group branch are mutually
+  // exclusive), seeded with the active conversation's row (the old rail's
+  // anchor). A chevron click toggles it in place WITHOUT conversation
+  // writes; the effect below re-anchors it on every context move.
+  const [expandedBranch, setExpandedBranch] = useState<ExpandedBranch>(
+    activeAgentID !== null
+      ? { kind: "agent", id: activeAgentID }
+      : activeGroupID !== null
+        ? { kind: "group", id: activeGroupID }
+        : null
+  );
+  // The agent chevron's in-place toggle (design D2): no store writes — the
+  // children are the store's own `sessions` slice, so expansion needs no
+  // fetch (refine-roster-session-history design D3).
+  const toggleAgentBranch = (agentID: string): void => {
+    setExpandedBranch(
+      (prev: ExpandedBranch): ExpandedBranch =>
+        prev?.kind === "agent" && prev.id === agentID
+          ? null
+          : { kind: "agent", id: agentID }
+    );
+  };
+  // The group chevron's in-place toggle (add-group-threads task 4.1): the
+  // expand carries exactly ONE store write — the expand-time listing fetch
+  // (keep-going; the store keeps the last known listing on failure). The
+  // conversation itself never moves.
+  const toggleGroupBranch = (groupID: string): void => {
+    const isOpen =
+      expandedBranch?.kind === "group" && expandedBranch.id === groupID;
+
+    setExpandedBranch(isOpen ? null : { kind: "group", id: groupID });
+
+    if (!isOpen) void listGroupThreads(groupID);
+  };
+  // The archived windows (design D3): component-local counters keyed by
+  // ROW KIND and id — absent means the initial window, a bump appends the
+  // shared batch. Survives expand/collapse and search round-trips;
+  // nothing resets it (search never touches expansion). The kind prefix
+  // keeps an agent id and a group id from ever colliding on the counter.
+  const [visibleCounts, setVisibleCounts] = useState<Record<string, number>>(
+    {}
+  );
+
+  const bumpWindow = (key: string): void => {
+    setVisibleCounts(
+      (prev: Record<string, number>): Record<string, number> => ({
+        ...prev,
+        [key]: (prev[key] ?? INITIAL_WINDOW) + LOAD_MORE_BATCH,
+      })
+    );
+  };
+  // The archived child whose delete confirmation is open (one at a time,
+  // design D7) — either row kind's.
+  const [deleting, setDeleting] = useState<Deleting | null>(null);
+
+  // The anchor effect (design D2, the old rail's — extended by add-group-
+  // threads to the group rows): a conversation-context move (an
+  // activeAgentID or activeGroupID change — a row click, a nav target, the
+  // boot restore, a group open) expands the moved-to row's branch and
+  // collapses the other kind with the rest. Deliberately keyed on the two
+  // context ids ONLY: the search needle never toggles expansion (design D2
+  // — expansion survives a search round-trip). The store edit arrives from
+  // outside the component, so an effect is the only seam (no local event
+  // owns it).
+  useEffect((): void => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setExpandedBranch(
+      activeAgentID !== null
+        ? { kind: "agent", id: activeAgentID }
+        : activeGroupID !== null
+          ? { kind: "group", id: activeGroupID }
+          : null
+    );
+  }, [activeAgentID, activeGroupID]);
+  // The header create control's state (refine-roster-space-search design
+  // D4): the choice popover's open flag, the agents menu's create wizard
+  // mount, and the create-group dialog's open flag (spec "Create a group
+  // with members"). Each closes on success (the store lands the created
+  // conversation) and cancel/dismiss leaves nothing behind.
+  const [createMenuOpen, setCreateMenuOpen] = useState(false);
+  const [creatingAgent, setCreatingAgent] = useState(false);
   const [creatingGroup, setCreatingGroup] = useState(false);
+  // The create popover's anchor: the trigger and the choice card live
+  // inside it, so the outside-press listener can tell its own press from a
+  // dismissal press.
+  const createMenuRef = useRef<HTMLDivElement | null>(null);
+
+  // The choice popover's dismissal (refine-roster-space-search design D4):
+  // a press outside the anchor or Escape closes it; a choice closes it
+  // inline. The document listeners ride the open flag, so the closed rail
+  // installs none.
+  useEffect((): (() => void) => {
+    if (!createMenuOpen) return (): void => undefined;
+
+    const onPointerDown = (e: PointerEvent): void => {
+      // SAFETY: the listener rides document, so a dispatched target is
+      // always a DOM Node; containment needs the typed form.
+      if (createMenuRef.current?.contains(e.target as Node)) return;
+
+      setCreateMenuOpen(false);
+    };
+
+    const onKeyDown = (e: KeyboardEvent): void => {
+      if (e.key === "Escape") setCreateMenuOpen(false);
+    };
+
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+
+    return (): void => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [createMenuOpen]);
 
   // Read once at mount: the OS setting does not change mid-session, and a
   // static dot must not start pulsing late.
@@ -299,6 +542,53 @@ export function SessionRail(): ReactElement {
     return "idle";
   };
 
+  // The delete confirmation's confirm path (task 4.3, design D7 — the old
+  // rail's grammar, extended to the group chapters by add-group-threads):
+  // the dialog closes first, then the store's delete runs. Success simply
+  // removes the row (the store slice re-renders the rail); a refusal (the
+  // backend rejects the delete — the group's LIVE thread refuses this way)
+  // leaves the row in place — detect it by the row's survival in the
+  // store and announce the store's error slot as a danger toast.
+  const confirmDelete = (): void => {
+    const pending = deleting;
+
+    if (!pending) return;
+
+    setDeleting(null);
+
+    if (pending.kind === "agent") {
+      void deleteSession(pending.session.ID).then((): void => {
+        const gone = !useChatStore
+          .getState()
+          .sessions.some((s: Session): boolean => s.ID === pending.session.ID);
+
+        if (!gone) {
+          toast(
+            useChatStore.getState().error ?? "Failed to delete session",
+            "danger"
+          );
+        }
+      });
+
+      return;
+    }
+
+    void deleteGroupThread(pending.groupID, pending.thread.ID).then(
+      (): void => {
+        const gone = !(
+          useChatStore.getState().groupThreads[pending.groupID] ?? []
+        ).some((t: AgentGroupThread): boolean => t.ID === pending.thread.ID);
+
+        if (!gone) {
+          toast(
+            useChatStore.getState().error ?? "Failed to delete thread",
+            "danger"
+          );
+        }
+      }
+    );
+  };
+
   // Client-side filter only: narrowing the roster must never move the
   // active thread or touch the store (spec: Roster search). Substring match
   // on the agent's name — the same looseness the old session filter had.
@@ -308,27 +598,16 @@ export function SessionRail(): ReactElement {
       )
     : agents;
 
-  // The new-chat control (the archive flow, design D4/D5): works from any
-  // row, active or not. The store lands the archive (or refuses it, touching
-  // nothing) and surfaces the outcome through its error slot — a refusal's
-  // reason or a skipped tidy-flush note — which the control announces; a
-  // clean archive needs no toast, the empty composer IS the fresh start.
-  const requestNewChat = (agentID: string): void => {
-    void newChat(agentID).then((): void => {
-      const err = useChatStore.getState().error;
-
-      if (err) toast(err, "danger");
-    });
-  };
-
-  // The details affordance (add-buddy-panel, task 1.1): opens the row
-  // agent's buddy tab in the right panel, scoped to that agent — the
-  // identity pins the agent id, so re-activating raises the open tab and
-  // another agent's stacks its own. The store stamps the session scope at
-  // open, so a context move sweeps it like every chat kind.
-  const openBuddyTab = (agent: Agent): void => {
-    openTab(buddyTab(agent.ID, agent.Name || agent.ID));
-  };
+  // The unified needle's other half (refine-roster-space-search design D3):
+  // the same substring filters the GROUP ROWS on their title-or-name voice —
+  // a matching group's busy dot rides as before, a non-matching row hides,
+  // and clearing restores the whole section. Pure client-side like the
+  // agent filter: no store writes, the open group's state untouched.
+  const visibleGroups = searching
+    ? chatGroups.filter((group: AgentGroup): boolean =>
+        (group.Title || group.Name).toLowerCase().includes(needle)
+      )
+    : chatGroups;
 
   return (
     <aside
@@ -373,9 +652,65 @@ export function SessionRail(): ReactElement {
           />
         </div>
       )}
-      {/* The header carries no action of its own: the per-row new-chat
-          control replaces the flat list's single new-session button. */}
-      <SectionLabel>Sessions</SectionLabel>
+      {/* The header carries the section's ONE create control (refine-
+          roster-space-search design D4): a "+" opening a New agent /
+          New group choice popover — no kit menu primitive exists, so this
+          is a minimal bar-local card (selection, outside-press, or Escape
+          closes it). New group mounts the group pane's create mode; New
+          agent mounts the agents menu's create wizard. */}
+      <SectionLabel
+        action={
+          <div className="relative" ref={createMenuRef}>
+            <button
+              type="button"
+              aria-label="Create agent or group"
+              aria-haspopup="menu"
+              aria-expanded={createMenuOpen}
+              title="Create agent or group"
+              data-testid="roster-create"
+              onClick={() => setCreateMenuOpen((open: boolean) => !open)}
+              className="flex h-6 w-6 items-center justify-center rounded text-muted transition-colors hover:bg-[color-mix(in_oklab,var(--fg)_8%,transparent)] hover:text-fg"
+            >
+              <Plus aria-hidden="true" className="size-4" />
+            </button>
+            {createMenuOpen && (
+              <div
+                role="menu"
+                aria-label="Create"
+                data-testid="roster-create-menu"
+                className="absolute end-0 top-full z-20 mt-1 w-36 rounded-md border border-line bg-surface py-1 shadow-lg"
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-testid="roster-create-agent"
+                  onClick={(): void => {
+                    setCreateMenuOpen(false);
+                    setCreatingAgent(true);
+                  }}
+                  className="flex w-full items-center px-2.5 py-1.5 text-left text-[13px] text-fg2 transition-colors hover:bg-[color-mix(in_oklab,var(--fg)_8%,transparent)] hover:text-fg"
+                >
+                  New agent
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-testid="roster-create-group"
+                  onClick={(): void => {
+                    setCreateMenuOpen(false);
+                    setCreatingGroup(true);
+                  }}
+                  className="flex w-full items-center px-2.5 py-1.5 text-left text-[13px] text-fg2 transition-colors hover:bg-[color-mix(in_oklab,var(--fg)_8%,transparent)] hover:text-fg"
+                >
+                  New group
+                </button>
+              </div>
+            )}
+          </div>
+        }
+      >
+        Sessions
+      </SectionLabel>
       <div className="px-3 pb-2">
         <label className="relative block">
           <Search
@@ -422,159 +757,301 @@ export function SessionRail(): ReactElement {
                 )?.Preview ?? "")
               : "";
 
+          // The agent's session branch (refine-roster-session-history
+          // design D3; the 2026-11-21 multi-live revision): derived from
+          // the store's existing `sessions` slice — no new selectors, no
+          // new listing calls. The live children are every row with the
+          // zero ArchivedAt — several may coexist (design D9) — and the
+          // archived rows follow in the slice's own order (the store's
+          // sortSessions — most recent activity first), so filtering
+          // preserves that order and nothing re-sorts here.
+          const agentSessions = sessions.filter(
+            (row: Session): boolean => row.AgentID === agent.ID
+          );
+          const liveChildren = agentSessions.filter(
+            (row: Session): boolean =>
+              row.ArchivedAt === LIVE_THREAD_ZERO_TIME
+          );
+          const archived = agentSessions.filter(
+            (row: Session): boolean =>
+              row.ArchivedAt !== LIVE_THREAD_ZERO_TIME
+          );
+
+          const expanded =
+            expandedBranch?.kind === "agent" && expandedBranch.id === agent.ID;
+
+          // The archived window (design D3): initial 4, batches of 8 via
+          // the load-more control — component-local, keyed by kind and id,
+          // surviving expand/collapse and search round-trips untouched.
+          const windowKey = `agent:${agent.ID}`;
+          const windowCount = visibleCounts[windowKey] ?? INITIAL_WINDOW;
+
+          const toChild = (session: Session): RosterBranchChild<Session> => ({
+            id: session.ID,
+            title: session.Title,
+            time: session.LastActivityAt,
+            live: session.ArchivedAt === LIVE_THREAD_ZERO_TIME,
+            busy: runningSessions.has(session.ID),
+            active: session.ID === activeSessionID,
+            source: session,
+          });
+
           return (
-            // One row per agent (design D7): avatar, name, and the two-line
-            // preview grammar (chat-session-previews design D1) — the
-            // snippet (or the presence word in its place) as the muted
-            // second line, and the presence dot on the row's trailing
-            // corner (SideRow's right slot). The row reserves its trailing
-            // corner for the always-visible details and new-chat controls
-            // (siblings of the row button, so no nested-button HTML — no
-            // hover gating on either action). Activating the row moves the
-            // whole conversation context to the agent's live thread; the
-            // active row keeps the tint.
-            <div
+            // One branch per agent (refine-roster-session-history tasks
+            // 4.1–4.4), rendered through the SHARED branch component
+            // (add-group-threads task 4.1, design D7): the two-line roster
+            // row (avatar, name, preview / presence word, presence dot)
+            // with its disclosure chevron beside the dot (D1 — dot
+            // inboard, chevron outboard), and the session branch revealing
+            // beneath it — the same grammar the group rows render.
+            <RosterBranch<Session>
               key={agent.ID}
-              className="group relative [&>button:first-child]:pe-16"
-              data-testid={`agent-row-${agent.ID}`}
-            >
-              <SideRow
-                odId={`chat-agent-${agent.ID}`}
-                active={agent.ID === activeAgentID}
-                label={agent.Name || agent.ID}
-                // The variant keeps its own tooltip text-agnostic: the
-                // preview row composes the label-plus-snippet tooltip here.
-                title={
-                  presence === "idle" && preview !== ""
-                    ? `${agent.Name || agent.ID} ${preview}`
-                    : undefined
-                }
-                icon={
-                  <AgentAvatar id={agent.ID} avatar={agent.Avatar} size={24} />
-                }
-                description={
-                  presence !== "idle" ? (
-                    // The presence word in the snippet's place: the same
-                    // muted secondary line, so the row keeps one voice.
-                    <span
-                      className="text-[12px] text-muted"
-                      data-testid={`agent-presence-${agent.ID}`}
-                    >
-                      {presence === "working" ? "working…" : "waiting…"}
-                    </span>
-                  ) : preview !== "" ? (
-                    // The derived snippet string — SideRow's variant
-                    // supplies the line's styling.
-                    preview
-                  ) : undefined
-                }
-                right={
-                  presence !== "idle" ? (
-                    // Working: the running dot pulses while motion is
-                    // allowed; waiting: the warn dot sits still — the turn
-                    // is paused on the user, not progressing. The trailing
-                    // corner (the right slot) keeps the dot out of the
-                    // snippet line and clear of the hover controls'
-                    // reserved padding.
-                    <StatusDot
-                      status={presence === "working" ? "running" : "warn"}
-                      live={presence === "working" && !reducedMotion}
+              testPrefix="agent"
+              metaPrefix="session"
+              childOdPrefix="chat-session"
+              id={agent.ID}
+              displayName={agent.Name || agent.ID}
+              noun="sessions"
+              row={
+                <SideRow
+                  odId={`chat-agent-${agent.ID}`}
+                  active={agent.ID === activeAgentID}
+                  label={agent.Name || agent.ID}
+                  // The variant keeps its own tooltip text-agnostic: the
+                  // preview row composes the label-plus-snippet tooltip here.
+                  title={
+                    presence === "idle" && preview !== ""
+                      ? `${agent.Name || agent.ID} ${preview}`
+                      : undefined
+                  }
+                  icon={
+                    // The avatar reads at 28px (refine-roster-space-search
+                    // design D2) to hold the taller two-line row.
+                    <AgentAvatar
+                      id={agent.ID}
+                      avatar={agent.Avatar}
+                      size={28}
                     />
-                  ) : undefined
-                }
-                onClick={() => void selectAgent(agent.ID)}
-              />
-              <button
-                type="button"
-                aria-label={`New chat with ${agent.Name || agent.ID}`}
-                title="New chat"
-                data-testid={`agent-new-chat-${agent.ID}`}
-                onClick={() => requestNewChat(agent.ID)}
-                className="absolute end-1 top-1/2 flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded text-muted transition-colors hover:bg-[color-mix(in_oklab,var(--fg)_8%,transparent)] hover:text-fg"
-              >
-                <Plus aria-hidden="true" className="size-4" />
-              </button>
-              <button
-                type="button"
-                aria-label={`Details for ${agent.Name || agent.ID}`}
-                title="Details"
-                data-testid={`roster-details-${agent.ID}`}
-                onClick={() => openBuddyTab(agent)}
-                className="absolute end-8 top-1/2 flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded text-muted transition-colors hover:bg-[color-mix(in_oklab,var(--fg)_8%,transparent)] hover:text-fg"
-              >
-                <Info aria-hidden="true" className="size-4" />
-              </button>
-            </div>
+                  }
+                  description={
+                    presence !== "idle" ? (
+                      // The presence word in the snippet's place: the same
+                      // muted secondary line, so the row keeps one voice.
+                      <span
+                        className="text-[12px] text-muted"
+                        data-testid={`agent-presence-${agent.ID}`}
+                      >
+                        {presence === "working" ? "working…" : "waiting…"}
+                      </span>
+                    ) : preview !== "" ? (
+                      // The derived snippet string — SideRow's variant
+                      // supplies the line's styling.
+                      preview
+                    ) : undefined
+                  }
+                  right={
+                    presence !== "idle" ? (
+                      // Working: the running dot pulses while motion is
+                      // allowed; waiting: the warn dot sits still — the turn
+                      // is paused on the user, not progressing. The trailing
+                      // corner keeps the dot INBOARD (D1): the chevron sits
+                      // outboard of it as the row's absolute sibling in the
+                      // shared branch.
+                      <StatusDot
+                        status={presence === "working" ? "running" : "warn"}
+                        live={presence === "working" && !reducedMotion}
+                      />
+                    ) : undefined
+                  }
+                  onClick={() => void selectAgent(agent.ID)}
+                />
+              }
+              live={liveChildren.map(toChild)}
+              archived={archived.map(toChild)}
+              allowLiveDelete
+              reducedMotion={reducedMotion}
+              untitledLabel="Untitled session"
+              deleteTitle="Delete session"
+              loadMoreLabel="Load more sessions"
+              windowCount={windowCount}
+              onLoadMore={(): void => bumpWindow(windowKey)}
+              expanded={expanded}
+              onToggle={(): void => toggleAgentBranch(agent.ID)}
+              onChildClick={(child: RosterBranchChild<Session>): void => {
+                // Explicit landing (design D4): the session id rides the
+                // call — the live child returns the conversation to the
+                // live thread, an archived child opens it read-only —
+                // because the listing includes archived rows and the bare
+                // agent call would resolve the newest row instead.
+                void selectAgent(agent.ID, child.id);
+              }}
+              onChildDelete={(child: RosterBranchChild<Session>): void => {
+                setDeleting({ kind: "agent", session: child.source });
+              }}
+            />
           );
         })}
-        {searching && roster.length === 0 && (
+        {searching && roster.length === 0 && visibleGroups.length === 0 && (
           <p className="px-2.5 py-1.5 text-[12px] text-muted">
-            No matching agents
+            No matching agents or groups
           </p>
         )}
         {!searching && agents.length === 0 && (
           <p className="px-2.5 py-1.5 text-[12px] text-muted">No agents yet</p>
         )}
         {/* Groups (add-agent-groups design D9, task 5.1): the group
-            conversations beside the agent roster rows — the same row
-            grammar (SideRow, title-or-name, busy dot), untouched by the
-            roster rebuild. Opening one swaps the whole conversation surface
-            through openGroup. The section header stays visible with zero
-            groups — the "+" (riding the kit SectionLabel's action slot,
-            always visible with no hover gating) must be reachable before
-            any group exists — while the rows render only when the list has
-            them. With no agents there is nothing to roster, so the whole
-            section hides. */}
-        {agents.length > 0 && (
+            conversations beside the agent roster rows — the same row body
+            (SideRow, title-or-name) under the SAME branch grammar the
+            agent rows render, one shared implementation (add-group-threads
+            task 4.1, design D7): the busy dot rides the trailing corner
+            beside the disclosure chevron (dot inboard, chevron outboard,
+            matching the agent rows), and expanding lists the group's
+            threads — the live chapter pinned first with its accent dot
+            (pulsing on the group's EXISTING busy machinery while a group
+            turn runs) and a `now` marker, then the archived chapters
+            most-recent-first with their chapter times and the hover
+            delete. The row stays SINGLE-LINE — the agents' preview grammar
+            does not apply to it. Clicks land explicitly: the row body and
+            the live child open the group conversation on its live thread
+            through openGroup; an archived child opens that chapter
+            read-only through openGroupThread. Opening one swaps the whole
+            conversation surface. The header renders bare: its old "+"
+            moved to the Sessions header's create choice (refine-roster-
+            space-search design D4), so group creation is reachable before
+            any group exists from there. The section gate (refine-roster-
+            space-search design D3): not searching keeps today's gate
+            exactly — zero agents hide the whole section; while searching
+            the header renders regardless of it, so a section whose rows
+            all fail the filter collapses to its header, and the rows
+            render only when the filtered list has them. */}
+        {(searching || agents.length > 0) && (
           <>
-            <SectionLabel
-              action={
-                <button
-                  type="button"
-                  aria-label="New group"
-                  title="New group"
-                  data-testid="btn-new-group"
-                  onClick={() => setCreatingGroup(true)}
-                  className="flex h-6 w-6 items-center justify-center rounded text-muted transition-colors hover:bg-[color-mix(in_oklab,var(--fg)_8%,transparent)] hover:text-fg"
-                >
-                  <Plus aria-hidden="true" className="size-4" />
-                </button>
-              }
-            >
-              Groups
-            </SectionLabel>
-            {chatGroups.length > 0 && (
+            <SectionLabel>Groups</SectionLabel>
+            {visibleGroups.length > 0 && (
               <div className="pb-1" data-testid="group-list">
-                {chatGroups.map((group: AgentGroup): ReactElement => {
+                {visibleGroups.map((group: AgentGroup): ReactElement => {
                   const busy = busyGroups.has(group.ID);
 
+                  // The group's thread branch (add-group-threads tasks
+                  // 3.1/4.1, design D7): derived from the store's
+                  // `groupThreads` listing the same way the agent branch
+                  // derives from `sessions` — the live chapter found by
+                  // its zero ArchivedAt, the archived ones in the
+                  // listing's own most-recent-first order, nothing
+                  // re-sorted here. An unlisted group renders an empty
+                  // branch until the expand-time fetch lands.
+                  const threads = groupThreads[group.ID] ?? [];
+                  const liveThread =
+                    threads.find(
+                      (t: AgentGroupThread): boolean =>
+                        t.ArchivedAt === LIVE_THREAD_ZERO_TIME
+                    ) ?? null;
+                  const archivedThreads = threads.filter(
+                    (t: AgentGroupThread): boolean =>
+                      t.ArchivedAt !== LIVE_THREAD_ZERO_TIME
+                  );
+
+                  const expanded =
+                    expandedBranch?.kind === "group" &&
+                    expandedBranch.id === group.ID;
+
+                  const windowKey = `group:${group.ID}`;
+                  const windowCount = visibleCounts[windowKey] ?? INITIAL_WINDOW;
+
+                  const toChild = (
+                    thread: AgentGroupThread
+                  ): RosterBranchChild<AgentGroupThread> => ({
+                    id: thread.ID,
+                    title: thread.Title,
+                    time: thread.CreatedAt,
+                    live: thread.ArchivedAt === LIVE_THREAD_ZERO_TIME,
+                    busy,
+                    active:
+                      thread.ArchivedAt === LIVE_THREAD_ZERO_TIME
+                        ? // The live chapter is the viewed one while the
+                          // group conversation is open on its live view —
+                          // an archived browse (the marker below) tints
+                          // that chapter instead.
+                          viewedGroupThreadID === null &&
+                          activeGroupID === group.ID
+                        : viewedGroupThreadID === thread.ID,
+                    source: thread,
+                  });
+
                   return (
-                    <div className="group relative" key={group.ID}>
-                      <SideRow
-                        odId={`chat-group-${group.ID}`}
-                        active={group.ID === activeGroupID}
-                        label={group.Title || group.Name}
-                        icon={
-                          <span className="flex size-[18px] items-center justify-center rounded-md bg-[color-mix(in_oklab,var(--fg)_8%,transparent)] text-muted">
-                            <Users aria-hidden="true" className="size-3" />
-                          </span>
-                        }
-                        sub={
-                          busy ? (
-                            <span
-                              className="flex shrink-0"
-                              data-testid={`group-busy-${group.ID}`}
-                            >
-                              <StatusDot
-                                status="running"
-                                live={!reducedMotion}
-                              />
+                    <RosterBranch<AgentGroupThread>
+                      key={group.ID}
+                      testPrefix="group"
+                      metaPrefix="group"
+                      childOdPrefix="chat-group-thread"
+                      id={group.ID}
+                      displayName={group.Title || group.Name}
+                      noun="threads"
+                      row={
+                        <SideRow
+                          odId={`chat-group-${group.ID}`}
+                          active={group.ID === activeGroupID}
+                          label={group.Title || group.Name}
+                          icon={
+                            <span className="flex size-[18px] items-center justify-center rounded-md bg-[color-mix(in_oklab,var(--fg)_8%,transparent)] text-muted">
+                              <Users aria-hidden="true" className="size-3" />
                             </span>
-                          ) : undefined
-                        }
-                        onClick={() => void openGroup(group.ID)}
-                      />
-                    </div>
+                          }
+                          right={
+                            busy ? (
+                              // The busy dot rides the trailing corner
+                              // beside the chevron (the roster spec): the
+                              // same running dot the row always carried,
+                              // in SideRow's trailing slot like the agent
+                              // rows' presence dot — inboard of the
+                              // outboard chevron the shared branch adds.
+                              <span
+                                className="flex shrink-0"
+                                data-testid={`group-busy-${group.ID}`}
+                              >
+                                <StatusDot
+                                  status="running"
+                                  live={!reducedMotion}
+                                />
+                              </span>
+                            ) : undefined
+                          }
+                          // The row body opens the group conversation on
+                          // its LIVE thread (the expansion spec) — the
+                          // same landing the live child takes.
+                          onClick={() => void openGroup(group.ID)}
+                        />
+                      }
+                      live={liveThread ? [toChild(liveThread)] : []}
+                      archived={archivedThreads.map(toChild)}
+                      reducedMotion={reducedMotion}
+                      untitledLabel="Untitled chapter"
+                      deleteTitle="Delete thread"
+                      loadMoreLabel="Load more threads"
+                      windowCount={windowCount}
+                      onLoadMore={(): void => bumpWindow(windowKey)}
+                      expanded={expanded}
+                      onToggle={(): void => toggleGroupBranch(group.ID)}
+                      onChildClick={(
+                        child: RosterBranchChild<AgentGroupThread>
+                      ): void => {
+                        // Explicit landing (the expansion spec): the live
+                        // child returns the conversation to the live
+                        // thread; an archived child opens that chapter's
+                        // transcript read-only.
+                        if (child.live) void openGroup(group.ID);
+                        else void openGroupThread(group.ID, child.id);
+                      }}
+                      onChildDelete={(
+                        child: RosterBranchChild<AgentGroupThread>
+                      ): void => {
+                        setDeleting({
+                          kind: "group",
+                          groupID: group.ID,
+                          thread: child.source,
+                        });
+                      }}
+                    />
                   );
                 })}
               </div>
@@ -582,12 +1059,64 @@ export function SessionRail(): ReactElement {
           </>
         )}
       </div>
+      {deleting && (
+        // The delete confirmation (task 4.3, design D7): the app's shared
+        // dialog guards every archived child's delete — the agent
+        // sessions' and, since add-group-threads, the group chapters'
+        // alike (each kind keeps its own dialog voice and testids). Confirm
+        // drives the store's delete (the row simply disappears on
+        // success); a backend refusal — the group's live thread refuses —
+        // leaves the row in place and is announced as a danger toast.
+        // Cancel/dismiss leaves everything unchanged.
+        <ConfirmDialog
+          title={deleting.kind === "agent" ? "Delete session?" : "Delete thread?"}
+          testId={
+            deleting.kind === "agent"
+              ? "confirm-delete-session"
+              : "confirm-delete-thread"
+          }
+          confirmTestId={
+            deleting.kind === "agent"
+              ? "btn-confirm-delete-session"
+              : "btn-confirm-delete-thread"
+          }
+          cancelTestId={
+            deleting.kind === "agent"
+              ? "btn-cancel-delete-session"
+              : "btn-cancel-delete-thread"
+          }
+          onConfirm={confirmDelete}
+          onClose={() => setDeleting(null)}
+        >
+          <p className="text-[13px] text-muted">
+            “{
+              deleting.kind === "agent"
+                ? deleting.session.Title || "Untitled session"
+                : deleting.thread.Title || "Untitled chapter"
+            }” and its transcript will be removed. This cannot be undone.
+          </p>
+        </ConfirmDialog>
+      )}
       {creatingGroup && (
         // The create-group dialog (spec "Create a group with members"): the
         // pane hosts the app's dialog shell itself. On success the store has
         // already opened the created conversation, so onClosed just drops
         // the dialog; cancel/dismiss leaves nothing behind.
         <GroupSettingsPane create onClosed={() => setCreatingGroup(false)} />
+      )}
+      {creatingAgent && (
+        // The New agent choice (refine-roster-space-search design D4): the
+        // agents menu's create wizard, mounted directly — the app's default
+        // chunking already bundles the agents feature (App.tsx imports the
+        // view statically), so the import drags nothing new into the chat
+        // surface. On success the wizard hands over the created row (or the
+        // failed-generation row) and the nav store's openChat lands its
+        // chat; cancel/dismiss leaves nothing behind.
+        <CreateAgentModal
+          agents={agents}
+          onClose={() => setCreatingAgent(false)}
+          onCreated={(agent: Agent): void => openChat(agent.ID)}
+        />
       )}
       <div
         role="separator"

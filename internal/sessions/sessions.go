@@ -80,6 +80,18 @@ func (s *service) Archive(ctx context.Context, id string) error {
 	return nil
 }
 
+// Archived reports whether the session's archived marker is stamped
+// (refine-roster-session-history task 1.1) — the send path's turn guard
+// reads this instead of duplicating the row load. See the Service interface
+// for the full contract.
+func (s *service) Archived(ctx context.Context, id string) (bool, error) {
+	session, err := s.store.Sessions().ByID(ctx, id)
+	if err != nil {
+		return false, fmt.Errorf("archived session: %w", err)
+	}
+	return !session.ArchivedAt.IsZero(), nil
+}
+
 func (s *service) SetTitle(ctx context.Context, id, title string) error {
 	if err := s.store.Sessions().SetTitle(ctx, id, title); err != nil {
 		return fmt.Errorf("set session title: %w", err)

@@ -9,10 +9,8 @@
  * into the knowledge tab's document embed (add-turn-artifacts design D8) —
  * one workspace directory listing through `listWorkspace`, a delegated
  * task's trajectory (designs D3–D5), read through the same jailed reader at
- * the task's recorded transcript path, one knowledge document
- * (add-knowledge-corpus) through the knowledge-scoped `content` reader, and
- * one agent's buddy panel (add-buddy-panel) — the roster row's details
- * affordance opens it scoped to that agent. A
+ * the task's recorded transcript path, and one knowledge document
+ * (add-knowledge-corpus) through the knowledge-scoped `content` reader. A
  * path the jail refuses renders the refused outcome, never file content.
  * Fetches run only while a tab shows.
  *
@@ -20,8 +18,10 @@
  * bindings and the workspace jail) but the tab model and the registry are
  * the panel kit's — the components take the kit's wide `PanelTab` and narrow
  * `tab.data` to their own payload type, and `registerChatPanelViews()`
- * (invoked at this module's init, before first render) registers the six
- * kinds with session scope into `features/panel`'s registry.
+ * (invoked at this module's init, before first render) registers the five
+ * kinds with session scope into `features/panel`'s registry. The buddy
+ * kind's renderer retired with the kind itself (refine-right-bar-agent-home
+ * design D6).
  */
 import { useEffect, useRef, useState } from "react";
 import type { ReactElement } from "react";
@@ -61,7 +61,6 @@ import { BrowserTool, BROWSER_USE_PREFIX } from "../tools/aui/renderers";
 import { ToolCard } from "../tools/aui/ToolCallFrame";
 import { FallbackBody } from "../tools/aui/fallbackBody";
 import { parseArgs } from "../tools/parse";
-import { BuddyPanel, type BuddyTabData } from "./buddy/BuddyPanel";
 import {
   parseTrajectory,
   trajectoryBlocks,
@@ -1202,18 +1201,11 @@ function KnowledgeDocPreview({ tab }: { tab: PanelTab }): ReactElement | null {
   );
 }
 
-/** One agent's buddy panel (add-buddy-panel): the roster row's details
- * affordance opens it scoped to the agent; the stub renders the three
- * section headers a later task fleshes out. */
-function BuddyPreview({ tab }: { tab: PanelTab }): ReactElement | null {
-  if (tab.kind !== "buddy") return null;
-
-  return <BuddyPanel agentID={tabData<BuddyTabData>(tab).agentID} />;
-}
-
 /** Per-tab content registry: kind → renderer (design D2). The registration
  * below hands each entry to the panel kit's registry; the map stays the
- * chat-side seam the renderer tests mount through. */
+ * chat-side seam the renderer tests mount through. The buddy kind retired
+ * with its tab (refine-right-bar-agent-home design D6) — per-agent detail
+ * reading lives in the bar's agent home now. */
 export const PANEL_RENDERERS: Record<
   PanelTab["kind"],
   (props: { tab: PanelTab }) => ReactElement | null
@@ -1223,16 +1215,14 @@ export const PANEL_RENDERERS: Record<
   "workspace-dir": WorkspaceDirPreview,
   trajectory: TrajectoryPreview,
   "knowledge-doc": KnowledgeDocPreview,
-  buddy: BuddyPreview,
 };
 
 /**
- * Registers the chat feature's six panel views into the panel kit's
+ * Registers the chat feature's five panel views into the panel kit's
  * registry (design D6: renderers stay in chat, only the shell and state
  * moved). Every kind stamps session scope (D4): chat's tabs are per-session
- * content — workspace files, trajectories, knowledge documents, buddy
- * panels — so a scope change (session switch, fresh chat, group transition)
- * sweeps them.
+ * content — workspace files, trajectories, knowledge documents — so a
+ * scope change (session switch, fresh chat, group transition) sweeps them.
  */
 export function registerChatPanelViews(): void {
   for (const [kind, component] of Object.entries(PANEL_RENDERERS)) {

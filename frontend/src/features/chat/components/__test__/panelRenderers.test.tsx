@@ -33,7 +33,6 @@ import type {
 import type { Client, KnowledgeDocument } from "../../../../lib/client";
 import type { PanelTab } from "../../../panel/types";
 import { knowledgeDocTab } from "../../types";
-import { buddyTab } from "../buddy/BuddyPanel";
 import {
   PANEL_RENDERERS,
   trajectoryTab,
@@ -224,15 +223,6 @@ describe("panelRenderers — tab builders (design D3)", () => {
       identity: "workspace-file:a1:notes.md",
       title: "notes.md",
       data: { agentID: "a1", relPath: "notes.md", name: "notes.md" },
-    });
-  });
-
-  it("pins the buddy tab's identity to the agent (add-buddy-panel)", () => {
-    expect(buddyTab("a1", "Scout")).toEqual({
-      kind: "buddy",
-      identity: "buddy:a1",
-      title: "Scout",
-      data: { agentID: "a1" },
     });
   });
 });

@@ -56,26 +56,30 @@ func (s *Service) handleCommand(ctx context.Context, at inlet, cmd command, me *
 
 	switch cmd.name {
 	case "new":
-		// Archive the effective agent's live thread (adopt-single-thread-
-		// per-agent design D4/D5): guarded, tidy-flushed, nothing deleted.
+		// Mint the effective agent's fresh live thread (refine-roster-
+		// session-history "New chat starts a thread", the 2026-11-21
+		// multi-live revision): nothing is archived and nothing is refused —
+		// a turn streaming on the old thread keeps running and stays
+		// cancellable with /stop.
 		agentID, err := s.resolveAgent(ctx, chat)
 		if err != nil {
 			s.noticeAsync(at.chatID, "Could not start a new session: "+err.Error())
 			return
 		}
-		if _, err := s.rt.ArchiveSession(ctx, agentID); err != nil {
-			// The guards (a turn in flight; a parked approval naming its
-			// command) leave everything intact — a refusal mutates nothing,
-			// and the reason rides the message.
+		fresh, err := s.rt.StartSession(ctx, agentID)
+		if err != nil {
 			s.noticeAsync(at.chatID, "Could not start a new session: "+err.Error())
 			return
 		}
-		// The fresh start un-pins the archived thread: /status and /stop
-		// read the empty state until the next message mints the new thread.
-		if err := s.clearSessionBinding(ctx, chat); err != nil {
+		// Pin the chat to the minted thread: the sender's next message runs
+		// on it, and /status and /stop read the new binding immediately.
+		persisted := *chat
+		persisted.SessionID = fresh.ID
+		if err := s.chans.SaveChannelChat(ctx, persisted); err != nil {
 			s.noticeAsync(at.chatID, "Could not start a new session: "+err.Error())
 			return
 		}
+		*chat = persisted
 		s.noticeAsync(at.chatID, "Started a new session.")
 	case "stop":
 		if chat.SessionID == "" {

@@ -113,6 +113,7 @@ func TestLeads_RemovingMemberKeepsPastContributions(t *testing.T) {
 	agentID := scout.ID
 	require.NoError(t, h.st.Groups().AppendMessage(h.ctx, &store.AgentGroupMessage{
 		GroupID:       g.ID,
+		ThreadID:      h.liveThreadID(g.ID),
 		MessageID:     "scout-note",
 		Kind:          store.GroupMessageKindMessage,
 		AuthorKind:    store.GroupAuthorKindAgent,

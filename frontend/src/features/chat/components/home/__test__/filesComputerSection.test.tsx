@@ -1,19 +1,23 @@
 /**
- * ComputerSection tests (add-buddy-panel task 2.3): the workspace browser
- * navigates the agent's jailed workspace in place through the client seam's
- * listWorkspace wrapper (root, joined subdirectory, Up), file entries
- * preview through the panel registry's REGISTERED workspace-file view —
- * the same preview-source component the workspace-dir tab opens, text via
- * the jailed `workspaceFile` read and `.pdf` via the binary one (design
- * D2) — a listing failure isolates to the section's error line while the
- * peek keeps rendering (design D4), the live peek renders the latest
- * computer-use capture by the observation marker's file NAME and stops
- * polling the moment the tab is not the panel's active surface, and the
- * take-control door renders only while the transcript carries a live
- * pending takeover, raising the agent's session — the surface the shipped
- * takeover card renders on — through the nav store's openChat (design D3
- * finding: BeginBrowserTakeover keys on a pending approval's interrupt id,
- * so the door deep-links instead of calling it).
+ * FilesComputerSection tests (refine-right-bar-agent-home tasks 5.4, design
+ * D2): ComputerSection moved into the home stack, so the buddy-panel cases
+ * carry over with ONE adaptation — the peek's active-surface gate is now
+ * the home gate. The workspace browser navigates the agent's jailed
+ * workspace in place through the client seam's listWorkspace wrapper (root,
+ * joined subdirectory, Up), file entries preview through the panel
+ * registry's REGISTERED workspace-file view — the same preview-source
+ * component the workspace-dir tab opens, text via the jailed
+ * `workspaceFile` read and `.pdf` via the binary one — a listing failure
+ * isolates to the section's error line while the peek keeps rendering
+ * (design D4), the live peek renders the latest computer-use capture by
+ * the observation marker's file NAME and polls only while the HOME is the
+ * active surface (`activeID === null` — no tab active; the D2-adapted gate,
+ * the buddy-kind check dropped), and the take-control door renders only
+ * while the transcript carries a live pending takeover, raising the agent's
+ * session — the surface the shipped takeover card renders on — through the
+ * nav store's openChat (design D3 finding: BeginBrowserTakeover keys on a
+ * pending approval's interrupt id, so the door deep-links instead of
+ * calling it).
  */
 import { act } from "react";
 import { fireEvent, screen, waitFor } from "@testing-library/dom";
@@ -45,7 +49,7 @@ import { renderUI } from "../../../__test__/test-utils";
 // Module init registers every chat kind — the workspace-file view the file
 // preview looks up — into the panel registry, exactly as the app graph does.
 import "../../panelRenderers";
-import { ComputerSection } from "../ComputerSection";
+import { FilesComputerSection } from "../FilesComputerSection";
 import { useChatStore } from "../../../store";
 import { useNavStore } from "../../../../../stores/nav";
 import { usePanelStore } from "../../../../panel/store";
@@ -168,20 +172,8 @@ function takeoverResolved(interruptID: string): SessionEvent {
   });
 }
 
-/** The panel-store tab this section is the view of (the host mounts only
- * the active tab's view; the store gate reads the same record). */
-function activeBuddyTab(): PanelTab {
-  return {
-    id: "panel-1",
-    kind: "buddy",
-    identity: "buddy:a1",
-    title: "Scout",
-    data: { agentID: "a1" },
-    scope: "session",
-  };
-}
-
-/** Another open tab — activating it deactivates this section's surface. */
+/** Another open tab — activating it makes a tab the active surface,
+ * deactivating the home (design D2's adapted gate). */
 function otherTab(): PanelTab {
   return {
     id: "panel-2",
@@ -193,16 +185,14 @@ function otherTab(): PanelTab {
   };
 }
 
-/** Seeds the peek's preconditions: the agent's session in the roster store
- * and this section's tab active in the panel store (a second, inactive tab
- * rides the strip for the deactivation step to activate). */
-async function seedActivePeek(): Promise<void> {
+/** Seeds the peek's preconditions under the HOME gate (design D2): the
+ * agent's session in the roster store and NO tab active — the home is the
+ * active surface when `activeID === null`, which is what keeps the poll
+ * running. */
+async function seedHomeActive(): Promise<void> {
   await act(async () => {
     useChatStore.setState({ sessions: [session()] });
-    usePanelStore.setState({
-      tabs: [activeBuddyTab(), otherTab()],
-      activeID: "panel-1",
-    });
+    usePanelStore.setState({ tabs: [], activeID: null });
   });
 }
 
@@ -239,14 +229,14 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-describe("ComputerSection — workspace browser", () => {
+describe("FilesComputerSection — workspace browser", () => {
   it("renders the root listing and navigates into a subdirectory, Up returning (design D2)", async () => {
     mockedClient.chat.listWorkspace.mockResolvedValue([
       { name: "docs", dir: true, size: 0 },
       { name: "notes.txt", dir: false, size: 12 },
     ]);
 
-    await renderUI(<ComputerSection agentID="a1" />);
+    await renderUI(<FilesComputerSection agentID="a1" />);
 
     await waitFor(() =>
       expect(screen.getByTestId("buddy-computer-listing")).toBeTruthy()
@@ -286,7 +276,7 @@ describe("ComputerSection — workspace browser", () => {
     ]);
     mockedClient.chat.workspaceFile.mockResolvedValue("workspace body");
 
-    await renderUI(<ComputerSection agentID="a1" />);
+    await renderUI(<FilesComputerSection agentID="a1" />);
 
     await waitFor(() =>
       expect(screen.getByTestId("buddy-computer-entry-notes.txt")).toBeTruthy()
@@ -329,7 +319,7 @@ describe("ComputerSection — workspace browser", () => {
       data: "AAAA",
     });
 
-    await renderUI(<ComputerSection agentID="a1" />);
+    await renderUI(<FilesComputerSection agentID="a1" />);
 
     await waitFor(() =>
       expect(screen.getByTestId("buddy-computer-entry-guide.pdf")).toBeTruthy()
@@ -352,13 +342,13 @@ describe("ComputerSection — workspace browser", () => {
   });
 
   it("isolates a listing failure to the section's error line while the peek keeps rendering (design D4)", async () => {
-    await seedActivePeek();
+    await seedHomeActive();
     mockedClient.chat.listWorkspace.mockRejectedValue(
       new Error("workspace refused")
     );
     mockedClient.chat.transcript.mockResolvedValue([computerEvent()]);
 
-    await renderUI(<ComputerSection agentID="a1" />);
+    await renderUI(<FilesComputerSection agentID="a1" />);
 
     // The failed listing names its own failure…
     await waitFor(() =>
@@ -377,18 +367,20 @@ describe("ComputerSection — workspace browser", () => {
   });
 });
 
-describe("ComputerSection — live peek", () => {
-  it("renders the latest computer capture and stops polling when the tab deactivates", async () => {
-    await seedActivePeek();
+describe("FilesComputerSection — live peek", () => {
+  it("renders the latest computer capture and stops polling when a tab deactivates the home", async () => {
+    await seedHomeActive();
     mockedClient.chat.transcript.mockResolvedValue([computerEvent()]);
 
     vi.useFakeTimers();
 
     try {
-      const { unmount } = await renderUI(<ComputerSection agentID="a1" />);
+      const { unmount } = await renderUI(<FilesComputerSection agentID="a1" />);
 
       // The first tick lands the capture by the observation marker's NAME
-      // (the bound read is name-addressed, never path-addressed).
+      // (the bound read is name-addressed, never path-addressed). The home
+      // gate keeps polling: `activeID === null` IS the active surface
+      // (design D2's adaptation — no buddy-kind check).
       await act(async () => {
         await vi.advanceTimersByTimeAsync(0);
       });
@@ -398,7 +390,7 @@ describe("ComputerSection — live peek", () => {
         "1751895600000.png"
       );
 
-      // Polling continues while the section is the panel's active tab…
+      // Polling continues while the home is the active surface…
       const polled = mockedClient.chat.transcript.mock.calls.length;
       await act(async () => {
         await vi.advanceTimersByTimeAsync(2000);
@@ -407,15 +399,18 @@ describe("ComputerSection — live peek", () => {
         polled
       );
 
-      // …and stops the moment it is not: activating another tab deactivates
-      // this surface, and no further fetch of any kind fires.
+      // …and stops the moment a tab becomes active: activating another tab
+      // deactivates the home, and no further fetch of any kind fires.
       const transcriptAt = mockedClient.chat.transcript.mock.calls.length;
 
       const screenshotAt =
         mockedClient.chat.computerScreenshot.mock.calls.length;
 
       await act(async () => {
-        usePanelStore.setState({ activeID: "panel-2" });
+        usePanelStore.setState({
+          tabs: [otherTab()],
+          activeID: "panel-2",
+        });
       });
       await act(async () => {
         await vi.advanceTimersByTimeAsync(2000 * 4);
@@ -439,7 +434,7 @@ describe("ComputerSection — live peek", () => {
   it("renders the peek's empty state without fetching when the agent has no session", async () => {
     mockedClient.chat.transcript.mockResolvedValue([]);
 
-    await renderUI(<ComputerSection agentID="a1" />);
+    await renderUI(<FilesComputerSection agentID="a1" />);
 
     await waitFor(() =>
       expect(screen.getByTestId("buddy-computer-peek-empty")).toBeTruthy()
@@ -449,12 +444,12 @@ describe("ComputerSection — live peek", () => {
   });
 
   it("renders the peek's empty state when the session carries no computer observations", async () => {
-    await seedActivePeek();
+    await seedHomeActive();
     mockedClient.chat.transcript.mockResolvedValue([
       ev(Kind.KindUserMessage, { text: "hello" }),
     ]);
 
-    await renderUI(<ComputerSection agentID="a1" />);
+    await renderUI(<FilesComputerSection agentID="a1" />);
 
     await waitFor(() =>
       expect(screen.getByTestId("buddy-computer-peek-empty")).toBeTruthy()
@@ -463,15 +458,15 @@ describe("ComputerSection — live peek", () => {
   });
 });
 
-describe("ComputerSection — take control door (design D3)", () => {
+describe("FilesComputerSection — take control door (design D3)", () => {
   it("offers take control only while a live pending takeover exists, raising the session the shipped card renders on", async () => {
-    await seedActivePeek();
+    await seedHomeActive();
     mockedClient.chat.transcript.mockResolvedValue([
       computerEvent(),
       takeoverRequest("i1"),
     ]);
 
-    await renderUI(<ComputerSection agentID="a1" />);
+    await renderUI(<FilesComputerSection agentID="a1" />);
 
     // The parked request is the ONLY entry the shipped flow offers, so the
     // affordance renders only while one is live.
@@ -484,8 +479,8 @@ describe("ComputerSection — take control door (design D3)", () => {
     });
 
     // The door is the nav store's openChat — the same cross-menu deep-link
-    // the agents menu uses — landing on the session whose transcript
-    // renders the shipped takeover card. No direct BeginBrowserTakeover.
+    // it has always been — landing on the session whose transcript renders
+    // the shipped takeover card. No direct BeginBrowserTakeover.
     expect(useNavStore.getState().chatTarget).toEqual({
       agentID: "a1",
       sessionID: "s1",
@@ -494,10 +489,10 @@ describe("ComputerSection — take control door (design D3)", () => {
   });
 
   it("renders no take-control affordance without a pending takeover", async () => {
-    await seedActivePeek();
+    await seedHomeActive();
     mockedClient.chat.transcript.mockResolvedValue([computerEvent()]);
 
-    await renderUI(<ComputerSection agentID="a1" />);
+    await renderUI(<FilesComputerSection agentID="a1" />);
 
     await waitFor(() =>
       expect(screen.getByTestId("buddy-computer-peek-image")).toBeTruthy()
@@ -506,13 +501,13 @@ describe("ComputerSection — take control door (design D3)", () => {
   });
 
   it("drops the take-control affordance once the request resolves", async () => {
-    await seedActivePeek();
+    await seedHomeActive();
     mockedClient.chat.transcript.mockResolvedValue([
       takeoverRequest("i1"),
       takeoverResolved("i1"),
     ]);
 
-    await renderUI(<ComputerSection agentID="a1" />);
+    await renderUI(<FilesComputerSection agentID="a1" />);
 
     await waitFor(() =>
       expect(screen.getByTestId("buddy-computer-peek-empty")).toBeTruthy()

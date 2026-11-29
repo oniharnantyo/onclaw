@@ -21,18 +21,19 @@ function tab(
   return { kind, identity, title, data: { identity } };
 }
 
-/** The buddy tab shape the chat-side factory builds (panelRenderers.tsx
- * `buddyTab`): the kit's tests keep kinds as opaque strings, so this
- * mirrors the factory's identity grammar — these tests pin the per-agent
- * semantics the roster affordance depends on, and the session lifetime the
+/** The workspace-file tab shape the chat-side factory builds
+ * (panelRenderers.tsx `workspaceFileTab`): the kit's tests keep kinds as
+ * opaque strings, so this mirrors the factory's identity grammar — these
+ * tests pin the per-agent identity semantics the deleted-agent sweep rides
+ * (refine-right-bar-agent-home design D4), and the session lifetime the
  * kind stamps (registered chat-side, the unregistered fallback here — both
  * "session"). */
-function buddyTab(agentID: string): PanelTabInput {
+function wsFileTab(agentID: string, relPath: string): PanelTabInput {
   return {
-    kind: "buddy",
-    identity: `buddy:${agentID}`,
-    title: agentID,
-    data: { agentID },
+    kind: "workspace-file",
+    identity: `workspace-file:${agentID}:${relPath}`,
+    title: relPath,
+    data: { agentID, relPath, name: relPath },
   };
 }
 
@@ -264,29 +265,33 @@ describe("panel store", () => {
     expect(usePanelStore.getState().activeID).not.toBeNull();
   });
 
-  it("opens a buddy tab scoped by its agent id (add-buddy-panel)", () => {
+  it("opens a workspace-file tab scoped by its agent id", () => {
     const store = usePanelStore.getState();
 
-    store.open(buddyTab("agent-a"));
+    store.open(wsFileTab("agent-a", "notes.md"));
 
     const { tabs, activeID } = usePanelStore.getState();
 
     expect(tabs).toHaveLength(1);
-    // The identity pins the agent — re-activating the same agent's
-    // affordance raises, another agent's stacks (asserted below).
-    expect(tabs[0]?.identity).toBe("buddy:agent-a");
-    expect(tabs[0]?.data).toEqual({ agentID: "agent-a" });
+    // The identity pins the agent — re-activating the same agent's file
+    // raises, another agent's stacks (asserted below).
+    expect(tabs[0]?.identity).toBe("workspace-file:agent-a:notes.md");
+    expect(tabs[0]?.data).toEqual({
+      agentID: "agent-a",
+      relPath: "notes.md",
+      name: "notes.md",
+    });
     // Session-scoped chat content: swept on a context move like the
     // knowledge tab (asserted below).
     expect(tabs[0]?.scope).toBe("session");
     expect(activeID).toBe(tabs[0]?.id ?? null);
   });
 
-  it("opens another agent's buddy tab beside the first instead of re-scoping it", () => {
+  it("opens another agent's workspace-file tab beside the first instead of re-scoping it", () => {
     const store = usePanelStore.getState();
 
-    store.open(buddyTab("agent-a"));
-    store.open(buddyTab("agent-b"));
+    store.open(wsFileTab("agent-a", "notes.md"));
+    store.open(wsFileTab("agent-b", "notes.md"));
 
     const { tabs, activeID } = usePanelStore.getState();
 
@@ -294,14 +299,18 @@ describe("panel store", () => {
     // each pinned to its agent's identity, the second activation raised
     // the new one, the first kept its record untouched.
     expect(tabs).toHaveLength(2);
-    expect(tabs[0]?.identity).toBe("buddy:agent-a");
-    expect(tabs[0]?.data).toEqual({ agentID: "agent-a" });
-    expect(tabs[1]?.identity).toBe("buddy:agent-b");
+    expect(tabs[0]?.identity).toBe("workspace-file:agent-a:notes.md");
+    expect(tabs[0]?.data).toEqual({
+      agentID: "agent-a",
+      relPath: "notes.md",
+      name: "notes.md",
+    });
+    expect(tabs[1]?.identity).toBe("workspace-file:agent-b:notes.md");
     expect(activeID).toBe(tabs[1]?.id ?? null);
 
-    // Re-activating the first agent's affordance raises its tab, never
+    // Re-activating the first agent's file raises its tab, never
     // duplicates.
-    store.open(buddyTab("agent-a"));
+    store.open(wsFileTab("agent-a", "notes.md"));
 
     const raised = usePanelStore.getState();
 
@@ -309,11 +318,11 @@ describe("panel store", () => {
     expect(raised.activeID).toBe(raised.tabs[0]?.id ?? null);
   });
 
-  it("sweeps the buddy tab on a scope change like every session-scoped kind", () => {
+  it("sweeps the workspace-file tab on a scope change like every session-scoped kind", () => {
     const store = usePanelStore.getState();
 
     store.setScopeKey("session-1");
-    store.open(buddyTab("agent-a"));
+    store.open(wsFileTab("agent-a", "notes.md"));
     store.open(tab(GLOBAL_KIND, "g"));
 
     const before = usePanelStore.getState();
@@ -323,21 +332,21 @@ describe("panel store", () => {
 
     const after = usePanelStore.getState();
 
-    // The buddy tab is session-scoped chat content: the sweep sweeps it
-    // and the active selection falls back to the global survivor.
+    // The workspace-file tab is session-scoped chat content: the sweep
+    // sweeps it and the active selection falls back to the global survivor.
     expect(after.tabs).toHaveLength(1);
     expect(after.tabs[0]?.id).toBe(gID);
     expect(after.activeID).toBe(gID);
   });
 
-  it("closes a dropped agent's buddy identity and leaves every other tab intact", () => {
+  it("closes a dropped agent's workspace-file identity and leaves every other tab intact", () => {
     const store = usePanelStore.getState();
 
-    // The deleted-agent refresh scenario: buddy tabs for two agents plus
-    // the chat kinds the sweep must not touch.
-    store.open(buddyTab("agent-a"));
-    store.open(buddyTab("agent-b"));
-    store.open(tab(SESSION_KIND, "workspace-file:a:notes.md"));
+    // The deleted-agent refresh scenario: workspace-file tabs for two
+    // agents plus the chat kinds the sweep must not touch.
+    store.open(wsFileTab("agent-a", "notes.md"));
+    store.open(wsFileTab("agent-b", "notes.md"));
+    store.open(tab(SESSION_KIND, "trajectory:a1:task-1"));
     store.open(tab(GLOBAL_KIND, "g"));
 
     const before = usePanelStore.getState();
@@ -345,17 +354,19 @@ describe("panel store", () => {
     const otherID = before.tabs[2]?.id ?? "";
     const gID = before.tabs[3]?.id ?? "";
 
-    // The refreshed agents list dropped agent-a: its buddy identity closes.
-    store.closeIdentities(["buddy:agent-a"]);
+    // The refreshed agents list dropped agent-a: its workspace-file
+    // identity closes.
+    store.closeIdentities(["workspace-file:agent-a:notes.md"]);
 
     const after = usePanelStore.getState();
 
-    // Only the dropped agent's tab is gone — the other agent's buddy tab,
-    // the non-buddy session tab, and the global tab keep their order and
-    // their records, and the background close keeps the surface.
+    // Only the dropped agent's tab is gone — the other agent's
+    // workspace-file tab, the other-kind session tab, and the global tab
+    // keep their order and their records, and the background close keeps
+    // the surface.
     expect(after.tabs.map((t: PanelTab) => t.identity)).toEqual([
-      "buddy:agent-b",
-      "workspace-file:a:notes.md",
+      "workspace-file:agent-b:notes.md",
+      "trajectory:a1:task-1",
       "g",
     ]);
     expect(after.tabs[0]?.id).toBe(bID);
@@ -364,7 +375,7 @@ describe("panel store", () => {
     expect(after.activeID).toBe(gID);
 
     // An identity with no open tab closes nothing.
-    store.closeIdentities(["buddy:never-opened"]);
+    store.closeIdentities(["workspace-file:never-opened"]);
 
     expect(usePanelStore.getState().tabs).toHaveLength(3);
     expect(usePanelStore.getState().activeID).toBe(gID);
@@ -373,20 +384,20 @@ describe("panel store", () => {
   it("falls back to the most recent survivor when a closed identity was active", () => {
     const store = usePanelStore.getState();
 
-    store.open(buddyTab("agent-a"));
-    store.open(buddyTab("agent-b"));
+    store.open(wsFileTab("agent-a", "notes.md"));
+    store.open(wsFileTab("agent-b", "notes.md"));
 
     const withTwo = usePanelStore.getState();
     const aID = withTwo.tabs[0]?.id ?? "";
 
     // The dropped agent's tab is the active surface (the last open): the
     // most recent survivor raises — the setScopeKey sweep's fallback.
-    store.closeIdentities(["buddy:agent-b"]);
+    store.closeIdentities(["workspace-file:agent-b:notes.md"]);
 
     expect(usePanelStore.getState().activeID).toBe(aID);
 
     // Dropping the last remaining identity returns home.
-    store.closeIdentities(["buddy:agent-a"]);
+    store.closeIdentities(["workspace-file:agent-a:notes.md"]);
 
     expect(usePanelStore.getState().tabs).toHaveLength(0);
     expect(usePanelStore.getState().activeID).toBeNull();

@@ -522,7 +522,7 @@ func (s *Service) Send(ctx context.Context, req SendRequest) error {
 		AuthorKind: store.GroupAuthorKindUser,
 		Payload:    payload,
 	}
-	if err := s.deps.Store.Groups().AppendMessage(ctx, msg); err != nil {
+	if err := s.appendToLive(ctx, msg); err != nil {
 		return fmt.Errorf("send to group: %w", err)
 	}
 	s.fireGroupEvent(GroupEvent{Kind: GroupEventMessageAppended, GroupID: req.GroupID, MessageID: msg.MessageID, Seq: msg.Seq, Message: msg})
@@ -658,7 +658,7 @@ func (s *Service) appendChangeLine(ctx context.Context, groupID, text string) (s
 		AuthorKind: store.GroupAuthorKindCoordinator,
 		Payload:    payload,
 	}
-	if err := s.deps.Store.Groups().AppendMessage(ctx, msg); err != nil {
+	if err := s.appendToLive(ctx, msg); err != nil {
 		return "", fmt.Errorf("append change line: %w", err)
 	}
 	s.fireGroupEvent(GroupEvent{Kind: GroupEventMessageAppended, GroupID: groupID, MessageID: msg.MessageID, Seq: msg.Seq, Message: msg})
@@ -679,7 +679,7 @@ func (s *Service) appendAssignedLine(ctx context.Context, groupID, taskID, text 
 		TaskID:     &taskID,
 		Payload:    payload,
 	}
-	if err := s.deps.Store.Groups().AppendMessage(ctx, msg); err != nil {
+	if err := s.appendToLive(ctx, msg); err != nil {
 		return "", fmt.Errorf("append assigned line: %w", err)
 	}
 	s.fireGroupEvent(GroupEvent{Kind: GroupEventMessageAppended, GroupID: groupID, MessageID: msg.MessageID, Seq: msg.Seq, Message: msg})

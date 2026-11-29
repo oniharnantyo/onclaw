@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import type { ReactElement } from "react";
-import { ArrowDown, ArrowUp, Trash2 } from "lucide-react";
+import { ArrowDown, ArrowUp, RefreshCw, Trash2 } from "lucide-react";
 import type { AvatarFullConfig } from "@oniharnantyo/react-nice-avatar";
 
 import type {
+  Agent,
   Hook,
   MCPServer,
   Skill,
@@ -53,6 +54,15 @@ import { McpServerList } from "./McpServerList";
  *
  * Replaces the modal dialog shell (design D8); every panel stays mounted with
  * Tailwind's `hidden` so drafts survive tab switches.
+ *
+ * Host adaptation (refine-right-bar-agent-home design D4): with the agents
+ * menu retired the pane has ONE host — the right bar's Configure door, which
+ * renders it in place (no modal). The sections drop the master-detail
+ * layout's `max-w-xl` column constraint and go full-width for the bar, the
+ * tab strip wraps at bar width, and a caller-provided `onClose` rides the
+ * header actions as a Done affordance (the save path calls it too, so a
+ * save restores the bar's home). Save/Delete semantics and testids are
+ * unchanged.
  *
  * Model selection (design D6): the provider's stored enabled rows are the only
  * model choices; the legacy free-text "Custom model ID…" option is dropped.
@@ -189,6 +199,11 @@ export function AgentConfigPane({
 
   // Delete opens the confirmation modal; a confirmed delete calls onDeleted.
   const [deleting, setDeleting] = useState(false);
+
+  // The prompts row's retry in flight (refine-right-bar-agent-home task
+  // 6.2): while set, the Retry affordance is inert — the regenerate call
+  // itself rejects on a concurrent generation.
+  const [retrying, setRetrying] = useState(false);
 
   useEffect(() => {
     let mounted = true;
@@ -507,6 +522,35 @@ export function AgentConfigPane({
       ? "running"
       : "idle";
 
+  /** The prompts row's retry (refine-right-bar-agent-home task 6.2, design
+   * D4 — ported from the retired card grid's list retry): re-runs prompt
+   * generation with no instruction, the row reading GENERATING optimistically
+   * through onSaved, then reconciles with the settled row the same way — the
+   * header's presence dot and this row re-derive from the fresh row together.
+   * A failed regenerate re-reads the row once (the backend's truth); a failed
+   * re-read keeps going (the next retry re-derives). */
+  const retryGeneration = (): void => {
+    if (retrying) return;
+
+    setRetrying(true);
+    onSaved({
+      ...agent,
+      PromptsStatus: PROMPTS_STATUS.GENERATING,
+      PromptsError: "",
+    });
+    client.agents
+      .regeneratePrompts(agent.ID, "")
+      .then((): Promise<Agent> => client.agents.get(agent.ID))
+      .then((fresh: Agent): void => onSaved(fresh))
+      .catch((): void => {
+        client.agents
+          .get(agent.ID)
+          .then((fresh: Agent): void => onSaved(fresh))
+          .catch((): void => undefined);
+      })
+      .finally((): void => setRetrying(false));
+  };
+
   const modelOptions = [
     ...models.map((m: ModelCapability) => ({
       value: m.ID,
@@ -543,6 +587,20 @@ export function AgentConfigPane({
         </div>
 
         <div className="flex items-center gap-2">
+          {/* Done (refine-right-bar-agent-home design D4): the in-bar host's
+              exit affordance — restores the home without saving. The save
+              path calls onClose too, so a save lands the user back on the
+              home with the fresh row. */}
+          {onClose && (
+            <Button
+              variant="ghost"
+              size="sm"
+              data-testid="btn-config-done"
+              onClick={onClose}
+            >
+              Done
+            </Button>
+          )}
           <Button
             variant="destructive"
             size="sm"
@@ -573,11 +631,13 @@ export function AgentConfigPane({
           </div>
         )}
 
-        {/* Tab strip */}
+        {/* Tab strip — flex-wrap for the bar host (refine-right-bar-agent-home
+            design D4): five tabs exceed the sidebar's width at its narrow
+            clamps, so the row wraps instead of clipping. */}
         <div
           role="tablist"
           aria-label="Agent configuration"
-          className="mb-6 flex border-b border-line"
+          className="mb-6 flex flex-wrap border-b border-line"
         >
           {TABS.map((t: { key: TabKey; label: string }): ReactElement => (
             <button
@@ -602,7 +662,7 @@ export function AgentConfigPane({
         <div
           {...panelProps("identity")}
           data-testid="config-section-identity"
-          className={cn("max-w-xl space-y-6", tab !== "identity" && "hidden")}
+          className={cn("space-y-6", tab !== "identity" && "hidden")}
         >
           <section data-testid="config-section-avatar" className="space-y-1.5">
             <MicroLabel>Identity & Persona</MicroLabel>
@@ -690,7 +750,7 @@ export function AgentConfigPane({
         <div
           {...panelProps("model")}
           data-testid="config-section-model"
-          className={cn("max-w-xl space-y-6", tab !== "model" && "hidden")}
+          className={cn("space-y-6", tab !== "model" && "hidden")}
         >
           <section className="space-y-4">
             <FormField id="config-provider" label="Provider">
@@ -947,10 +1007,7 @@ export function AgentConfigPane({
         <div
           {...panelProps("capabilities")}
           data-testid="config-section-capabilities"
-          className={cn(
-            "max-w-xl space-y-6",
-            tab !== "capabilities" && "hidden"
-          )}
+          className={cn("space-y-6", tab !== "capabilities" && "hidden")}
         >
           <MicroLabel>Capabilities</MicroLabel>
 
@@ -1126,7 +1183,7 @@ export function AgentConfigPane({
         <div
           {...panelProps("hooks")}
           data-testid="config-section-hooks"
-          className={cn("max-w-xl space-y-4", tab !== "hooks" && "hidden")}
+          className={cn("space-y-4", tab !== "hooks" && "hidden")}
         >
           <div>
             <MicroLabel>Hooks</MicroLabel>
@@ -1226,11 +1283,55 @@ export function AgentConfigPane({
           )}
         </div>
 
-        {/* --- Prompts: the file-rail document editors. */}
+        {/* --- Prompts: the generation status row and the file-rail document editors. */}
         <div
           {...panelProps("prompts")}
-          className={cn("max-w-xl", tab !== "prompts" && "hidden")}
+          className={cn("space-y-3", tab !== "prompts" && "hidden")}
         >
+          {/* Prompt-generation status + retry (refine-right-bar-agent-home
+              task 6.2, design D4): the card grid's lifecycle row, relocated —
+              quiet when ready, the generating spinner and the failed row's
+              Retry (the retired list view's empty-instruction regenerate)
+              otherwise. The fresh row bubbles through onSaved, so the
+              header's presence dot and this row re-derive together. */}
+          {generating && (
+            <p
+              className="flex items-center gap-1.5 text-[11px] text-muted"
+              data-testid="config-prompts-generating"
+            >
+              <span
+                aria-hidden="true"
+                className="h-3 w-3 shrink-0 animate-spin rounded-full border-2 border-muted/40 border-t-muted"
+              />
+              Writing its prompts…
+            </p>
+          )}
+          {failed && (
+            <div
+              className="flex items-center justify-between gap-1 rounded bg-danger/10 p-1.5 text-[11px] text-dangertext"
+              data-testid="config-prompts-failed"
+            >
+              <p
+                className="min-w-0 flex-1 truncate"
+                title={agent.PromptsError || undefined}
+              >
+                {agent.PromptsError || "Prompt generation failed"}
+              </p>
+              <button
+                type="button"
+                className="shrink-0 cursor-pointer rounded border border-danger/40 bg-surface px-1.5 py-0.5 text-[10px] font-semibold text-dangertext transition-colors hover:bg-danger hover:text-accenton"
+                data-testid="config-prompts-retry"
+                disabled={retrying}
+                aria-label={`Retry prompt generation for ${agent.Name}`}
+                onClick={retryGeneration}
+              >
+                <span className="flex items-center gap-1">
+                  <RefreshCw aria-hidden="true" className="size-2.5" />
+                  Retry
+                </span>
+              </button>
+            </div>
+          )}
           <IdentitySection agent={agent} onAgentRefreshed={onSaved} />
         </div>
       </div>

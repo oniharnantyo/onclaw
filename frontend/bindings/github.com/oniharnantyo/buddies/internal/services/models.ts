@@ -188,18 +188,6 @@ export interface ChannelView {
 }
 
 /**
- * ChatArchiveResult is one archive's outcome (adopt-single-thread-per-agent
- * design D5): whether the tidy flush summarized the thread before the
- * archive landed, and the human-readable note the fresh-start flow renders
- * — the flush's result, or why it was skipped. The archive always
- * proceeded when the error is nil.
- */
-export interface ChatArchiveResult {
-    "flushed": boolean;
-    "note": string;
-}
-
-/**
  * ChatCompactResult is one manual compaction's outcome (add-manual-
  * compaction design D1): whether the compaction ran and the human-readable
  * note the composer may render — the success note, or the quiet no-op's
@@ -209,6 +197,15 @@ export interface ChatArchiveResult {
 export interface ChatCompactResult {
     "compacted": boolean;
     "note": string;
+}
+
+/**
+ * ChatResumeResult is one resume's outcome (refine-roster-session-history
+ * "Resume unarchives a thread", the 2026-11-21 revision): the session that
+ * is now live again, exactly as the store holds it after the unarchive.
+ */
+export interface ChatResumeResult {
+    "live": store$0.Session;
 }
 
 /**

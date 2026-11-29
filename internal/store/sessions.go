@@ -11,21 +11,30 @@ import (
 // append-only session event log.
 type SessionsStore interface {
 	// Create stores a new session, assigning ID and stamping CreatedAt when
-	// empty. LastActivityAt defaults to CreatedAt when zero. A unique
-	// constraint violation — the agent already holding a live session
-	// (schema v25) — is the ErrDuplicate sentinel.
+	// empty. LastActivityAt defaults to CreatedAt when zero. Several live
+	// sessions per agent are allowed (schema v27 dropped the v25 partial
+	// unique index); a unique violation — an ID collision — is the
+	// ErrDuplicate sentinel.
 	Create(ctx context.Context, session *Session) error
 	// ByID returns the session with the given ID; ErrNotFound when absent.
 	ByID(ctx context.Context, id string) (*Session, error)
-	// LiveByAgent returns the agent's live (non-archived) session — the most
-	// recently active one when several exist, per the per-agent listing
-	// order; ErrNotFound when the agent has none (adopt-single-thread-per-
-	// agent task 1.3).
+	// LiveByAgent returns the agent's most recently active live
+	// (non-archived) session — the ambient-inbound routing target now that
+	// several live sessions per agent may coexist (refine-roster-session-
+	// history "Live threads"); ErrNotFound when the agent has none
+	// (adopt-single-thread-per-agent task 1.3).
 	LiveByAgent(ctx context.Context, agentID string) (*Session, error)
 	// Archive marks the session archived at at (zero stamped to now):
 	// ErrNotFound when the session is absent or already archived
 	// (adopt-single-thread-per-agent design D1).
 	Archive(ctx context.Context, id string, at time.Time) error
+	// Unarchive clears the session's archived marker (refine-roster-session-
+	// history task 2.1; the revision's resume primitive): the stamp is
+	// removed and the session is live again. ErrNotFound when the session is
+	// absent; an already-live session (archived_at NULL) is a no-op success —
+	// the resume manager validates archived-first, so the primitive stays
+	// minimal.
+	Unarchive(ctx context.Context, id string) error
 	// ListByAgent returns the agent's sessions — archived rows included —
 	// most recent activity first. The result is never nil.
 	ListByAgent(ctx context.Context, agentID string) ([]Session, error)

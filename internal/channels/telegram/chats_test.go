@@ -63,21 +63,22 @@ func TestSecondMessageReusesSession(t *testing.T) {
 	require.Equal(t, 1, fx.rt.sessionCount(), "no second session is created")
 }
 
-// TestNewArchivesThread pins /new (adopt-single-thread-per-agent design
-// D4/D5): the effective agent's live thread archives, the chat gets the
-// fresh-start ack, the binding un-pins, and the next message mints the new
-// thread. The old session stays in the rail — nothing is deleted.
-func TestNewArchivesThread(t *testing.T) {
+// TestNewMintsFreshThreadAndPinsChat pins /new (refine-roster-session-
+// history "New chat starts a thread", the 2026-11-21 revision): the mint
+// lands immediately, the chat gets the fresh-start ack and is pinned to the
+// new thread, and the next message runs on it. The old session stays in the
+// rail, live — nothing is deleted or archived.
+func TestNewMintsFreshThreadAndPinsChat(t *testing.T) {
 	fx := newFixture(t)
 
 	dispatchOne(t, fx, dmUpdate(1, 42, "hello"))
 	eventually(t, "the first turn", func() bool { return len(fx.rt.submittedReqs()) == 1 })
 	sess := fx.rt.firstSession()
-	fx.rt.endTurn(sess) // an idle thread archives; a busy one refuses (commands_test)
+	fx.rt.endTurn(sess)
 
 	fx.svc.handleMessage(context.Background(), dmUpdate(2, 42, "/new").Message)
-	eventually(t, "the archive", func() bool { return len(fx.rt.archived) == 1 })
-	require.Equal(t, "agent-default", fx.rt.archived[0], "the effective agent's live thread archives")
+	eventually(t, "the mint", func() bool { return len(fx.rt.started) == 1 })
+	require.Equal(t, "agent-default", fx.rt.started[0], "the effective agent gets the fresh thread")
 	eventually(t, "the fresh-start ack", func() bool {
 		for _, c := range fx.bot.callsOf("sendMessage") {
 			if strings.Contains(c.Text, "Started a new session.") {
@@ -88,14 +89,21 @@ func TestNewArchivesThread(t *testing.T) {
 	})
 	chat, err := fx.st.Channels().GetChannelChat(context.Background(), 42)
 	require.NoError(t, err)
-	require.Empty(t, chat.SessionID, "the fresh start un-pins the archived thread")
-	require.Empty(t, fx.rt.cancels, "/new does not cancel")
+	require.NotEqual(t, sess, chat.SessionID, "the chat is pinned to the fresh thread")
+	require.Len(t, fx.rt.submittedReqs(), 1, "/new does not cancel or dispatch")
 
 	dispatchOne(t, fx, dmUpdate(3, 42, "fresh start"))
 	eventually(t, "a second session to be created", func() bool { return fx.rt.sessionCount() == 2 })
+	eventually(t, "the second turn", func() bool { return len(fx.rt.submittedReqs()) == 2 })
 	reqs := fx.rt.submittedReqs()
 	require.Len(t, reqs, 2)
-	require.NotEqual(t, sess, reqs[1].SessionID, "the archived thread is never reused")
+	require.Equal(t, chat.SessionID, reqs[1].SessionID, "the pinned fresh thread receives the message")
+	require.NotEqual(t, sess, reqs[1].SessionID, "the old thread is never reused")
+
+	// The old thread stays live — nothing was archived.
+	got, err := fx.st.Sessions().ByID(context.Background(), sess)
+	require.NoError(t, err)
+	require.True(t, got.ArchivedAt.IsZero(), "the old thread reads back live")
 }
 
 // TestAgentResolutionBranches pins the per-chat resolution order (design D7):

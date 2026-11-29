@@ -3,6 +3,7 @@ package fake_test
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/oniharnantyo/buddies/internal/store"
 	"github.com/oniharnantyo/buddies/internal/store/fake"
@@ -203,6 +204,12 @@ func TestAgentGroups_Fake_CRUDAndConformance(t *testing.T) {
 
 		_, err := s.Groups().GetSummary(ctx, g.ID)
 		require.ErrorIs(t, err, store.ErrNotFound)
+		require.ErrorIs(t, s.Groups().SaveSummary(ctx, &store.AgentGroupSummary{
+			GroupID: g.ID, Version: 1, ThroughSeq: 4, Text: "early chatter",
+		}), store.ErrNotFound, "a summary cannot land on a group without a live thread")
+
+		live := &store.AgentGroupThread{GroupID: g.ID}
+		require.NoError(t, s.Groups().InsertThread(ctx, live))
 
 		require.NoError(t, s.Groups().SaveSummary(ctx, &store.AgentGroupSummary{
 			GroupID: g.ID, Version: 1, ThroughSeq: 4, Text: "early chatter",
@@ -215,5 +222,176 @@ func TestAgentGroups_Fake_CRUDAndConformance(t *testing.T) {
 		require.EqualValues(t, 2, got.Version)
 		require.EqualValues(t, 12, got.ThroughSeq)
 		require.Equal(t, "the whole story", got.Text)
+		require.Equal(t, live.ID, got.ThreadID, "the summary keys to the live thread")
+	})
+}
+
+// fakeThreadMessage appends one transcript row stamped to the given thread.
+func fakeThreadMessage(t *testing.T, ctx context.Context, s *fake.Store, threadID, messageID string) *store.AgentGroupMessage {
+	t.Helper()
+	group, err := s.Groups().ThreadByID(ctx, threadID)
+	require.NoError(t, err)
+	m := &store.AgentGroupMessage{
+		GroupID: group.GroupID, MessageID: messageID, ThreadID: threadID,
+		Kind: store.GroupMessageKindMessage, AuthorKind: store.GroupAuthorKindUser,
+	}
+	require.NoError(t, s.Groups().AppendMessage(ctx, m))
+	return m
+}
+
+// TestAgentGroups_Fake_ThreadsAndStartThread mirrors the sqlite adapter's
+// thread coverage against the fake (add-group-threads task 1.2): the
+// one-live-thread invariant (a lost live mint is the duplicate sentinel),
+// most-recent-first listing with archived inclusion, the untitled guard,
+// per-thread reads without cross-thread leakage, delete parity, and the
+// chapter boundary's semantics — archive + mint + cursor re-baseline with
+// member sessions untouched and absent groups refused.
+func TestAgentGroups_Fake_ThreadsAndStartThread(t *testing.T) {
+	ctx := context.Background()
+	s := newStore(t)
+
+	older := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	archiveStamp := older.Add(time.Hour)
+
+	t.Run("thread lifecycle and one-live rule", func(t *testing.T) {
+		_, g := fakeGroupFixture(t, ctx, s, "thread-crew")
+		live := &store.AgentGroupThread{GroupID: g.ID, CreatedAt: archiveStamp}
+		require.NoError(t, s.Groups().InsertThread(ctx, live))
+		require.NotEmpty(t, live.ID)
+		require.False(t, live.CreatedAt.IsZero())
+		archived := &store.AgentGroupThread{GroupID: g.ID, CreatedAt: older, ArchivedAt: archiveStamp}
+		require.NoError(t, s.Groups().InsertThread(ctx, archived), "an archived insert never conflicts")
+
+		// The one-live-thread invariant: a lost live mint is the duplicate
+		// sentinel (schema v26's partial unique index, the race guard).
+		require.ErrorIs(t, s.Groups().InsertThread(ctx, &store.AgentGroupThread{GroupID: g.ID}), store.ErrDuplicate)
+
+		gotLive, err := s.Groups().LiveThreadByGroup(ctx, g.ID)
+		require.NoError(t, err)
+		require.Equal(t, live.ID, gotLive.ID)
+		require.True(t, gotLive.ArchivedAt.IsZero())
+		byID, err := s.Groups().ThreadByID(ctx, archived.ID)
+		require.NoError(t, err)
+		require.False(t, byID.ArchivedAt.IsZero())
+		_, err = s.Groups().ThreadByID(ctx, "nope")
+		require.ErrorIs(t, err, store.ErrNotFound)
+		_, err = s.Groups().LiveThreadByGroup(ctx, "no-such-group")
+		require.ErrorIs(t, err, store.ErrNotFound)
+
+		threads, err := s.Groups().ThreadsByGroup(ctx, g.ID)
+		require.NoError(t, err)
+		require.Len(t, threads, 2)
+		require.Equal(t, live.ID, threads[0].ID, "most recent first")
+		require.Equal(t, archived.ID, threads[1].ID, "archived included")
+		empty, err := s.Groups().ThreadsByGroup(ctx, "no-such-group")
+		require.NoError(t, err)
+		require.NotNil(t, empty)
+		require.Empty(t, empty)
+
+		// Titling: absent is not-found, the first write lands, a later
+		// write is the idempotent no-op keeping the first title.
+		require.ErrorIs(t, s.Groups().TitleThread(ctx, "nope", "x"), store.ErrNotFound)
+		require.NoError(t, s.Groups().TitleThread(ctx, live.ID, "Find the map"))
+		require.NoError(t, s.Groups().TitleThread(ctx, live.ID, "a later message"))
+		titled, err := s.Groups().ThreadByID(ctx, live.ID)
+		require.NoError(t, err)
+		require.Equal(t, "Find the map", titled.Title, "the first title wins")
+
+		// Per-thread reads: seq continues across threads and nothing leaks.
+		fakeThreadMessage(t, ctx, s, archived.ID, "u0")
+		m1 := fakeThreadMessage(t, ctx, s, live.ID, "u1")
+		m2 := fakeThreadMessage(t, ctx, s, live.ID, "u2")
+		require.EqualValues(t, 2, m1.Seq, "the archived chapter held the first seq")
+		require.EqualValues(t, 3, m2.Seq)
+		page, err := s.Groups().ListMessagesByThread(ctx, live.ID, 0, 10)
+		require.NoError(t, err)
+		require.Len(t, page, 2)
+		require.Equal(t, []string{"u1", "u2"}, []string{page[0].MessageID, page[1].MessageID})
+		archivedPage, err := s.Groups().ListMessagesByThread(ctx, archived.ID, 0, 10)
+		require.NoError(t, err)
+		require.Len(t, archivedPage, 1, "no cross-thread leakage")
+		unknown, err := s.Groups().ListMessagesByThread(ctx, "nope", 0, 10)
+		require.NoError(t, err)
+		require.NotNil(t, unknown)
+		require.Empty(t, unknown)
+
+		// Delete: live refused with the named sentinel, archived goes with
+		// its messages.
+		require.ErrorIs(t, s.Groups().DeleteThread(ctx, live.ID), store.ErrLiveThread)
+		require.ErrorIs(t, s.Groups().DeleteThread(ctx, "nope"), store.ErrNotFound)
+		msgs, err := s.Groups().ListMessages(ctx, g.ID, 0, 10)
+		require.NoError(t, err)
+		require.Len(t, msgs, 3, "the refused delete left every message standing")
+		require.NoError(t, s.Groups().DeleteThread(ctx, archived.ID))
+		_, err = s.Groups().ThreadByID(ctx, archived.ID)
+		require.ErrorIs(t, err, store.ErrNotFound)
+		msgs, err = s.Groups().ListMessages(ctx, g.ID, 0, 10)
+		require.NoError(t, err)
+		require.Len(t, msgs, 2, "the archived thread's messages went with it")
+	})
+
+	t.Run("start thread re-baselines and keeps the outgoing chapter", func(t *testing.T) {
+		agent, g := fakeGroupFixture(t, ctx, s, "chapter-crew")
+		outgoing := &store.AgentGroupThread{GroupID: g.ID}
+		require.NoError(t, s.Groups().InsertThread(ctx, outgoing))
+		fakeThreadMessage(t, ctx, s, outgoing.ID, "u1")
+		require.NoError(t, s.Groups().SaveSummary(ctx, &store.AgentGroupSummary{
+			GroupID: g.ID, Version: 2, ThroughSeq: 1, Text: "the whole story",
+		}))
+
+		// The member's cursor points at its own session row — the boundary
+		// must not touch either.
+		session := &store.Session{AgentID: agent.ID}
+		require.NoError(t, s.Sessions().Create(ctx, session))
+		require.NoError(t, s.Groups().SetCursor(ctx, store.AgentGroupContext{
+			GroupID: g.ID, AgentID: agent.ID, SessionID: session.ID, ThroughSeq: 7, SummaryVersion: 3,
+		}))
+
+		minted, err := s.Groups().StartThread(ctx, g.ID, &store.AgentGroupThread{GroupID: g.ID})
+		require.NoError(t, err)
+		require.NotEmpty(t, minted.ID)
+		require.Empty(t, minted.Title, "the successor is untitled")
+		require.True(t, minted.ArchivedAt.IsZero())
+
+		stamped, err := s.Groups().ThreadByID(ctx, outgoing.ID)
+		require.NoError(t, err)
+		require.False(t, stamped.ArchivedAt.IsZero(), "the outgoing thread archived")
+		outgoingPage, err := s.Groups().ListMessagesByThread(ctx, outgoing.ID, 0, 10)
+		require.NoError(t, err)
+		require.Len(t, outgoingPage, 1, "the outgoing chapter keeps its transcript")
+
+		// The summary is per thread: the new live thread reads summary-less
+		// (the outgoing chapter's row stays keyed to its own thread id).
+		_, err = s.Groups().GetSummary(ctx, g.ID)
+		require.ErrorIs(t, err, store.ErrNotFound, "the new chapter starts summary-less")
+
+		// The cursor re-baselined; the session binding and the member's own
+		// session row are untouched.
+		cursor, err := s.Groups().GetCursor(ctx, g.ID, agent.ID)
+		require.NoError(t, err)
+		require.EqualValues(t, 0, cursor.ThroughSeq)
+		require.EqualValues(t, 0, cursor.SummaryVersion)
+		require.Equal(t, session.ID, cursor.SessionID, "the cursor's session binding survives")
+		kept, err := s.Sessions().ByID(ctx, session.ID)
+		require.NoError(t, err)
+		require.True(t, kept.ArchivedAt.IsZero(), "the member's session is untouched")
+
+		// Exactly one live thread remains, and the boundary repeats.
+		live, err := s.Groups().LiveThreadByGroup(ctx, g.ID)
+		require.NoError(t, err)
+		require.Equal(t, minted.ID, live.ID)
+		second, err := s.Groups().StartThread(ctx, g.ID, nil)
+		require.NoError(t, err)
+		again, err := s.Groups().LiveThreadByGroup(ctx, g.ID)
+		require.NoError(t, err)
+		require.Equal(t, second.ID, again.ID)
+
+		// An absent group is the not-found sentinel — and a refusal changes
+		// nothing on a real group.
+		_, err = s.Groups().StartThread(ctx, "nope", nil)
+		require.ErrorIs(t, err, store.ErrNotFound)
+		live, err = s.Groups().LiveThreadByGroup(ctx, g.ID)
+		require.NoError(t, err)
+		require.Equal(t, second.ID, live.ID, "the refused start left the live thread standing")
 	})
 }

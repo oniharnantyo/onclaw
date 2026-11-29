@@ -93,6 +93,61 @@ func TestSessions_ListAcrossAgents(t *testing.T) {
 	require.Empty(t, list)
 }
 
+// TestSessions_UnarchiveAndMultiLive mirrors the sqlite adapter's unarchive
+// and multi-live coverage against the fake (refine-roster-session-history
+// section 7, the 2026-11-21 revision): several live rows per agent coexist,
+// the unarchive clears a stamp without touching the agent's other live rows,
+// and an absent row is the not-found sentinel.
+func TestSessions_UnarchiveAndMultiLive(t *testing.T) {
+	ctx := context.Background()
+	s := fake.New()
+
+	first := &store.Session{AgentID: "agent-1", Title: "First"}
+	require.NoError(t, s.Sessions().Create(ctx, first))
+	stamped := &store.Session{AgentID: "agent-1", Title: "Stamped"}
+	require.NoError(t, s.Sessions().Create(ctx, stamped))
+	require.NoError(t, s.Sessions().Archive(ctx, stamped.ID, time.Time{}))
+
+	// A second live row mints freely beside the first — no unique index
+	// refuses it.
+	second := &store.Session{AgentID: "agent-1", Title: "Second"}
+	require.NoError(t, s.Sessions().Create(ctx, second))
+	rows, err := s.Sessions().ListByAgent(ctx, "agent-1")
+	require.NoError(t, err)
+	require.Len(t, rows, 3)
+	liveCount := 0
+	for _, row := range rows {
+		if row.ArchivedAt.IsZero() {
+			liveCount++
+		}
+	}
+	require.Equal(t, 2, liveCount, "both live rows coexist")
+
+	// The live read resolves the most recently active live row.
+	live, err := s.Sessions().LiveByAgent(ctx, "agent-1")
+	require.NoError(t, err)
+	require.Equal(t, second.ID, live.ID)
+
+	// Unarchive clears a stamp and joins the live set without touching the
+	// other live rows; an absent row is not-found and an already-live row
+	// unarchives as a no-op.
+	require.NoError(t, s.Sessions().Unarchive(ctx, stamped.ID))
+	got, err := s.Sessions().ByID(ctx, stamped.ID)
+	require.NoError(t, err)
+	require.True(t, got.ArchivedAt.IsZero(), "the unarchived row reads back unstamped")
+	rows, err = s.Sessions().ListByAgent(ctx, "agent-1")
+	require.NoError(t, err)
+	liveCount = 0
+	for _, row := range rows {
+		if row.ArchivedAt.IsZero() {
+			liveCount++
+		}
+	}
+	require.Equal(t, 3, liveCount, "the unarchive joined the live set without touching the others")
+	require.ErrorIs(t, s.Sessions().Unarchive(ctx, "nope"), store.ErrNotFound)
+	require.NoError(t, s.Sessions().Unarchive(ctx, stamped.ID), "an already-live row unarchives as a no-op")
+}
+
 // messagePayload builds a persisted message event's payload in the sessions
 // layer's shape: {"text": ...}, omitted when empty.
 func messagePayload(t *testing.T, text string) []byte {

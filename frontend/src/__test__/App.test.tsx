@@ -69,11 +69,6 @@ vi.mock("../features/chat", () => ({
     createElement("div", { "data-testid": "chat-view-mock" }),
 }));
 
-vi.mock("../features/agents", () => ({
-  default: (): ReactElement =>
-    createElement("div", { "data-testid": "agents-view-mock" }),
-}));
-
 vi.mock("../features/settings", () => ({
   default: (): ReactElement =>
     createElement("div", { "data-testid": "settings-view-mock" }),
@@ -200,17 +195,28 @@ describe("App shell", () => {
     await view.unmount();
   });
 
-  it("keeps the agents strip textless (the panel header is the title)", async () => {
+  // refine-right-bar-agent-home design D7 (app-shell spec "No agents
+  // destination"): chat, schedules, knowledge, and settings are the only
+  // destinations at any breakpoint — the icon rail and the below-lg bar
+  // offer no Agents button, and the configuration surfaces the agents menu
+  // hosted are reachable from the chat column and the agent home instead.
+  it("offers no agents destination at any breakpoint", async () => {
     const view = await renderUI(<App />);
-    await act(async () => {
-      useNavStore.setState({ menu: "agents" });
-    });
-    const strip = screen.getByTestId("titlebar-strip");
-    // Agents is textless on the strip like chat: the agents view's own
-    // panel header ("Agents" + the new-agent button) is the title — a strip
-    // copy rendered the word twice (user-reported duplicate).
-    expect(strip.textContent).not.toContain("Agents");
-    expect(strip.querySelector("button")).toBeNull();
+
+    // The icon rail's destinations (the bottom cluster's Settings sits
+    // outside the nav) and the below-lg bar's row — enumerated, no Agents.
+    expect(
+      within(railNav())
+        .getAllByRole("button")
+        .map((row: HTMLElement) => row.getAttribute("aria-label"))
+    ).toEqual(["Chat", "Schedules", "Knowledge"]);
+    expect(
+      within(mobileBar())
+        .getAllByRole("button")
+        .map((row: HTMLElement) => row.getAttribute("aria-label"))
+    ).toEqual(["Chat", "Schedules", "Knowledge", "Settings"]);
+    expect(screen.queryByRole("button", { name: "Agents" })).toBeNull();
+
     await view.unmount();
   });
 
@@ -428,7 +434,7 @@ describe("App shell", () => {
     expect(window.localStorage.getItem("buddies.railHidden")).toBe("0");
     // The icon rail is back: destinations reachable by accessible name.
     expect(
-      within(railAside()).getByRole("button", { name: "Agents" })
+      within(railAside()).getByRole("button", { name: "Schedules" })
     ).toBeTruthy();
 
     // Hide again: back on chat the sessions column's host is the one
@@ -443,10 +449,10 @@ describe("App shell", () => {
         .getByTestId("chat-session-rail")
         .querySelector('[data-testid="btn-toggle-rail"]')
     ).toBeTruthy();
-    // Switch to agents: the chat layer unmounts and the shell's island-
+    // Switch to schedules: the chat layer unmounts and the shell's island-
     // corner button takes over, alone on the non-chat menu.
     await act(async () => {
-      useNavStore.setState({ menu: "agents" });
+      useNavStore.setState({ menu: "schedules" });
     });
     const corner = screen.getByTestId("btn-toggle-rail");
     expect(corner.getAttribute("aria-label")).toBe("Expand navigation");
@@ -573,16 +579,17 @@ describe("App shell nav grammar", () => {
     await view.unmount();
   });
 
-  it("renders the island as four flat icon rows with accessible names and no text labels", async () => {
+  it("renders the island as three flat icon rows with accessible names and no text labels", async () => {
     const view = await renderUI(<App />);
     const rows = within(railNav()).getAllByRole("button");
 
-    // Exactly the four destinations: a group heading would be a non-button
+    // Exactly the three destinations (refine-right-bar-agent-home design
+    // D7: no agents destination): a group heading would be a non-button
     // child, so the exact count pins the flat grammar structurally.
-    expect(rows).toHaveLength(4);
+    expect(rows).toHaveLength(3);
     expect(
       rows.map((row: HTMLElement) => row.getAttribute("aria-label"))
-    ).toEqual(["Chat", "Agents", "Schedules", "Knowledge"]);
+    ).toEqual(["Chat", "Schedules", "Knowledge"]);
 
     for (const row of rows) {
       // Icon-row geometry (compact-nav-rail design D1): 44px row, icon,
@@ -606,14 +613,14 @@ describe("App shell nav grammar", () => {
     expect(chatRow.className).toContain("font-semibold");
     expect(chatRow.className).toMatch(/\btext-accenttext\b/);
 
-    const agentsRow = within(railNav()).getByRole("button", {
-      name: "Agents",
+    const schedulesRow = within(railNav()).getByRole("button", {
+      name: "Schedules",
     });
 
-    expect(agentsRow.getAttribute("aria-current")).toBeNull();
-    expect(agentsRow.className).not.toContain("var(--accent)_16%");
+    expect(schedulesRow.getAttribute("aria-current")).toBeNull();
+    expect(schedulesRow.className).not.toContain("var(--accent)_16%");
     // Idle rows only tint on hover.
-    expect(agentsRow.className).toContain(
+    expect(schedulesRow.className).toContain(
       "hover:bg-[color-mix(in_oklab,var(--fg)_7%"
     );
     await view.unmount();

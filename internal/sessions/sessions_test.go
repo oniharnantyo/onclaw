@@ -297,3 +297,27 @@ func TestService_SessionsByAgentHidesArchived(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, all, 2)
 }
+
+// TestService_Archived covers the turn guard's read (refine-roster-session-
+// history task 1.1): a live session reports false, an archived one true, and
+// an absent id is the not-found sentinel — the send path's fence reads this
+// instead of duplicating the row load.
+func TestService_Archived(t *testing.T) {
+	ctx := context.Background()
+	svc, _ := newService(t)
+
+	sess, err := svc.CreateSession(ctx, "agent-1", "")
+	require.NoError(t, err)
+
+	live, err := svc.Archived(ctx, sess.ID)
+	require.NoError(t, err)
+	require.False(t, live, "a live session reports not-archived")
+
+	require.NoError(t, svc.Archive(ctx, sess.ID))
+	archived, err := svc.Archived(ctx, sess.ID)
+	require.NoError(t, err)
+	require.True(t, archived, "an archived session reports archived")
+
+	_, err = svc.Archived(ctx, "nope")
+	require.ErrorIs(t, err, store.ErrNotFound)
+}

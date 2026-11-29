@@ -2,6 +2,7 @@ package groups
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 
@@ -50,9 +51,10 @@ func (s *Service) maybeSummarizeAsync(key groupKey, rec *inflightTurn) {
 	}(key, rec.ThroughSeq)
 }
 
-// buildSummary summarizes the older transcript range — the rows at or below
-// throughSeq-recentWindow, which have aged out of the recent window — and
-// saves the next summary version. The caller runs off the turn-end path.
+// buildSummary summarizes the older transcript range — the live thread's
+// rows at or below throughSeq-recentWindow, which have aged out of the
+// recent window — and saves the next summary version. The caller runs off
+// the turn-end path.
 func (s *Service) buildSummary(ctx context.Context, groupID, agentID string, throughSeq int64) error {
 	olderThrough := throughSeq - recentWindow
 	if olderThrough <= 0 {
@@ -60,6 +62,14 @@ func (s *Service) buildSummary(ctx context.Context, groupID, agentID string, thr
 	}
 	l := s.groupLock(groupID)
 	l.Lock()
+	live, err := s.deps.Store.Groups().LiveThreadByGroup(ctx, groupID)
+	if err != nil {
+		l.Unlock()
+		if errors.Is(err, store.ErrNotFound) {
+			return nil // no chapter to summarize
+		}
+		return fmt.Errorf("build summary: %w", err)
+	}
 	rows, err := s.readTranscriptRange(ctx, groupID, 0, olderThrough)
 	if err != nil {
 		l.Unlock()
@@ -81,6 +91,14 @@ func (s *Service) buildSummary(ctx context.Context, groupID, agentID string, thr
 	l = s.groupLock(groupID)
 	l.Lock()
 	defer l.Unlock()
+	// The chapter may have moved while the summarizer ran (a thread start
+	// archived the thread these rows came from): the stale build must not
+	// attach the outgoing chapter's summary to the successor — a started
+	// thread begins summary-less (add-group-threads design D5).
+	if cur, err := s.deps.Store.Groups().LiveThreadByGroup(ctx, groupID); err != nil || cur.ID != live.ID {
+		slog.Debug("groups: summary skipped; the chapter moved while summarizing", "group", groupID)
+		return nil
+	}
 	version := int64(1)
 	if cur, err := s.deps.Store.Groups().GetSummary(ctx, groupID); err == nil {
 		version = cur.Version + 1

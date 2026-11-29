@@ -39,20 +39,6 @@ export function AllSessions(): $CancellablePromise<store$0.Session[] | null> {
 }
 
 /**
- * ArchiveSession archives the agent's live thread — the desktop's /new
- * (adopt-single-thread-per-agent design D4/D5): nothing is deleted, the
- * thread's row is marked archived so the agent's next send mints a fresh
- * one, and the best-effort tidy flush's outcome rides the result's note. A
- * thread with a turn in flight is refused — agents.ErrArchiveBusy, or
- * agents.ErrArchiveApprovalPending wrapping the parked approval's command —
- * with the archived state left intact (the delete guard's precedent, two
- * messages).
- */
-export function ArchiveSession(agentID: string): $CancellablePromise<$models.ChatArchiveResult> {
-    return $Call.ByID(2233905641, agentID);
-}
-
-/**
  * AttachmentContent resolves one capability key to its metadata and content.
  * An unknown key is refused; the on-disk path is never exposed.
  */
@@ -247,8 +233,11 @@ export function ParkedSessions(): $CancellablePromise<string[] | null> {
  * original user text (and attachments, re-sent from stored content) and its
  * reply events carry the variant_of marker; the duplicate prompt is not
  * re-persisted. Regeneration is a real turn — it consumes model capacity and
- * streams live; Fails with agents.ErrTurnInProgress when the session is busy
- * or when the turn has no user message to re-run.
+ * streams live; Fails with agents.ErrSessionArchived for an archived session
+ * (refine-roster-session-history design D5: the send path's archived fence
+ * covers regeneration too — it is the same turn dispatch) with
+ * agents.ErrTurnInProgress when the session is busy, or when the turn has no
+ * user message to re-run.
  */
 export function Regenerate(sessionID: string, turnID: string): $CancellablePromise<string> {
     return $Call.ByID(2882076601, sessionID, turnID);
@@ -291,6 +280,18 @@ export function ResolveInput(sessionID: string, interruptID: string, text: strin
  */
 export function ResolveTakeover(sessionID: string, interruptID: string, outcome: string): $CancellablePromise<void> {
     return $Call.ByID(3546903096, sessionID, interruptID, outcome);
+}
+
+/**
+ * ResumeSession unarchives the chosen archived session — the archived
+ * banner's "Resume here" (refine-roster-session-history "Resume unarchives
+ * a thread"): the stamp clears and the session joins the agent's live set
+ * alongside its other live threads; nothing else is archived, mutated, or
+ * refused. An already-live target is refused with agents.ErrResumeLive; a
+ * foreign or absent target (or an unknown agent) with store.ErrNotFound.
+ */
+export function ResumeSession(agentID: string, sessionID: string): $CancellablePromise<$models.ChatResumeResult> {
+    return $Call.ByID(512528368, agentID, sessionID);
 }
 
 /**
@@ -356,7 +357,11 @@ export function SaveGeneratedDocumentAs(agentID: string, sessionID: string, name
  * rejected, as is more than four keys or an unknown key. Turn progress flows
  * as events named SessionEventName(sessionID); the turn's terminal outcome
  * surfaces as a turn_completed, turn_error, or turn_cancelled event. Fails
- * with agents.ErrTurnInProgress when the session is busy.
+ * with agents.ErrSessionArchived for an archived session (refine-roster-
+ * session-history design D5, spec conversations "Archived threads accept no
+ * turns": the fence is an invariant for any calling surface, checked before
+ * any turn dispatch, and the refusal mutates nothing) and with
+ * agents.ErrTurnInProgress when the session is busy.
  */
 export function Send(sessionID: string, message: string, attachmentKeys: string[] | null): $CancellablePromise<string> {
     return $Call.ByID(3952313769, sessionID, message, attachmentKeys);
@@ -378,6 +383,18 @@ export function Sessions(agentID: string): $CancellablePromise<store$0.Session[]
  */
 export function SetSessionOverrides(sessionID: string, model: string, effort: string): $CancellablePromise<void> {
     return $Call.ByID(2785869964, sessionID, model, effort);
+}
+
+/**
+ * StartSession mints the agent's fresh live thread — the desktop's /new
+ * (refine-roster-session-history "New chat starts a thread", the 2026-11-21
+ * multi-live revision): a new untitled live session is created immediately,
+ * nothing is archived or refused (a turn streaming on another of the
+ * agent's threads is untouched), and the runtime titles the session from
+ * its first message. store.ErrNotFound when the agent does not exist.
+ */
+export function StartSession(agentID: string): $CancellablePromise<store$0.Session> {
+    return $Call.ByID(439442583, agentID);
 }
 
 /**

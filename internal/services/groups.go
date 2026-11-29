@@ -127,6 +127,54 @@ func (s *GroupsService) TranscriptPage(ctx context.Context, groupID string, befo
 	return rows, nil
 }
 
+// Threads returns the group's threads — archived chapters included — most
+// recent first (add-group-threads design D1): the expanded rail row's
+// listing, the live chapter pinned by its position at the front.
+func (s *GroupsService) Threads(ctx context.Context, groupID string) ([]store.AgentGroupThread, error) {
+	threads, err := s.svc.Threads(ctx, groupID)
+	if err != nil {
+		return nil, fmt.Errorf("group threads: %w", err)
+	}
+	return threads, nil
+}
+
+// StartThread begins a new chapter (add-group-threads design D5): the live
+// thread archives with its transcript and summary intact, an untitled
+// successor mints, and the members' read positions re-baseline — member
+// sessions are untouched. A turn or task in flight refuses the start and
+// the refusal surfaces verbatim; neither thread is mutated.
+func (s *GroupsService) StartThread(ctx context.Context, groupID string) (*store.AgentGroupThread, error) {
+	t, err := s.svc.StartThread(ctx, groupID)
+	if err != nil {
+		return nil, fmt.Errorf("start group thread: %w", err)
+	}
+	return t, nil
+}
+
+// GroupThreadTranscript returns one window of one thread's transcript —
+// the archived chapter's read-only browse (add-group-threads design D6) —
+// under the chat view's windowing contract: the newest limit rows strictly
+// below beforeSeq, or the newest overall when beforeSeq is 0, in transcript
+// order. No other thread's rows leak in.
+func (s *GroupsService) GroupThreadTranscript(ctx context.Context, threadID string, beforeSeq int64, limit int) ([]store.AgentGroupMessage, error) {
+	rows, err := s.svc.GroupThreadTranscript(ctx, threadID, beforeSeq, limit)
+	if err != nil {
+		return nil, fmt.Errorf("group thread transcript: %w", err)
+	}
+	return rows, nil
+}
+
+// DeleteGroupThread removes one thread and its messages permanently — the
+// read-only archive's per-entry delete (add-group-threads design D5); the
+// store's refusal for the group's live thread surfaces verbatim (archive
+// it by starting a successor instead).
+func (s *GroupsService) DeleteGroupThread(ctx context.Context, threadID string) error {
+	if err := s.svc.DeleteGroupThread(ctx, threadID); err != nil {
+		return fmt.Errorf("delete group thread: %w", err)
+	}
+	return nil
+}
+
 // Tasks returns the group's tasks ordered by task id. The result is never
 // nil.
 func (s *GroupsService) Tasks(ctx context.Context, groupID string) ([]store.AgentGroupTask, error) {

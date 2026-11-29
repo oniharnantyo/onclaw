@@ -180,6 +180,16 @@ export interface AgentGroupMessage {
     "Payload": string;
 
     /**
+     * ThreadID assigns the row to one group thread (add-group-threads
+     * design D2). The store persists it exactly as given — the groups
+     * service resolves the live thread and stamps it; the per-group Seq
+     * allocation is untouched. Empty means unstamped (only pre-migration
+     * rows read before the v26 backfill, or rows appended before the
+     * groups-service wave stamps them).
+     */
+    "ThreadID": string;
+
+    /**
      * OccurredAt is stamped by the store (UTC) when empty.
      */
     "OccurredAt": string;
@@ -257,6 +267,45 @@ export interface AgentGroupTask {
      * otherwise.
      */
     "Error": string | null;
+}
+
+/**
+ * AgentGroupThread is one chapter of a group's shared transcript
+ * (add-group-threads design D1): messages keep their per-group sequence and
+ * authorship; the thread is an assignment on each message. At most one live
+ * (non-archived) thread per group exists — schema v26's partial unique
+ * index — and archived threads are read-only chapters retained with their
+ * transcripts and summaries.
+ */
+export interface AgentGroupThread {
+    /**
+     * ID is store-assigned when empty and immutable afterwards.
+     */
+    "ID": string;
+
+    /**
+     * GroupID locates the owning group; the foreign key cascades on group
+     * delete.
+     */
+    "GroupID": string;
+
+    /**
+     * Title is the display title; a minted thread stays untitled ("") until
+     * its first user message lands, then takes the message's truncated
+     * leading text (design D9).
+     */
+    "Title": string;
+
+    /**
+     * CreatedAt is stamped by the store (UTC) when empty.
+     */
+    "CreatedAt": string;
+
+    /**
+     * ArchivedAt marks the thread archived; the zero time reads a live
+     * thread (the Session.ArchivedAt mapping precedent).
+     */
+    "ArchivedAt": string;
 }
 
 /**

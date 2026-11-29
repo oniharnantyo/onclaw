@@ -103,6 +103,7 @@ function messageRow(overrides: Partial<AgentGroupMessage>): AgentGroupMessage {
     AuthorKind: "user",
     AuthorAgentID: null,
     TaskID: null,
+    ThreadID: "t1",
     Payload: JSON.stringify({ text: "hello" }),
     OccurredAt: "2026-01-01T00:00:00Z",
     ...overrides,

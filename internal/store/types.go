@@ -809,6 +809,13 @@ type AgentGroupMessage struct {
 	// bindings unchanged — a []byte would base64-marshal and the frontend
 	// could not decode it.
 	Payload string
+	// ThreadID assigns the row to one group thread (add-group-threads
+	// design D2). The store persists it exactly as given — the groups
+	// service resolves the live thread and stamps it; the per-group Seq
+	// allocation is untouched. Empty means unstamped (only pre-migration
+	// rows read before the v26 backfill, or rows appended before the
+	// groups-service wave stamps them).
+	ThreadID string
 	// OccurredAt is stamped by the store (UTC) when empty.
 	OccurredAt time.Time
 }
@@ -867,14 +874,45 @@ type AgentGroupTask struct {
 
 // AgentGroupSummary is the group transcript's versioned summary
 // (add-agent-groups design D1/D3): members incorporate it for history older
-// than their packet window, keyed by SummaryVersion in their cursor.
+// than their packet window, keyed by SummaryVersion in their cursor. Since
+// schema v26 (add-group-threads design D5) the summary is per thread — the
+// store keys it to the group's live thread, so a started thread begins
+// summary-less while the outgoing chapter retains its own.
 type AgentGroupSummary struct {
+	// GroupID names the group the summary belongs to; GetSummary/SaveSummary
+	// address it by group and the store resolves the group's live thread.
 	GroupID string
+	// ThreadID is the owning thread row's id (the group's live thread for a
+	// save); populated by reads.
+	ThreadID string
 	// Version increments on every save; 0 means no summary yet.
 	Version int64
 	// ThroughSeq is the transcript Seq the summary covers through.
 	ThroughSeq int64
 	Text       string
+}
+
+// AgentGroupThread is one chapter of a group's shared transcript
+// (add-group-threads design D1): messages keep their per-group sequence and
+// authorship; the thread is an assignment on each message. At most one live
+// (non-archived) thread per group exists — schema v26's partial unique
+// index — and archived threads are read-only chapters retained with their
+// transcripts and summaries.
+type AgentGroupThread struct {
+	// ID is store-assigned when empty and immutable afterwards.
+	ID string
+	// GroupID locates the owning group; the foreign key cascades on group
+	// delete.
+	GroupID string
+	// Title is the display title; a minted thread stays untitled ("") until
+	// its first user message lands, then takes the message's truncated
+	// leading text (design D9).
+	Title string
+	// CreatedAt is stamped by the store (UTC) when empty.
+	CreatedAt time.Time
+	// ArchivedAt marks the thread archived; the zero time reads a live
+	// thread (the Session.ArchivedAt mapping precedent).
+	ArchivedAt time.Time
 }
 
 // Vault item kinds — the VaultItem.Kind vocabulary

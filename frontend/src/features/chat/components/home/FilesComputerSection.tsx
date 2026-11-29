@@ -1,20 +1,22 @@
 /**
- * ComputerSection (add-buddy-panel task 2.3): the buddy panel's workspace
- * browser, live computer peek, and take-control door.
+ * FilesComputerSection (refine-right-bar-agent-home tasks 5.1–5.3, design
+ * D2 — move, not rewrite): the retired buddy panel's Computer section moved
+ * into the agent home's section stack — the workspace browser, live computer
+ * peek, and take-control door with every seam unchanged.
  *
  * Workspace browser: in-place directory navigation over the agent's
  * workspace through the client seam's listWorkspace wrapper (transport D1
  * keeps UI off the generated binding modules) — the same jailed read the
- * panel's workspace-dir tab drives, with its Up-navigation grammar. A file
- * entry previews through the EXISTING preview-source component (design
- * D2): the panel registry's registered "workspace-file" view — the same
+ * workspace-dir tab drives, with its Up-navigation grammar. A file entry
+ * previews through the EXISTING preview-source component (design D2): the
+ * panel registry's registered "workspace-file" view — the same
  * WorkspaceFilePreview the workspace-dir tab opens — looked up with
  * lookupPanelView (registration happens at panelRenderers' module init,
  * which the chat graph always loads before any tab renders), so its own
  * component picks the text vs PDF reader exactly as the panel's previews
  * do. Importing the renderer module directly from here would drag the tool
  * card graph (and its import-time takeover subscription) into every
- * importer of this section — the roster rail's among them — so the lookup
+ * importer of this section — the home shell's among them — so the lookup
  * rides the registry instead; a graph without the registration degrades to
  * the quiet unavailable line (the registry's own not-registered trust
  * model, never a crash).
@@ -27,11 +29,9 @@
  * fetched through client.chat.computerScreenshot into a blob URL. The poll
  * re-reads the transcript each tick: a new observation's marker names a
  * NEW capture, an unchanged name skips the byte read. The poll stops the
- * moment this section is not the panel's active tab (the design risk
- * "Live peek polls while the tab is hidden" — the host unmounts background
- * tabs' views, and the store-driven gate is the belt for those braces). No
- * session for the agent, or none with computer observations, renders the
- * quiet empty state.
+ * moment the home is not the active surface (a tab — any kind — is active;
+ * design D2's adapted gate, below). No session for the agent, or none with
+ * computer observations, renders the quiet empty state.
  *
  * Take control (design D3 — a door, not a reimplementation): the finding
  * is that the shipped takeover flow has NO proactive entry.
@@ -42,13 +42,13 @@
  * peek's transcript scan finds a live pending takeover (an input_required
  * event with attention_kind "takeover" and no input_resolved receipt for
  * its interrupt id), and activating it deep-links through the nav store's
- * openChat — the SAME cross-menu mechanism the agents menu uses — raising
+ * openChat — the same cross-menu deep-link it has always been — raising
  * the agent's session, where the shipped card renders with its own
  * Approve. No new backend call, no new control channel.
  *
  * Error isolation (design D4): the browser and the peek fetch
  * independently — a failed listing renders the section's error line and
- * never blanks the peek (or the sibling sections the scaffold stacks).
+ * never blanks the peek (or the sibling sections the home stacks).
  */
 import { createElement, useEffect, useMemo, useRef, useState } from "react";
 import type { ComponentType, ReactElement } from "react";
@@ -68,9 +68,9 @@ import { useChatStore } from "../../store";
 import type { ChatStore, WorkspaceFileTabData } from "../../types";
 
 /** How often the live peek re-reads the transcript (design risk: poll only
- * while the tab is active). Modest — the trajectory tab's 500ms poll
- * streams appended text, while a screenshot cadence only needs to notice a
- * new capture, and each tick is one transcript read. */
+ * while the section's surface is active). Modest — the trajectory tab's
+ * 500ms poll streams appended text, while a screenshot cadence only needs
+ * to notice a new capture, and each tick is one transcript read. */
 const COMPUTER_PEEK_POLL_MS = 2000;
 
 /** The MCP namespace prefix the Computer Use server surfaces its tools
@@ -183,7 +183,7 @@ function WorkspaceBrowser({ agentID }: { agentID: string }): ReactElement {
   // for the preview (Back returns to the listing).
   const [selectedFile, setSelectedFile] = useState<string | null>(null);
 
-  // A re-scoped tab (another agent's row) restarts the browser at the root
+  // A re-scoped home (another agent's row) restarts the browser at the root
   // while it renders — the adjustment lands before any paint: a carried
   // path would read the new agent's same-named directory, and a carried
   // preview would render another agent's file.
@@ -419,19 +419,19 @@ function ComputerPeek({ agentID }: { agentID: string }): ReactElement {
     );
   });
 
-  // The active-tab gate (design risk "Live peek polls while the tab is
-  // hidden"): the panel host mounts only the active tab's view and
-  // unmounts it on switch — this store-driven check is the belt for those
-  // braces, and the seam the deactivation behavior is verified through.
+  // The active-surface gate (design risk "Live peek polls while the tab is
+  // hidden"), adapted for the home (design D2): the home IS the active
+  // surface when no tab is active — `activeID === null`, the same store
+  // derivation RightBar's home read — so the buddy-kind check the buddy
+  // panel's gate carried is dropped entirely; any active tab (a doc
+  // preview, a workspace tab) deactivates the home and stops the poll.
   const activeTab = usePanelStore((s: PanelStoreState) => {
     return (
       s.tabs.find((tab: PanelTab): boolean => tab.id === s.activeID) ?? null
     );
   });
 
-  const isActiveSurface =
-    activeTab === null ||
-    (activeTab.kind === "buddy" && activeTab.identity === `buddy:${agentID}`);
+  const isActiveSurface = activeTab === null;
 
   const openChat = useNavStore(
     (s: ReturnType<typeof useNavStore.getState>) => s.openChat
@@ -610,9 +610,9 @@ function ComputerPeek({ agentID }: { agentID: string }): ReactElement {
         >
           {/* The door (design D3): raise the agent's session — the surface
               the shipped takeover card renders on — through the nav store's
-              openChat, the same cross-menu deep-link the agents menu uses.
-              The card's own Approve keys BeginBrowserTakeover on the parked
-              request's interrupt id; this section never calls it. */}
+              openChat. The card's own Approve keys BeginBrowserTakeover on
+              the parked request's interrupt id; this section never calls
+              it. */}
           <button
             type="button"
             className="flex cursor-pointer items-center gap-1.5 rounded-md border border-line px-3 py-1.5 text-[12px] font-medium text-fg2 transition-colors hover:bg-[color-mix(in_oklab,var(--fg)_6%,transparent)] hover:text-fg"
@@ -630,17 +630,19 @@ function ComputerPeek({ agentID }: { agentID: string }): ReactElement {
   );
 }
 
-/** The buddy panel's Computer section (add-buddy-panel task 2.3): the
- * workspace browser and the live peek stacked under one header, each part
- * fetching and failing on its own (design D4). */
-export function ComputerSection({
+/** The agent home's Files/Computer section (refine-right-bar-agent-home
+ * tasks 5.1–5.3, design D2): the workspace browser and the live peek
+ * stacked under one header, each part fetching and failing on its own
+ * (design D4). The `buddy-computer-*` testids ride along verbatim — they
+ * are the pinned contract this move preserves. */
+export function FilesComputerSection({
   agentID,
 }: {
   agentID: string;
 }): ReactElement {
   return (
     <section data-agent={agentID} data-testid="buddy-computer">
-      <h3 className="text-[13px] font-semibold text-fg">Computer</h3>
+      <h3 className="text-[13px] font-semibold text-fg">Files/Computer</h3>
       <WorkspaceBrowser agentID={agentID} />
       <ComputerPeek agentID={agentID} />
     </section>

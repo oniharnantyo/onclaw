@@ -76,11 +76,12 @@ func (x sessionsStore) derivePreview(sessionID string) string {
 	return ""
 }
 
-// LiveByAgent returns the agent's live (non-archived) session — the most
-// recently active one when several exist, per the per-agent listing order;
-// ErrNotFound when the agent has none. The fake carries no live-thread
-// constraint on Create (fixtures stage multi-session states the sqlite
-// schema rejects); this read still honors the archived marker.
+// LiveByAgent returns the agent's most recently active live (non-archived)
+// session — the ambient-inbound routing target now that several live
+// sessions per agent may coexist; ErrNotFound when the agent has none. The
+// fake carries no live-thread constraint on Create (fixtures stage
+// multi-session states the one-live-era sqlite schema rejected); this read
+// still honors the archived marker.
 func (x sessionsStore) LiveByAgent(_ context.Context, agentID string) (*store.Session, error) {
 	x.s.mu.Lock()
 	defer x.s.mu.Unlock()
@@ -123,6 +124,23 @@ func (x sessionsStore) Archive(_ context.Context, id string, at time.Time) error
 		at = nowUTC()
 	}
 	session.ArchivedAt = at
+	x.s.sessions[id] = session
+	return nil
+}
+
+// Unarchive clears the session's archived marker, mirroring the sqlite
+// adapter's write: ErrNotFound when the session is absent, a no-op success
+// for an already-live session. The agent's other live sessions are
+// untouched — several live rows per agent are allowed (schema v27).
+func (x sessionsStore) Unarchive(_ context.Context, id string) error {
+	x.s.mu.Lock()
+	defer x.s.mu.Unlock()
+
+	session, ok := x.s.sessions[id]
+	if !ok {
+		return fmt.Errorf("unarchive session %s: %w", id, store.ErrNotFound)
+	}
+	session.ArchivedAt = time.Time{}
 	x.s.sessions[id] = session
 	return nil
 }

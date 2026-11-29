@@ -1,12 +1,15 @@
 /**
- * LibrarySection tests (add-buddy-panel task 2.2): the section lists the
- * agent's workspace skills with name and description, promote and delete
- * ride the SAME client wrappers with the SAME (agentID, name) argument shape
- * the agent config pane's skills surface uses (design D2 — asserted against
- * the mocked seam), the list refetches after each action, delete fires
- * immediately (the existing surface confirms nothing), an action rejection
- * surfaces the backend's message inline without blanking the list, and the
- * empty, loading, and error states render as their own lines.
+ * SkillsSection tests (refine-right-bar-agent-home task 3.2): LibrarySection
+ * moved into the home stack verbatim (design D2), so the buddy-panel cases
+ * carry over unchanged — the section lists the agent's workspace skills
+ * with name and description, promote and delete ride the SAME client
+ * wrappers with the SAME (agentID, name) argument shape the agent config
+ * pane's skills surface uses (asserted against the mocked seam), the list
+ * refetches after each action, delete fires immediately (the existing
+ * surface confirms nothing), an action rejection surfaces the backend's
+ * message inline without blanking the list, and the empty, loading, and
+ * error states render as their own lines — the empty one collapsing to the
+ * quiet line with no list chrome (design D1's quiet empty line).
  */
 import { act } from "react";
 import { fireEvent, screen, waitFor } from "@testing-library/dom";
@@ -15,7 +18,7 @@ import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import type { WorkspaceSkill } from "../../../../../../bindings/github.com/oniharnantyo/buddies/internal/services/models";
 import type { Client } from "../../../../../lib/client";
 
-import { LibrarySection } from "../LibrarySection";
+import { SkillsSection } from "../SkillsSection";
 import { renderUI } from "../../../__test__/test-utils";
 
 type MockFn = ReturnType<typeof vi.fn>;
@@ -55,14 +58,14 @@ beforeEach(() => {
   vi.clearAllMocks();
 });
 
-describe("LibrarySection listing", () => {
+describe("SkillsSection listing", () => {
   it("lists the agent's workspace skills with name and description", async () => {
     mockedClient.agents.listWorkspaceSkills.mockResolvedValue([
       skill("deploy-site", "Ships the static site to the host"),
       skill("triage-inbox", ""),
     ]);
 
-    await renderUI(<LibrarySection agentID="a1" />);
+    await renderUI(<SkillsSection agentID="a1" />);
 
     await waitFor(() =>
       expect(screen.getByTestId("buddy-library-skill-deploy-site")).toBeTruthy()
@@ -89,7 +92,7 @@ describe("LibrarySection listing", () => {
   it("renders the empty state when the agent has no workspace skills", async () => {
     mockedClient.agents.listWorkspaceSkills.mockResolvedValue([]);
 
-    await renderUI(<LibrarySection agentID="a1" />);
+    const { container } = await renderUI(<SkillsSection agentID="a1" />);
 
     await waitFor(() =>
       expect(screen.getByTestId("buddy-library-empty")).toBeTruthy()
@@ -97,6 +100,9 @@ describe("LibrarySection listing", () => {
     expect(screen.getByTestId("buddy-library-empty").textContent).toContain(
       "No skills saved yet"
     );
+    // The empty state collapses to the quiet line (design D1): no list
+    // chrome stands behind it.
+    expect(container.querySelector("ul")).toBeNull();
   });
 
   it("renders the loading state while the list is in flight", async () => {
@@ -105,7 +111,7 @@ describe("LibrarySection listing", () => {
       (): Promise<WorkspaceSkill[]> => new Promise(() => {})
     );
 
-    await renderUI(<LibrarySection agentID="a1" />);
+    await renderUI(<SkillsSection agentID="a1" />);
 
     expect(screen.getByTestId("buddy-library-loading").textContent).toBe(
       "Loading…"
@@ -117,7 +123,7 @@ describe("LibrarySection listing", () => {
       new Error("workspace unreadable")
     );
 
-    await renderUI(<LibrarySection agentID="a1" />);
+    await renderUI(<SkillsSection agentID="a1" />);
 
     await waitFor(() =>
       expect(screen.getByTestId("buddy-library-error").textContent).toBe(
@@ -127,7 +133,7 @@ describe("LibrarySection listing", () => {
   });
 });
 
-describe("LibrarySection promote", () => {
+describe("SkillsSection promote", () => {
   it("calls the skills surface's promote wrapper with (agentID, name) and refetches the list", async () => {
     // First resolution: the mount-time list; second: the post-promote
     // refetch, carrying changed content so the refresh is observable.
@@ -137,7 +143,7 @@ describe("LibrarySection promote", () => {
         skill("deploy-site", "Ships the static site, refreshed"),
       ]);
 
-    await renderUI(<LibrarySection agentID="a1" />);
+    await renderUI(<SkillsSection agentID="a1" />);
 
     await waitFor(() =>
       expect(screen.getByTestId("buddy-library-skill-deploy-site")).toBeTruthy()
@@ -175,7 +181,7 @@ describe("LibrarySection promote", () => {
       new Error('a global skill named "deploy-site" already exists')
     );
 
-    await renderUI(<LibrarySection agentID="a1" />);
+    await renderUI(<SkillsSection agentID="a1" />);
 
     await waitFor(() =>
       expect(screen.getByTestId("buddy-library-skill-deploy-site")).toBeTruthy()
@@ -196,13 +202,13 @@ describe("LibrarySection promote", () => {
   });
 });
 
-describe("LibrarySection delete", () => {
+describe("SkillsSection delete", () => {
   it("calls the skills surface's delete wrapper with (agentID, name) immediately — no confirmation — and refetches", async () => {
     mockedClient.agents.listWorkspaceSkills
       .mockResolvedValueOnce([skill("deploy-site", "Ships the static site")])
       .mockResolvedValueOnce([]);
 
-    await renderUI(<LibrarySection agentID="a1" />);
+    await renderUI(<SkillsSection agentID="a1" />);
 
     await waitFor(() =>
       expect(screen.getByTestId("buddy-library-skill-deploy-site")).toBeTruthy()
@@ -235,7 +241,7 @@ describe("LibrarySection delete", () => {
       new Error("workspace skill is read-only")
     );
 
-    await renderUI(<LibrarySection agentID="a1" />);
+    await renderUI(<SkillsSection agentID="a1" />);
 
     await waitFor(() =>
       expect(screen.getByTestId("buddy-library-skill-deploy-site")).toBeTruthy()

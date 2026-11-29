@@ -56,12 +56,15 @@ type Store struct {
 	agentGroups          map[string]store.AgentGroup  // key: group id
 	// agentGroupMembers and agentGroupContexts share the (groupID,
 	// agentID) pair key; the messages are keyed by group and kept in Seq
-	// order.
+	// order; the threads are keyed by thread id; since the per-thread
+	// summaries (add-group-threads design D5) the summary map is keyed by
+	// the owning thread id, mirroring schema v26.
 	agentGroupMembers   map[agentGroupPair]store.AgentGroupMember
 	agentGroupMessages  map[string][]store.AgentGroupMessage // key: groupID, kept in Seq order
 	agentGroupContexts  map[agentGroupPair]store.AgentGroupContext
 	agentGroupTasks     map[string]store.AgentGroupTask    // key: task id
-	agentGroupSummaries map[string]store.AgentGroupSummary // key: group id
+	agentGroupSummaries map[string]store.AgentGroupSummary // key: owning thread id
+	agentGroupThreads   map[string]store.AgentGroupThread  // key: thread id
 	vaultItems          map[string]store.VaultItem         // key: item id
 	webhookEndpoints    map[string]store.WebhookEndpoint   // key: endpoint id
 	webhookVerifiers    map[string][]store.WebhookVerifier // key: endpoint id, kept in Position order
@@ -115,6 +118,7 @@ func New() *Store {
 		agentGroupContexts:  make(map[agentGroupPair]store.AgentGroupContext),
 		agentGroupTasks:     make(map[string]store.AgentGroupTask),
 		agentGroupSummaries: make(map[string]store.AgentGroupSummary),
+		agentGroupThreads:   make(map[string]store.AgentGroupThread),
 		vaultItems:          make(map[string]store.VaultItem),
 		webhookEndpoints:    make(map[string]store.WebhookEndpoint),
 		webhookVerifiers:    make(map[string][]store.WebhookVerifier),

@@ -215,6 +215,142 @@ func TestGroupsService_TranscriptPage_ReturnsWindow(t *testing.T) {
 	require.Equal(t, "second", groupPayloadText(rows[0]))
 }
 
+// TestGroupsService_Threads_ReturnsChapters covers the expanded rail row's
+// listing: a fresh group's sends resolve its minted live thread and Threads
+// returns it, titled from the first user message (add-group-threads
+// design D1/D9).
+func TestGroupsService_Threads_ReturnsChapters(t *testing.T) {
+	emitter := &recordingEmitter{}
+	svc, _, _ := newTestGroupsService(t, emitter)
+	ctx := context.Background()
+
+	g, err := svc.CreateGroup(ctx, "scouts", "", "", nil)
+	require.NoError(t, err)
+	require.NoError(t, svc.Send(ctx, groups.SendRequest{GroupID: g.ID, Text: "first"}))
+	require.NoError(t, svc.Send(ctx, groups.SendRequest{GroupID: g.ID, Text: "second"}))
+
+	threads, err := svc.Threads(ctx, g.ID)
+	require.NoError(t, err)
+	require.Len(t, threads, 1)
+	require.Equal(t, g.ID, threads[0].GroupID)
+	require.Zero(t, threads[0].ArchivedAt, "the minted thread is live")
+	require.Equal(t, "first", threads[0].Title, "the first user message titles the thread")
+}
+
+// TestGroupsService_StartThread_ArchivesAndMintsUntitledSuccessor drives the
+// chapter boundary through the surface (add-group-threads design D5): the
+// outgoing thread archives with its transcript intact, the untitled successor
+// mints live, and the listing pins the successor first (most recent first).
+func TestGroupsService_StartThread_ArchivesAndMintsUntitledSuccessor(t *testing.T) {
+	emitter := &recordingEmitter{}
+	svc, _, _ := newTestGroupsService(t, emitter)
+	ctx := context.Background()
+
+	g, err := svc.CreateGroup(ctx, "scouts", "", "", nil)
+	require.NoError(t, err)
+	require.NoError(t, svc.Send(ctx, groups.SendRequest{GroupID: g.ID, Text: "first"}))
+	require.NoError(t, svc.Send(ctx, groups.SendRequest{GroupID: g.ID, Text: "second"}))
+
+	threads, err := svc.Threads(ctx, g.ID)
+	require.NoError(t, err)
+	live := threads[0]
+
+	nt, err := svc.StartThread(ctx, g.ID)
+	require.NoError(t, err)
+	require.NotEqual(t, live.ID, nt.ID)
+	require.Zero(t, nt.ArchivedAt, "the successor is live")
+	require.Empty(t, nt.Title, "the successor starts untitled")
+
+	threads, err = svc.Threads(ctx, g.ID)
+	require.NoError(t, err)
+	require.Len(t, threads, 2)
+	require.Equal(t, nt.ID, threads[0].ID, "the live successor lists most recent first")
+	require.Equal(t, live.ID, threads[1].ID)
+	require.False(t, threads[1].ArchivedAt.IsZero(), "the outgoing chapter is archived")
+
+	// The outgoing chapter pages read-only in isolation: exactly its two
+	// rows, in transcript order, no successor rows leaking in.
+	old, err := svc.GroupThreadTranscript(ctx, live.ID, 0, 10)
+	require.NoError(t, err)
+	require.Len(t, old, 2)
+	require.Equal(t, "first", groupPayloadText(old[0]))
+	require.Equal(t, "second", groupPayloadText(old[1]))
+	for _, row := range old {
+		require.Equal(t, live.ID, row.ThreadID)
+	}
+
+	// The fresh chapter reads empty — no cross-thread leakage
+	// (add-group-threads design D6).
+	fresh, err := svc.GroupThreadTranscript(ctx, nt.ID, 0, 10)
+	require.NoError(t, err)
+	require.Empty(t, fresh)
+}
+
+// TestGroupsService_StartThread_BusyRefusalSurfacesVerbatim covers the
+// chapter boundary's guard pass-through (add-group-threads design D5): a
+// group with work in flight — here the queued root task the fake runtime's
+// failed dispatch left open — refuses the start with the groups service's
+// named reason, verbatim through the surface, and mutates nothing. The
+// busy-turn refusal (groups.ErrStartBusyTurn) rides the same pass-through;
+// an in-flight member turn needs the groups package's own harness.
+func TestGroupsService_StartThread_BusyRefusalSurfacesVerbatim(t *testing.T) {
+	emitter := &recordingEmitter{}
+	svc, _, st := newTestGroupsService(t, emitter)
+	ctx := context.Background()
+
+	agent := &store.Agent{Name: "Scout"}
+	require.NoError(t, st.Agents().Create(ctx, agent))
+	g, err := svc.CreateGroup(ctx, "scouts", "", "", []string{agent.ID})
+	require.NoError(t, err)
+	require.NoError(t, svc.Send(ctx, groups.SendRequest{GroupID: g.ID, Text: "please investigate"}))
+
+	threads, err := svc.Threads(ctx, g.ID)
+	require.NoError(t, err)
+	require.Len(t, threads, 1)
+	live := threads[0]
+
+	_, err = svc.StartThread(ctx, g.ID)
+	require.ErrorIs(t, err, groups.ErrStartBusyTask)
+
+	threads, err = svc.Threads(ctx, g.ID)
+	require.NoError(t, err)
+	require.Len(t, threads, 1, "the refusal mints no successor")
+	require.Equal(t, live.ID, threads[0].ID)
+	require.Zero(t, threads[0].ArchivedAt, "the refusal archives nothing")
+}
+
+// TestGroupsService_DeleteGroupThread_ArchivedDeletesLiveRefused covers the
+// per-entry delete: an archived chapter removes with its messages while the
+// live thread survives, and deleting the live thread surfaces the store's
+// refusal verbatim (archive it by starting a successor instead).
+func TestGroupsService_DeleteGroupThread_ArchivedDeletesLiveRefused(t *testing.T) {
+	emitter := &recordingEmitter{}
+	svc, _, _ := newTestGroupsService(t, emitter)
+	ctx := context.Background()
+
+	g, err := svc.CreateGroup(ctx, "scouts", "", "", nil)
+	require.NoError(t, err)
+	require.NoError(t, svc.Send(ctx, groups.SendRequest{GroupID: g.ID, Text: "first"}))
+
+	threads, err := svc.Threads(ctx, g.ID)
+	require.NoError(t, err)
+	live := threads[0]
+	nt, err := svc.StartThread(ctx, g.ID)
+	require.NoError(t, err)
+
+	require.NoError(t, svc.DeleteGroupThread(ctx, live.ID))
+	threads, err = svc.Threads(ctx, g.ID)
+	require.NoError(t, err)
+	require.Len(t, threads, 1)
+	require.Equal(t, nt.ID, threads[0].ID, "the live thread survives the archive delete")
+
+	_, err = svc.GroupThreadTranscript(ctx, live.ID, 0, 10)
+	require.ErrorIs(t, err, store.ErrNotFound, "the deleted chapter no longer browses")
+
+	err = svc.DeleteGroupThread(ctx, nt.ID)
+	require.ErrorIs(t, err, store.ErrLiveThread)
+}
+
 // TestGroupEventName_ComposesLikeSessionEventName pins the composition: the
 // per-group event name is derived from the group id exactly the way the
 // per-session name is (a literal string in two places is how frontend

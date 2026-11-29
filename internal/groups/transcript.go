@@ -24,6 +24,85 @@ import (
 // reply-target scan, and the summary range walk read in.
 const transcriptReadPage = 100
 
+// Live-thread resolution (add-group-threads design D4): the groups service's
+// transcript append resolves-or-mints the group's live thread, so user
+// sends, coordinator lines, webhook deliveries, and task transcripts all
+// inherit the one-live-thread rule at the single choke point.
+
+// resolveLiveThread returns the group's live thread, minting an untitled one
+// when none exists (design D4). A mint that loses the one-live-thread race —
+// store.ErrDuplicate from schema v26's partial unique index — re-resolves
+// the winner that took the slot (the SessionForInbound pattern); exactly one
+// thread results from a race. The caller must hold the group's write lock.
+func (s *Service) resolveLiveThread(ctx context.Context, groupID string) (*store.AgentGroupThread, error) {
+	live, err := s.deps.Store.Groups().LiveThreadByGroup(ctx, groupID)
+	if err == nil {
+		return live, nil
+	}
+	if !errors.Is(err, store.ErrNotFound) {
+		return nil, fmt.Errorf("resolve live thread: %w", err)
+	}
+	minted := &store.AgentGroupThread{GroupID: groupID}
+	if err := s.deps.Store.Groups().InsertThread(ctx, minted); err != nil {
+		// A concurrent surface minted first (design D4): the partial unique
+		// index rejected the second live insert — re-resolve the winner. The
+		// winner must exist: it won the insert ours lost to.
+		if !errors.Is(err, store.ErrDuplicate) {
+			return nil, fmt.Errorf("resolve live thread: %w", err)
+		}
+		winner, werr := s.deps.Store.Groups().LiveThreadByGroup(ctx, groupID)
+		if werr != nil {
+			return nil, fmt.Errorf("resolve live thread: %w", werr)
+		}
+		return winner, nil
+	}
+	return minted, nil
+}
+
+// appendToLive is the transcript append choke point (add-group-threads
+// design D4): every row the service writes resolves-or-mints the group's
+// live thread, stamps the row's ThreadID, and appends. A USER row titles an
+// untitled live thread from its truncated leading text (design D9) — the
+// store's untitled-only guard makes the double-fire safe, and a failed
+// title is cosmetic and never fails the landed append. The caller must hold
+// the group's write lock.
+func (s *Service) appendToLive(ctx context.Context, m *store.AgentGroupMessage) error {
+	live, err := s.resolveLiveThread(ctx, m.GroupID)
+	if err != nil {
+		return err
+	}
+	m.ThreadID = live.ID
+	if err := s.deps.Store.Groups().AppendMessage(ctx, m); err != nil {
+		return err
+	}
+	if m.AuthorKind == store.GroupAuthorKindUser && live.Title == "" {
+		if title := titleFromRowText(payloadText(*m)); title != "" {
+			if err := s.deps.Store.Groups().TitleThread(ctx, live.ID, title); err != nil {
+				slog.Warn("groups: title live thread", "group", m.GroupID, "thread", live.ID, "error", err)
+			}
+		}
+	}
+	return nil
+}
+
+// titleFromRowText derives a thread title from a row's display text — the
+// sessions' titling grammar (agents.titleFromMessage): the first non-empty
+// line, trimmed, truncated to 80 bytes. Empty text (an attachment-only row)
+// titles nothing.
+func titleFromRowText(text string) string {
+	for _, line := range strings.Split(strings.TrimSpace(text), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if len(line) > 80 {
+			line = strings.TrimSpace(line[:80])
+		}
+		return line
+	}
+	return ""
+}
+
 // groupPump is one member session's live copy-back pump.
 type groupPump struct {
 	key       groupKey
@@ -142,13 +221,13 @@ func (s *Service) copyBack(p *groupPump, ev sessions.Event) {
 		TaskID:        taskID,
 		Payload:       payload,
 	}
-	if err := s.deps.Store.Groups().AppendMessage(context.Background(), msg); err != nil {
+	if err := s.appendToLive(context.Background(), msg); err != nil {
 		if !errors.Is(err, store.ErrDuplicate) {
 			slog.Error("groups: copy-back append", "group", p.key.GroupID, "turn", turnKey, "error", err)
 			return
 		}
 		// The turn already has a copied row (retry or regenerate): replace
-		// it in place, keeping its Seq (design D7).
+		// it in place, keeping its Seq and thread assignment (design D7).
 		if err := s.deps.Store.Groups().UpdateMessage(context.Background(), msg); err != nil {
 			slog.Error("groups: copy-back replace", "group", p.key.GroupID, "turn", turnKey, "error", err)
 			return
@@ -181,15 +260,25 @@ func (s *Service) findMessageLocked(ctx context.Context, groupID, messageID stri
 	}
 }
 
-// Transcript returns one window of the group's transcript: the newest limit
-// rows strictly below beforeSeq — or the newest limit rows overall when
-// beforeSeq is 0 — in transcript order. A non-positive limit takes the
-// store's page size.
+// Transcript returns one window of the group's LIVE thread transcript
+// (add-group-threads design D6): the newest limit rows strictly below
+// beforeSeq — or the newest limit rows overall when beforeSeq is 0 — in
+// transcript order. The open group conversation pages the live chapter; a
+// group with no live thread reads as an empty page, not an error. Archived
+// chapters page read-only through GroupThreadTranscript. A non-positive
+// limit takes the store's page size.
 func (s *Service) Transcript(ctx context.Context, groupID string, beforeSeq int64, limit int) ([]store.AgentGroupMessage, error) {
 	if _, err := s.deps.Store.Groups().GroupByID(ctx, groupID); err != nil {
 		return nil, fmt.Errorf("group transcript: %w", err)
 	}
-	rows, err := s.deps.Store.Groups().ListMessages(ctx, groupID, beforeSeq, limit)
+	live, err := s.deps.Store.Groups().LiveThreadByGroup(ctx, groupID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return make([]store.AgentGroupMessage, 0), nil
+		}
+		return nil, fmt.Errorf("group transcript: %w", err)
+	}
+	rows, err := s.deps.Store.Groups().ListMessagesByThread(ctx, live.ID, beforeSeq, limit)
 	if err != nil {
 		return nil, fmt.Errorf("group transcript: %w", err)
 	}

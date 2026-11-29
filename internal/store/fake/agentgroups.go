@@ -86,8 +86,8 @@ func (f agentGroupStore) ListGroups(_ context.Context) ([]store.AgentGroup, erro
 	return out, nil
 }
 
-// DeleteGroup removes the group and its members, transcript, cursors,
-// tasks, and summary; ErrNotFound when absent.
+// DeleteGroup removes the group and its members, transcript, threads,
+// cursors, tasks, and thread-keyed summaries; ErrNotFound when absent.
 func (f agentGroupStore) DeleteGroup(_ context.Context, id string) error {
 	f.s.mu.Lock()
 	defer f.s.mu.Unlock()
@@ -112,7 +112,19 @@ func (f agentGroupStore) DeleteGroup(_ context.Context, id string) error {
 			delete(f.s.agentGroupTasks, taskID)
 		}
 	}
-	delete(f.s.agentGroupSummaries, id)
+	// Summaries are keyed by their owning thread id (schema v26): drop the
+	// group's summaries before their threads leave the map, mirroring the
+	// FK cascade.
+	for threadID := range f.s.agentGroupSummaries {
+		if t, ok := f.s.agentGroupThreads[threadID]; ok && t.GroupID == id {
+			delete(f.s.agentGroupSummaries, threadID)
+		}
+	}
+	for threadID, t := range f.s.agentGroupThreads {
+		if t.GroupID == id {
+			delete(f.s.agentGroupThreads, threadID)
+		}
+	}
 	return nil
 }
 
@@ -259,6 +271,244 @@ func (f agentGroupStore) LastSeq(_ context.Context, groupID string) (int64, erro
 	return msgs[len(msgs)-1].Seq, nil
 }
 
+// Threads
+
+// liveThreadLocked returns the group's live (non-archived) thread — the
+// most recent one (CreatedAt descending, id descending) when several exist,
+// mirroring the sqlite adapter's live read. Caller holds the mutex.
+func (f agentGroupStore) liveThreadLocked(groupID string) (store.AgentGroupThread, bool) {
+	bestID := ""
+	for id, t := range f.s.agentGroupThreads {
+		if t.GroupID != groupID || !t.ArchivedAt.IsZero() {
+			continue
+		}
+		if bestID == "" {
+			bestID = id
+			continue
+		}
+		best := f.s.agentGroupThreads[bestID]
+		if t.CreatedAt.After(best.CreatedAt) || (t.CreatedAt.Equal(best.CreatedAt) && t.ID > best.ID) {
+			bestID = id
+		}
+	}
+	t, ok := f.s.agentGroupThreads[bestID]
+	return t, ok
+}
+
+// ThreadsByGroup returns the group's threads, archived included, most
+// recent first (CreatedAt descending, then id descending). The result is
+// never nil.
+func (f agentGroupStore) ThreadsByGroup(_ context.Context, groupID string) ([]store.AgentGroupThread, error) {
+	f.s.mu.Lock()
+	defer f.s.mu.Unlock()
+
+	out := make([]store.AgentGroupThread, 0)
+	for _, t := range f.s.agentGroupThreads {
+		if t.GroupID == groupID {
+			out = append(out, cloneAgentGroupThread(t))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.After(out[j].CreatedAt)
+		}
+		return out[i].ID > out[j].ID
+	})
+	return out, nil
+}
+
+// LiveThreadByGroup returns the group's live thread; ErrNotFound when the
+// group has none.
+func (f agentGroupStore) LiveThreadByGroup(_ context.Context, groupID string) (*store.AgentGroupThread, error) {
+	f.s.mu.Lock()
+	defer f.s.mu.Unlock()
+
+	live, ok := f.liveThreadLocked(groupID)
+	if !ok {
+		return nil, fmt.Errorf("get live group thread %s: %w", groupID, store.ErrNotFound)
+	}
+	out := cloneAgentGroupThread(live)
+	return &out, nil
+}
+
+// ThreadByID returns the thread with the given ID; ErrNotFound when absent.
+func (f agentGroupStore) ThreadByID(_ context.Context, id string) (*store.AgentGroupThread, error) {
+	f.s.mu.Lock()
+	defer f.s.mu.Unlock()
+
+	t, ok := f.s.agentGroupThreads[id]
+	if !ok {
+		return nil, fmt.Errorf("get group thread %s: %w", id, store.ErrNotFound)
+	}
+	out := cloneAgentGroupThread(t)
+	return &out, nil
+}
+
+// InsertThread stores a new thread, assigning ID and stamping CreatedAt
+// when empty. A live insert for a group that already holds one is the
+// lost-mint duplicate (schema v26's partial unique index); archived inserts
+// never conflict.
+func (f agentGroupStore) InsertThread(_ context.Context, t *store.AgentGroupThread) error {
+	f.s.mu.Lock()
+	defer f.s.mu.Unlock()
+
+	if t.ID == "" {
+		t.ID = nextID()
+	}
+	if _, ok := f.s.agentGroupThreads[t.ID]; ok {
+		return fmt.Errorf("insert group thread %s: %w", t.ID, store.ErrDuplicate)
+	}
+	if t.CreatedAt.IsZero() {
+		t.CreatedAt = nowUTC()
+	}
+	if t.ArchivedAt.IsZero() {
+		if _, ok := f.liveThreadLocked(t.GroupID); ok {
+			return fmt.Errorf("insert group thread %s: %w", t.ID, store.ErrDuplicate)
+		}
+	}
+	f.s.agentGroupThreads[t.ID] = cloneAgentGroupThread(*t)
+	return nil
+}
+
+// StartThread begins a chapter: the group's live thread (if any) stamps
+// archived, the untitled seed mints live, and every member's acceptance
+// cursor re-baselines (ThroughSeq 0, SummaryVersion 0). The stamp runs
+// strictly before the mint so the one-live-thread invariant never shows two
+// live rows. The outgoing chapter keeps its summary; member sessions are
+// untouched. ErrNotFound when the group is absent.
+func (f agentGroupStore) StartThread(_ context.Context, groupID string, seed *store.AgentGroupThread) (*store.AgentGroupThread, error) {
+	f.s.mu.Lock()
+	defer f.s.mu.Unlock()
+
+	if _, ok := f.s.agentGroups[groupID]; !ok {
+		return nil, fmt.Errorf("start group thread %s: %w", groupID, store.ErrNotFound)
+	}
+	if seed == nil {
+		seed = &store.AgentGroupThread{}
+	}
+	if seed.GroupID == "" {
+		seed.GroupID = groupID
+	}
+	seed.Title = "" // the successor is untitled until its first user message (design D9)
+
+	// Stamp FIRST: the outgoing thread leaving the live set can never
+	// violate the one-live-thread rule, and a group without a live thread
+	// is the documented no-op.
+	now := nowUTC()
+	for id, t := range f.s.agentGroupThreads {
+		if t.GroupID == groupID && t.ArchivedAt.IsZero() {
+			t.ArchivedAt = now
+			f.s.agentGroupThreads[id] = t
+		}
+	}
+	// The partial unique index's guard: a live row still standing after
+	// the stamp is the lost-mint duplicate.
+	if _, ok := f.liveThreadLocked(groupID); ok {
+		return nil, fmt.Errorf("start group thread %s: %w", groupID, store.ErrDuplicate)
+	}
+	if seed.ID == "" {
+		seed.ID = nextID()
+	}
+	if _, ok := f.s.agentGroupThreads[seed.ID]; ok {
+		return nil, fmt.Errorf("start group thread %s: %w", groupID, store.ErrDuplicate)
+	}
+	if seed.CreatedAt.IsZero() {
+		seed.CreatedAt = nowUTC()
+	}
+	f.s.agentGroupThreads[seed.ID] = cloneAgentGroupThread(*seed)
+
+	// Re-baseline the members' cursors so the next packet covers the new
+	// thread from its beginning (design D5).
+	for pair, c := range f.s.agentGroupContexts {
+		if pair.GroupID == groupID {
+			c.ThroughSeq = 0
+			c.SummaryVersion = 0
+			f.s.agentGroupContexts[pair] = c
+		}
+	}
+	out := cloneAgentGroupThread(*seed)
+	return &out, nil
+}
+
+// TitleThread sets the thread's title only while it is currently untitled —
+// the idempotent guard keeps the first user message's title (design D9).
+// ErrNotFound when absent; an already-titled thread is the documented
+// no-op success.
+func (f agentGroupStore) TitleThread(_ context.Context, threadID, title string) error {
+	f.s.mu.Lock()
+	defer f.s.mu.Unlock()
+
+	t, ok := f.s.agentGroupThreads[threadID]
+	if !ok {
+		return fmt.Errorf("title group thread %s: %w", threadID, store.ErrNotFound)
+	}
+	if t.Title != "" {
+		return nil
+	}
+	t.Title = title
+	f.s.agentGroupThreads[threadID] = t
+	return nil
+}
+
+// DeleteThread removes the thread row and all its messages; ErrNotFound
+// when absent, store.ErrLiveThread when the thread is the group's live one.
+// The summary cascades with the thread (schema v26's ON DELETE CASCADE).
+func (f agentGroupStore) DeleteThread(_ context.Context, threadID string) error {
+	f.s.mu.Lock()
+	defer f.s.mu.Unlock()
+
+	t, ok := f.s.agentGroupThreads[threadID]
+	if !ok {
+		return fmt.Errorf("delete group thread %s: %w", threadID, store.ErrNotFound)
+	}
+	if t.ArchivedAt.IsZero() {
+		return fmt.Errorf("delete group thread %s: %w", threadID, store.ErrLiveThread)
+	}
+	msgs := f.s.agentGroupMessages[t.GroupID]
+	kept := make([]store.AgentGroupMessage, 0, len(msgs))
+	for _, m := range msgs {
+		if m.ThreadID != threadID {
+			kept = append(kept, m)
+		}
+	}
+	f.s.agentGroupMessages[t.GroupID] = kept
+	delete(f.s.agentGroupSummaries, threadID)
+	delete(f.s.agentGroupThreads, threadID)
+	return nil
+}
+
+// ListMessagesByThread returns one window of one thread's transcript — the
+// same newest-window semantics as ListMessages, filtered to that thread's
+// rows. Unknown threads read as an empty (not nil) window.
+func (f agentGroupStore) ListMessagesByThread(_ context.Context, threadID string, beforeSeq int64, limit int) ([]store.AgentGroupMessage, error) {
+	f.s.mu.Lock()
+	defer f.s.mu.Unlock()
+
+	out := make([]store.AgentGroupMessage, 0)
+	t, ok := f.s.agentGroupThreads[threadID]
+	if !ok {
+		return out, nil
+	}
+	for _, m := range f.s.agentGroupMessages[t.GroupID] {
+		if m.ThreadID != threadID {
+			continue
+		}
+		if beforeSeq > 0 && m.Seq >= beforeSeq {
+			continue
+		}
+		out = append(out, cloneAgentGroupMessage(m))
+	}
+	// Newest window first, replayed in ascending order.
+	sort.Slice(out, func(i, j int) bool { return out[i].Seq > out[j].Seq })
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	return out, nil
+}
+
 // Cursors
 
 // GetCursor returns one member's acceptance cursor; ErrNotFound when the
@@ -371,26 +621,41 @@ func (f agentGroupStore) ListOpenTasks(_ context.Context) ([]store.AgentGroupTas
 
 // Summaries
 
-// GetSummary returns the group's transcript summary; ErrNotFound when none
-// exists yet.
+// GetSummary returns the group's transcript summary — its live thread's
+// summary since schema v26 (add-group-threads design D5): the summary key
+// is the thread. ErrNotFound when none exists yet or the group has no live
+// thread.
 func (f agentGroupStore) GetSummary(_ context.Context, groupID string) (*store.AgentGroupSummary, error) {
 	f.s.mu.Lock()
 	defer f.s.mu.Unlock()
 
-	sum, ok := f.s.agentGroupSummaries[groupID]
+	live, ok := f.liveThreadLocked(groupID)
 	if !ok {
 		return nil, fmt.Errorf("get group summary %s: %w", groupID, store.ErrNotFound)
 	}
+	sum, ok := f.s.agentGroupSummaries[live.ID]
+	if !ok {
+		return nil, fmt.Errorf("get group summary %s: %w", groupID, store.ErrNotFound)
+	}
+	sum.GroupID = groupID
+	sum.ThreadID = live.ID
 	return &sum, nil
 }
 
-// SaveSummary upserts the group's transcript summary; the caller owns the
-// versioning.
+// SaveSummary upserts the group's transcript summary onto the group's live
+// thread (sum.GroupID names the group); the caller owns the versioning.
+// ErrNotFound when the group has no live thread — the append choke point
+// resolves-or-mints it before any turn can produce a summary.
 func (f agentGroupStore) SaveSummary(_ context.Context, sum *store.AgentGroupSummary) error {
 	f.s.mu.Lock()
 	defer f.s.mu.Unlock()
 
-	f.s.agentGroupSummaries[sum.GroupID] = *sum
+	live, ok := f.liveThreadLocked(sum.GroupID)
+	if !ok {
+		return fmt.Errorf("save group summary %s: %w", sum.GroupID, store.ErrNotFound)
+	}
+	sum.ThreadID = live.ID
+	f.s.agentGroupSummaries[live.ID] = *sum
 	return nil
 }
 
@@ -413,6 +678,10 @@ func cloneAgentGroupTask(in store.AgentGroupTask) store.AgentGroupTask {
 
 func cloneAgentGroup(in store.AgentGroup) store.AgentGroup {
 	in.LeadAgentID = cloneStringPtr(in.LeadAgentID)
+	return in
+}
+
+func cloneAgentGroupThread(in store.AgentGroupThread) store.AgentGroupThread {
 	return in
 }
 

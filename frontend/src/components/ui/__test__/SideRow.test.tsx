@@ -135,9 +135,10 @@ describe("SideRow two-line variant (chat-session-previews design D1)", () => {
 
     const grown = rowEl(twoLine.container);
 
-    // The row swaps its fixed 30px for the py-based height; the tint
-    // grammar is untouched.
+    // The row swaps its fixed 30px for the ~38px two-line minimum
+    // (refine-roster-space-search design D2); the tint grammar is untouched.
     expect(grown.className).not.toContain("h-[30px]");
+    expect(grown.className).toContain("min-h-[38px]");
     expect(grown.className).toContain("py-1");
     expect(grown.className).toContain("items-center");
     expect(grown.className).toContain("gap-2");

@@ -23,24 +23,23 @@ type TurnView interface {
 // Runtime is the slice of the agent runtime the channel drives
 // (add-telegram-channel design D5/D6): live-thread resolution (the inbound
 // seam the other entry surfaces share, adopt-single-thread-per-agent
-// design D3), thread archiving (/new, design D4/D5), turn submission with
-// an explicit origin, live subscriptions, the busy probe, cancellation, and
-// approval resolution. The agents manager satisfies it structurally.
+// design D3), fresh-thread minting (/new, refine-roster-session-history
+// "New chat starts a thread"), turn submission with an explicit origin,
+// live subscriptions, the busy probe, cancellation, and approval
+// resolution. The agents manager satisfies it structurally.
 type Runtime interface {
-	// SessionForInbound resolves the agent's live thread for an inbound
-	// trigger (adopt-single-thread-per-agent design D3): the live thread
-	// returns as-is, a missing one is minted untitled, and a concurrent
-	// surface's mint wins the race — the chat and the desktop share one
-	// conversation per agent. store.ErrNotFound when the agent does not
-	// exist.
+	// SessionForInbound resolves the agent's most recently active live
+	// thread for an inbound trigger (adopt-single-thread-per-agent design
+	// D3; several live sessions per agent may coexist since schema v27): the
+	// most recent live thread returns as-is, a missing one is minted
+	// untitled. store.ErrNotFound when the agent does not exist.
 	SessionForInbound(ctx context.Context, agentID string) (sessions.Session, error)
-	// ArchiveSession archives the agent's live thread — /new's operation
-	// (adopt-single-thread-per-agent design D4/D5): guarded against a turn
-	// in flight (agents.ErrArchiveBusy, or agents.ErrArchiveApprovalPending
-	// naming the parked approval — the archived state stays intact on a
-	// refusal), tidied best-effort, nothing deleted. The result's note
-	// carries the tidy-flush outcome.
-	ArchiveSession(ctx context.Context, agentID string) (agents.ArchiveResult, error)
+	// StartSession mints the agent's fresh live thread — /new's operation
+	// (refine-roster-session-history "New chat starts a thread"): a new
+	// untitled live session is created immediately, nothing is archived or
+	// refused, and the runtime titles it from its first message.
+	// store.ErrNotFound when the agent does not exist.
+	StartSession(ctx context.Context, agentID string) (sessions.Session, error)
 	// Submit dispatches one turn and returns promptly while it runs in the
 	// background; ErrTurnInProgress when the session already has a turn in
 	// flight.

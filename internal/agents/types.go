@@ -1,6 +1,8 @@
 package agents
 
-import "errors"
+import (
+	"errors"
+)
 
 // ContextUsage is a session's context-window fill state: tokens used by the
 // working context relative to the model's declared context limit. Used is
@@ -52,16 +54,6 @@ var (
 	// restart. The pending state is left intact; the card resolves expired
 	// client-side (design D3).
 	ErrInputNotPending = errors.New("no pending browser input for this interrupt")
-	// ErrArchiveBusy is returned by ArchiveSession when the agent's live
-	// thread has a turn in flight (adopt-single-thread-per-agent design D4,
-	// the delete precedent). The archived state is left intact; the caller
-	// retries after the turn completes.
-	ErrArchiveBusy = errors.New("the live thread has a turn in flight")
-	// ErrArchiveApprovalPending is returned by ArchiveSession when the
-	// agent's live thread is parked on a pending approval — the distinct
-	// "waiting on you" refusal (design D4). The wrapped error names the
-	// approval's command; the archived state is left intact.
-	ErrArchiveApprovalPending = errors.New("the live thread is waiting on a pending approval")
 	// ErrCompactBusy is returned by CompactSession when the session has a
 	// turn in flight (spec agent-runtime "Manual compaction": the boundary
 	// would slice a live turn). The log and the checkpoint are left intact;
@@ -69,24 +61,21 @@ var (
 	ErrCompactBusy = errors.New("the session has a turn in flight")
 	// ErrCompactApprovalPending is returned by CompactSession when the
 	// session's turn is parked on a pending approval — the distinct
-	// "waiting on you" refusal (the archive guard's two flavors). The
+	// "waiting on you" refusal (the delete guard's two flavors). The
 	// wrapped error names the approval's command; the log and the checkpoint
 	// are left intact.
 	ErrCompactApprovalPending = errors.New("the session is waiting on a pending approval")
+	// ErrResumeLive is returned by ResumeSession when the target session is
+	// already live (refine-roster-session-history spec "Resume unarchives a
+	// thread", the 2026-11-21 multi-live revision): there is nothing to
+	// resume and nothing changes.
+	ErrResumeLive = errors.New("the session is already live")
+	// ErrSessionArchived is returned by Send and Regenerate when the target
+	// session is archived (refine-roster-session-history spec "Archived
+	// threads accept no turns"): archived threads accept no turns on any
+	// surface, and the refusal mutates nothing.
+	ErrSessionArchived = errors.New("the session is archived")
 )
-
-// ArchiveResult is one ArchiveSession's outcome (adopt-single-thread-per-
-// agent design D5): whether the tidy flush ran and the note describing what
-// the caller may surface — the flush's result, or why it was skipped. The
-// archive itself always proceeded when err is nil.
-type ArchiveResult struct {
-	// Flushed reports whether the tidy flush summarized the thread's history
-	// into a compaction checkpoint.
-	Flushed bool
-	// Note is the human-readable flush outcome — success note or skip
-	// reason. Empty never.
-	Note string
-}
 
 // CompactResult is one CompactSession's outcome (add-manual-compaction
 // design D1): whether a compaction ran and the note describing what the

@@ -138,7 +138,7 @@ func newStore(db *sql.DB, dataDir string) *Store {
 	s := &Store{db: db}
 	locks := newServerLocks()
 	s.agents = &agentStore{db}
-	s.sessions = &sessionsStore{db}
+	s.sessions = &sessionsStore{e: db, parent: s}
 	s.providers = &providerStore{db}
 	s.mcp = &mcpServerStore{db}
 	s.mcpTokens = &mcpOAuthTokenStore{e: db, locks: locks}
@@ -159,7 +159,7 @@ func newStore(db *sql.DB, dataDir string) *Store {
 	s.templates = store.NewDocumentTemplateStore(dataDir)
 	s.models = &providerModelStore{db}
 	s.memory = &memoryStore{db}
-	s.groups = &agentGroupStore{db}
+	s.groups = &agentGroupStore{e: db, parent: s}
 	s.vault = &vaultItemStore{db}
 	s.notifs = &notificationSettingsStore{db}
 	s.webhooks = &webhookStore{db}

@@ -57,10 +57,13 @@ export interface PanelStoreState {
   close: (id: string) => void;
 
   /**
-   * Closes every tab whose identity is in `identities` — the deleted-subject
-   * sweep (add-buddy-panel): the chat store's init() is the agents-list
-   * refresh seam, and a buddy tab whose agent is missing from the fresh list
-   * is stale content — the agent, and every row the tab would read, is gone
+   * Closes every tab whose identity is in `identities` — the kit side of
+   * the chat store's deleted-agent sweep (introduced by add-buddy-panel,
+   * generalized by refine-right-bar-agent-home design D4): the chat store's
+   * init() re-reads the all-agents list — the one seam a deletion reaches —
+   * and reads the open tabs' kind + payload there to decide which
+   * agent-scoped tabs are stale: their subject agent is missing from the
+   * fresh list, so the agent, and every row the tab would read, is gone
    * (the spec's "the tab SHALL close or re-scope when its agent is
    * deleted"). The kit stays feature-agnostic: the caller derives the
    * identities from the open tabs in its own grammar and hands them over;

@@ -14,6 +14,7 @@ import type {
   AgentGroupMember,
   AgentGroupMessage,
   AgentGroupTask,
+  AgentGroupThread,
   GatewaySettings,
   Hook,
   HookExecution,
@@ -291,7 +292,8 @@ function makeGroupMember(): AgentGroupMember {
   return { GroupID: "g1", AgentID: "a1", AddedAt: "2026-01-01T00:00:00Z" };
 }
 
-/** One transcript row (add-agent-groups D1). */
+/** One transcript row (add-agent-groups D1; add-group-threads stamps the
+ * owning thread on every row). */
 function makeGroupMessage(): AgentGroupMessage {
   return {
     GroupID: "g1",
@@ -302,7 +304,20 @@ function makeGroupMessage(): AgentGroupMessage {
     AuthorAgentID: null,
     TaskID: null,
     Payload: JSON.stringify({ text: "hello" }),
+    ThreadID: "th-live",
     OccurredAt: "2026-01-01T00:00:00Z",
+  };
+}
+
+/** One chapter row (add-group-threads D1): the zero-time ArchivedAt reads a
+ * live thread, the Session mapping precedent. */
+function makeGroupThread(id: string = "th-live"): AgentGroupThread {
+  return {
+    ID: id,
+    GroupID: "g1",
+    Title: "first question",
+    CreatedAt: "2026-01-01T00:00:00Z",
+    ArchivedAt: "0001-01-01T00:00:00Z",
   };
 }
 
@@ -362,7 +377,8 @@ interface MockTransport {
   active(name: string): number;
   chat: {
     CreateSession: MockFn;
-    ArchiveSession: MockFn;
+    StartSession: MockFn;
+    ResumeSession: MockFn;
     CompactSession: MockFn;
     Send: MockFn;
     Cancel: MockFn;
@@ -428,6 +444,10 @@ interface MockTransport {
     RemoveMember: MockFn;
     SetLead: MockFn;
     TranscriptPage: MockFn;
+    Threads: MockFn;
+    StartThread: MockFn;
+    GroupThreadTranscript: MockFn;
+    DeleteGroupThread: MockFn;
     Tasks: MockFn;
     Send: MockFn;
     StopTask: MockFn;
@@ -466,10 +486,27 @@ function makeTransport(): MockTransport {
 
       return session;
     }),
-    ArchiveSession: vi.fn(async (agentID: string) => {
-      calls.push(`chat.ArchiveSession:${agentID}`);
+    StartSession: vi.fn(async (agentID: string) => {
+      calls.push(`chat.StartSession:${agentID}`);
 
-      return { flushed: true, note: "" };
+      const session: Session = {
+        ID: "started-1",
+        AgentID: agentID,
+        Title: "",
+        Model: "",
+        Effort: "",
+        CreatedAt: new Date().toISOString(),
+        LastActivityAt: new Date().toISOString(),
+        ArchivedAt: "0001-01-01T00:00:00Z",
+        Preview: "",
+      };
+
+      return session;
+    }),
+    ResumeSession: vi.fn(async (_agentID: string, _sessionID: string) => {
+      return {
+        live: {} as Session,
+      };
     }),
     CompactSession: vi.fn(async (_sessionID: string) => {
       return { compacted: true, note: "" };
@@ -899,6 +936,19 @@ function makeTransport(): MockTransport {
     TranscriptPage: vi.fn(async (): Promise<AgentGroupMessage[] | null> => [
       makeGroupMessage(),
     ]),
+    Threads: vi.fn(async (): Promise<AgentGroupThread[] | null> => [
+      makeGroupThread(),
+    ]),
+    StartThread: vi.fn(
+      async (_groupID: string): Promise<AgentGroupThread | null> =>
+        makeGroupThread("th-new")
+    ),
+    GroupThreadTranscript: vi.fn(
+      async (): Promise<AgentGroupMessage[] | null> => [makeGroupMessage()]
+    ),
+    DeleteGroupThread: vi.fn(
+      async (_threadID: string): Promise<void> => undefined
+    ),
     Tasks: vi.fn(async (): Promise<AgentGroupTask[] | null> => [
       makeGroupTask(),
     ]),
@@ -1695,6 +1745,22 @@ describe("client wrapper", () => {
         makeGroupTask(),
       ]);
       expect(t.groups.Tasks).toHaveBeenCalledWith("g1");
+
+      // The thread reads (add-group-threads tasks 3.1): the listing nulls to
+      // empty through unwrap, the archived page routes by thread id.
+      await expect(client.groups.threads("g1")).resolves.toEqual([
+        makeGroupThread(),
+      ]);
+      expect(t.groups.Threads).toHaveBeenCalledWith("g1");
+
+      await expect(
+        client.groups.groupThreadTranscript("th-arch", 0, 60)
+      ).resolves.toEqual([makeGroupMessage()]);
+      expect(t.groups.GroupThreadTranscript).toHaveBeenCalledWith(
+        "th-arch",
+        0,
+        60
+      );
     });
 
     it("routes the group writes verbatim", async () => {
@@ -1727,6 +1793,16 @@ describe("client wrapper", () => {
 
       await client.groups.setLead("g1", "a1");
       expect(t.groups.SetLead).toHaveBeenCalledWith("g1", "a1");
+
+      // The chapter-boundary writes (add-group-threads tasks 3.1): the mint
+      // resolves the successor, the delete routes by thread id.
+      await expect(client.groups.startThread("g1")).resolves.toEqual(
+        makeGroupThread("th-new")
+      );
+      expect(t.groups.StartThread).toHaveBeenCalledWith("g1");
+
+      await client.groups.deleteGroupThread("th-arch");
+      expect(t.groups.DeleteGroupThread).toHaveBeenCalledWith("th-arch");
     });
 
     it("routes the send binding with the request shape", async () => {

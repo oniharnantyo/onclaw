@@ -1,6 +1,9 @@
 /**
  * Cross-menu navigation state (shared contract): which menu is active and an
- * optional "open this agent's chat" target set by the agents/settings menus.
+ * optional "open this agent's chat" target raised by cross-menu consumers —
+ * the chat roster's create flow, the scheduler rows, the webhook deliveries
+ * modal, and the notification deep links (refine-right-bar-agent-home D7
+ * retired the agents menu, so it no longer writes this store).
  * App.tsx reads `menu` for routing; the chat view consumes `chatTarget` and
  * clears it once handled. The nav rail's hidden preference lives here too,
  * because two distant consumers render from it: the shell sizes the rail
@@ -10,7 +13,11 @@
  */
 import { create, type StoreApi } from "zustand";
 
-export type Menu = "chat" | "agents" | "schedules" | "knowledge" | "settings";
+// refine-right-bar-agent-home design D7: no "agents" destination — chat,
+// schedules, knowledge, and settings are the only menus; the configuration
+// surfaces the agents menu hosted are reachable from the chat column and
+// the agent home.
+export type Menu = "chat" | "schedules" | "knowledge" | "settings";
 
 export interface ChatTarget {
   /** The agent whose chat to open; absent when the target is a group. */

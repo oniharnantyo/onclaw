@@ -18,10 +18,17 @@ import {
 } from "../../../../bindings/github.com/oniharnantyo/buddies/internal/sessions/models";
 import type {
   Agent,
+  AgentGroup,
+  AgentGroupMember,
+  AgentGroupMessage,
+  AgentGroupTask,
+  AgentGroupThread,
   Session,
 } from "../../../../bindings/github.com/oniharnantyo/buddies/internal/store/models";
+import type { GroupEvent } from "../../../../bindings/github.com/oniharnantyo/buddies/internal/services/models";
 import type { Client } from "../../../lib/client";
 import type { TurnsChangedEvent } from "../../../lib/events";
+import { dismissToast, getToasts } from "../../../lib/toasts";
 import { useNavStore } from "../../../stores/nav";
 import ChatView from "../index";
 import { SessionRail } from "../components/SessionRail";
@@ -118,7 +125,81 @@ const sessionC: Session = {
   Preview: "",
 };
 
+// a1's archived history (refine-roster-session-history): the read-only
+// browsing surface's target. Its activity predates the live thread's —
+// the bare agent selection resolves the newest row as live, so the
+// archived row must never outrank it.
+const sessionD: Session = {
+  ID: "sD",
+  AgentID: "a1",
+  Title: "Old dust",
+  Model: "",
+  Effort: "",
+  CreatedAt: "2026-01-01T12:00:00Z",
+  LastActivityAt: "2026-01-01T12:00:00Z",
+  ArchivedAt: "2026-01-04T00:00:00Z",
+  Preview: "",
+};
+
 let sessions: Session[];
+
+// The group fixtures (add-group-threads task 4.2): one open group whose
+// listing holds the live chapter first and an archived chapter behind it,
+// plus the two transcript pages the mocked reads serve. Suites re-point
+// them per scenario (the store suite's fixture grammar).
+const groupFixture: AgentGroup = {
+  ID: "g1",
+  Name: "research",
+  Title: "Research",
+  Instructions: "study things",
+  LeadAgentID: "a1",
+  Archived: false,
+  Revision: 1,
+  CreatedAt: "2026-01-01T00:00:00Z",
+  UpdatedAt: "2026-01-01T00:00:00Z",
+};
+
+let groupThreadsListing: AgentGroupThread[];
+
+let groupLivePage: AgentGroupMessage[];
+
+let groupArchivedPage: AgentGroupMessage[];
+
+/** A thread row: the zero-time ArchivedAt reads a live thread (the Session
+ * mapping precedent). */
+function threadRow(
+  id: string,
+  archivedAt: string = "0001-01-01T00:00:00Z",
+  title: string = ""
+): AgentGroupThread {
+  return {
+    ID: id,
+    GroupID: "g1",
+    Title: title,
+    CreatedAt: "2026-01-01T00:00:00Z",
+    ArchivedAt: archivedAt,
+  };
+}
+
+/** A group transcript row (the shared projection's input; the payload's
+ * text is what the transcript renders). */
+function groupMessageRow(
+  overrides: Partial<AgentGroupMessage>
+): AgentGroupMessage {
+  return {
+    GroupID: "g1",
+    MessageID: "m1",
+    Seq: 1,
+    Kind: "message",
+    AuthorKind: "user",
+    AuthorAgentID: null,
+    TaskID: null,
+    Payload: JSON.stringify({ text: "hello" }),
+    ThreadID: "th-live",
+    OccurredAt: "2026-01-01T00:00:00Z",
+    ...overrides,
+  };
+}
 
 interface TranscriptMap {
   [sessionID: string]: SessionEvent[];
@@ -166,14 +247,29 @@ type MockedClient = Client & {
     unsubscribe: MockFn;
     turnState: MockFn;
     contextUsage: MockFn;
+    resumeSession: MockFn;
+    deleteSession: MockFn;
   };
   settings: {
     providers: MockFn;
     skills: MockFn;
   };
+  groups: {
+    list: MockFn;
+    get: MockFn;
+    members: MockFn;
+    transcriptPage: MockFn;
+    tasks: MockFn;
+    threads: MockFn;
+    startThread: MockFn;
+    groupThreadTranscript: MockFn;
+    deleteGroupThread: MockFn;
+    onGroupEvent: MockFn;
+  };
   events: {
     onSchedulesChanged: MockFn;
     onTurnsChanged: MockFn;
+    onGroupsChanged: MockFn;
   };
 };
 
@@ -195,14 +291,9 @@ function makeClient(): MockedClient {
       allSessions: vi.fn(async (): Promise<Session[]> => sessions),
       runningSessions: vi.fn(async (): Promise<string[]> => []),
       createSession: vi.fn(),
-      // The roster's new-chat control archives the live thread (adopt-
-      // single-thread-per-agent design D4/D5); the flow tests below drive it.
-      archiveSession: vi.fn(
-        async (): Promise<{ flushed: boolean; note: string }> => ({
-          flushed: true,
-          note: "",
-        })
-      ),
+      // The /new routing assertion reads the agent path's seam (design D8:
+      // the group open keeps it OUT).
+      archiveSession: vi.fn(),
       send: vi.fn(async (_sessionID: string, _message: string) => {
         turnSeq += 1;
 
@@ -226,6 +317,11 @@ function makeClient(): MockedClient {
       unsubscribe: vi.fn(async () => undefined),
       turnState: vi.fn(async () => ({ busy: false, turn_id: "" })),
       contextUsage: vi.fn(async () => usageResult),
+      // The archived surface's seams (refine-roster-session-history tasks
+      // 5.2/5.3): the banner's resume-by-swap and the store's delete both
+      // resolve through these.
+      resumeSession: vi.fn(),
+      deleteSession: vi.fn(async () => undefined),
     },
     settings: {
       providers: vi.fn(async () => [
@@ -235,6 +331,40 @@ function makeClient(): MockedClient {
         { Name: "search", Description: "Web search", Enabled: true },
         { Name: "hidden", Description: "", Enabled: false },
       ]),
+    },
+    // The group-thread suites' surface (add-group-threads task 4.2): the
+    // reads serve the fixture pages/listings above, the writes are vi.fn()s
+    // the scenarios point at resolutions or refusals.
+    groups: {
+      list: vi.fn(async (): Promise<AgentGroup[]> => []),
+      get: vi.fn(
+        async (id: string): Promise<AgentGroup> => ({ ...groupFixture, ID: id })
+      ),
+      members: vi.fn(async (): Promise<AgentGroupMember[]> => []),
+      transcriptPage: vi.fn(
+        async (
+          _groupID: string,
+          _beforeSeq: number,
+          _limit: number
+        ): Promise<AgentGroupMessage[]> => groupLivePage
+      ),
+      tasks: vi.fn(async (): Promise<AgentGroupTask[]> => []),
+      threads: vi.fn(
+        async (): Promise<AgentGroupThread[]> => groupThreadsListing
+      ),
+      startThread: vi.fn(),
+      groupThreadTranscript: vi.fn(
+        async (
+          _threadID: string,
+          _beforeSeq: number,
+          _limit: number
+        ): Promise<AgentGroupMessage[]> => groupArchivedPage
+      ),
+      deleteGroupThread: vi.fn(async (): Promise<void> => undefined),
+      onGroupEvent: vi.fn(
+        (_groupID: string, _handler: (event: GroupEvent) => void) =>
+          (): void => undefined
+      ),
     },
     // The view subscribes to schedules:changed and wires the running dots
     // on mount (design D10, add-grouped-session-rail D2); neither suite
@@ -246,6 +376,9 @@ function makeClient(): MockedClient {
       onTurnsChanged: vi.fn(
         (_handler: (event: TurnsChangedEvent) => void) => (): void => undefined
       ),
+      // The groups wiring rides the mount (add-agent-groups design D9,
+      // connectGroups); the suites never fire it.
+      onGroupsChanged: vi.fn((_handler: () => void) => (): void => undefined),
       // The takeover availability store registers its gateway-presence
       // subscription at import time (add-client-takeover task 4.1).
       onClientPresence: vi.fn((): (() => void) => () => undefined),
@@ -297,6 +430,18 @@ function resetStore(): void {
     activeAgentID: null,
     sessions: [],
     activeSessionID: null,
+    // The group surface resets with everything else (the group-thread
+    // suites open groups): no group open, no cached listings, the live
+    // view (add-group-threads tasks 3.1).
+    groups: [],
+    activeGroupID: null,
+    groupMembers: [],
+    groupMessages: [],
+    groupTasks: [],
+    busyGroups: new Set<string>(),
+    groupRecipient: null,
+    groupThreads: {},
+    viewedGroupThreadID: null,
     entries: [],
     usage: null,
     loadingSession: false,
@@ -319,9 +464,37 @@ beforeEach(() => {
     sA: [ev(Kind.KindUserMessage, { text: "hello A", id: "evt-a1" })],
     sB: [ev(Kind.KindUserMessage, { text: "hello B", id: "evt-b1" })],
     sC: [ev(Kind.KindUserMessage, { text: "hello C", id: "evt-c1" })],
+    sD: [ev(Kind.KindUserMessage, { text: "hello D", id: "evt-d1" })],
   };
   usageResult = { used: 10000, limit: 200000 };
+  // The group-thread fixtures (add-group-threads task 4.2): the listing
+  // reads live first, the archived chapter ("first chapter") behind it; the
+  // pages carry authored rows each. Suites re-point them per scenario.
+  groupThreadsListing = [
+    threadRow("th-live"),
+    threadRow("th-arch-1", "2026-03-01T00:00:00Z", "first chapter"),
+  ];
+  groupLivePage = [groupMessageRow({})];
+  groupArchivedPage = [
+    groupMessageRow({
+      MessageID: "am1",
+      Seq: 5,
+      ThreadID: "th-arch-1",
+      Payload: JSON.stringify({ text: "archived question" }),
+    }),
+    groupMessageRow({
+      MessageID: "am2",
+      Seq: 6,
+      ThreadID: "th-arch-1",
+      AuthorKind: "agent",
+      AuthorAgentID: "a1",
+      Payload: JSON.stringify({ text: "archived answer" }),
+    }),
+  ];
   liveHandler = null;
+  // The banner's flush-note toast outlives a test's real 3.2s timer would —
+  // clear the module store so assertions never read a previous case's toast.
+  for (const t of getToasts()) dismissToast(t.id);
 });
 
 describe("ChatView", () => {
@@ -524,28 +697,16 @@ describe("ChatView", () => {
     expect(screen.getByTestId("transcript").textContent).toContain("hello C");
   });
 
-  it("opens a fresh chat from the roster row's new-chat control without minting a session", async () => {
-    // The row's inline control archives the agent's live thread (adopt-
-    // single-thread-per-agent design D4/D5) — nothing is minted; the view
-    // clears to the empty fresh-chat state and the send path mints the
-    // fresh thread on the first send.
+  it("renders roster rows without the retired new-chat control (refine-roster-space-search design D5)", async () => {
+    // The per-row new-chat control is retired — the composer's `/new`
+    // command is the fresh-thread path (store.newChat backs it, its guards
+    // living in the conversations slice). Row activation still switches
+    // the conversation; the preceding case covers it, so this one only
+    // pins the retired control's absence in the mounted island.
     await renderChatWithRail();
     await screen.findByTestId("agent-row-a1");
-    await act(async () => {
-      fireEvent.click(screen.getByTestId("agent-new-chat-a1"));
-    });
-    await waitFor(() =>
-      expect(mockedClient.chat.archiveSession).toHaveBeenCalledWith("a1")
-    );
-    expect(mockedClient.chat.createSession).not.toHaveBeenCalled();
-    expect(useChatStore.getState().activeSessionID).toBeNull();
-    // The transcript opens in the empty fresh-chat state (the identity
-    // greeting — enhance-chat-empty-state).
-    await waitFor((): void => {
-      expect(screen.getByTestId("transcript").textContent).toContain(
-        "How can I help you today?"
-      );
-    });
+
+    expect(screen.queryByTestId(/^agent-new-chat-/)).toBeNull();
   });
 
   it("shows the empty state when no agents exist", async () => {
@@ -579,6 +740,411 @@ describe("ChatView", () => {
         UpdatedAt: "2026-01-01T00:00:00Z",
       });
     }
+  });
+
+  describe("archived session browsing (refine-roster-session-history tasks 5.1–5.3)", () => {
+    /** Seeds a1's archived history and opens it read-only through the same
+     * selection seam the rail's archived child click drives (design D4). */
+    async function openArchived(): Promise<void> {
+      sessions = [sessionA, sessionB, sessionD, sessionC];
+
+      await renderChat();
+      await screen.findByTestId("transcript");
+
+      await act(async () => {
+        await useChatStore.getState().selectAgent("a1", "sD");
+      });
+
+      await waitFor(() =>
+        expect(useChatStore.getState().activeSessionID).toBe("sD")
+      );
+    }
+
+    it("opening an archived child is read-only: chip, banner, no composer input, windowing intact", async () => {
+      sessions = [sessionA, sessionB, sessionD, sessionC];
+
+      await renderChatWithRail();
+      await screen.findByTestId("transcript");
+
+      // The rail's archived child click (worker rail seam): selectAgent with
+      // the explicit archived id.
+      await act(async () => {
+        const child = screen
+          .getByTestId("chat-session-rail")
+          .querySelector('[data-od-id="chat-session-sD"]');
+
+        // SAFETY: the expanded branch renders a SideRow with this od-id seam
+        // for every listed session, so the child exists when the click fires.
+        fireEvent.click(child as HTMLElement);
+      });
+
+      await waitFor(() =>
+        expect(useChatStore.getState().activeSessionID).toBe("sD")
+      );
+
+      // The header names the archived session under the chip, no presence
+      // word (spec chat-view "Archived session browsing").
+      expect(screen.getByTestId("chat-header-title").textContent).toBe(
+        "Old dust"
+      );
+      expect(screen.getByTestId("chat-header-archived-chip").textContent).toBe(
+        "Archived"
+      );
+      expect(screen.queryByTestId("chat-header-status")).toBeNull();
+
+      // The composer area is REPLACED by the banner (design D4): no input
+      // element at all, exactly one action.
+      expect(screen.getByTestId("chat-archived-banner")).not.toBeNull();
+      expect(screen.getByTestId("btn-resume-session")).not.toBeNull();
+      expect(screen.queryByTestId("chat-composer")).toBeNull();
+
+      // The transcript rides the existing windowing grammar untouched.
+      expect(mockedClient.chat.transcriptPage).toHaveBeenCalledWith(
+        "sD",
+        0,
+        TRANSCRIPT_PAGE_SIZE
+      );
+      expect(screen.getByTestId("transcript").textContent).toContain(
+        "hello D"
+      );
+    });
+
+    it("the archived view offers no message input and no presence word even while the session reads running", async () => {
+      // The phase source still reports the session running — the header must
+      // suppress the word regardless: a dead thread announces no phase.
+      useChatStore.setState({ runningSessions: new Set(["sD"]) });
+
+      await openArchived();
+
+      expect(screen.getByTestId("chat-header-archived-chip")).not.toBeNull();
+      expect(screen.queryByTestId("chat-header-status")).toBeNull();
+      expect(screen.getByTestId("chat-archived-banner")).not.toBeNull();
+      // The structural fence: NO textbox anywhere in the chat view.
+      expect(screen.queryByRole("textbox")).toBeNull();
+    });
+
+    it("resume unarchives the viewed session, restores the composer, and keeps the other thread live", async () => {
+      await openArchived();
+
+      const resumed: Session = {
+        ...sessionD,
+        ArchivedAt: "0001-01-01T00:00:00Z",
+      };
+
+      const postResume: Session[] = [
+        resumed,
+        { ...sessionB, ArchivedAt: "2026-03-02T00:00:00Z" },
+      ];
+
+      mockedClient.chat.resumeSession.mockResolvedValueOnce({
+        live: resumed,
+      });
+      // Two listings serve the flow: refreshSessions' refetch, then the
+      // landing selectAgent's own (the store test pins the same shape).
+      mockedClient.chat.allSessions.mockResolvedValueOnce(postResume);
+      mockedClient.chat.allSessions.mockResolvedValueOnce(postResume);
+
+      await act(async () => {
+        fireEvent.click(screen.getByTestId("btn-resume-session"));
+      });
+
+      await waitFor(() =>
+        expect(mockedClient.chat.subscribe).toHaveBeenCalledWith(
+          "sD",
+          expect.any(Function)
+        )
+      );
+
+      expect(mockedClient.chat.resumeSession).toHaveBeenCalledWith("a1", "sD");
+      expect(useChatStore.getState().activeSessionID).toBe("sD");
+
+      // The conversation landed on the resumed (now live) thread: the normal
+      // composer returned, the fence is gone.
+      expect(screen.getByTestId("chat-composer")).not.toBeNull();
+      expect(screen.queryByTestId("chat-archived-banner")).toBeNull();
+      expect(screen.queryByTestId("chat-header-archived-chip")).toBeNull();
+
+      // Nothing toasts: the landing IS the announcement — there is no
+      // outgoing-thread flush under the unarchive grammar (section 7), and
+      // the previously live thread stays live, listed.
+      expect(
+        useChatStore
+          .getState()
+          .sessions.find((s: Session): boolean => s.ID === "sB")?.ArchivedAt
+      ).toBe("2026-03-02T00:00:00Z");
+    });
+
+    it("a resume refusal surfaces the reason in the banner and keeps the fence", async () => {
+      await openArchived();
+
+      mockedClient.chat.resumeSession.mockRejectedValueOnce(
+        new Error(
+          "resume session for agent a1: the live thread has a turn in flight"
+        )
+      );
+
+      await act(async () => {
+        fireEvent.click(screen.getByTestId("btn-resume-session"));
+      });
+
+      // The backend's reason is visible — the store's error slot renders in
+      // the banner area (the composer that hosts it is absent).
+      await waitFor(() =>
+        expect(
+          screen.getByTestId("chat-archived-error").textContent
+        ).toContain("the live thread has a turn in flight")
+      );
+
+      // Nothing moved: the banner stays read-only, no input appeared.
+      expect(screen.getByTestId("chat-archived-banner")).not.toBeNull();
+      expect(screen.getByTestId("btn-resume-session")).not.toBeNull();
+      expect(screen.queryByTestId("chat-composer")).toBeNull();
+      expect(screen.queryByRole("textbox")).toBeNull();
+      expect(useChatStore.getState().activeSessionID).toBe("sD");
+    });
+
+    it("deleting the viewed archived session lands the view on the agent's live thread", async () => {
+      await openArchived();
+
+      expect(screen.getByTestId("chat-archived-banner")).not.toBeNull();
+
+      await act(async () => {
+        await useChatStore.getState().deleteSession("sD");
+      });
+
+      // The store's landing (task 5.3) put the live thread (sB) back up; the
+      // surface followed it — banner gone, composer returned.
+      expect(useChatStore.getState().activeSessionID).toBe("sB");
+      expect(screen.getByTestId("chat-composer")).not.toBeNull();
+      expect(screen.queryByTestId("chat-archived-banner")).toBeNull();
+      expect(screen.queryByTestId("chat-header-archived-chip")).toBeNull();
+    });
+
+    it("activating the agent's row body returns the live thread and the composer", async () => {
+      await openArchived();
+
+      expect(screen.getByTestId("chat-archived-banner")).not.toBeNull();
+
+      // The bare agent call (the roster row body's move — the rail's live
+      // child passes the explicit live id, same landing).
+      await act(async () => {
+        await useChatStore.getState().selectAgent("a1");
+      });
+
+      expect(useChatStore.getState().activeSessionID).toBe("sB");
+      expect(screen.getByTestId("chat-composer")).not.toBeNull();
+      expect(screen.queryByTestId("chat-archived-banner")).toBeNull();
+    });
+  });
+
+  describe("group archived-thread browsing (add-group-threads task 4.2)", () => {
+    /** Renders the chat, opens the group through the real open path (the
+     * rail's group-row-body seam), then the archived chapter through the
+     * rail's archived-child seam — the store actions the rail side wires. */
+    async function openGroupLive(): Promise<void> {
+      await renderChat();
+      await screen.findByTestId("transcript");
+
+      await act(async () => {
+        await useChatStore.getState().openGroup("g1");
+      });
+
+      await waitFor(() =>
+        expect(useChatStore.getState().activeGroupID).toBe("g1")
+      );
+    }
+
+    async function openArchivedChapter(): Promise<void> {
+      await openGroupLive();
+
+      await act(async () => {
+        await useChatStore.getState().openGroupThread("g1", "th-arch-1");
+      });
+
+      await waitFor(() =>
+        expect(useChatStore.getState().viewedGroupThreadID).toBe("th-arch-1")
+      );
+    }
+
+    it("an archived chapter opens read-only: banner, chapter title, chip, no composer input", async () => {
+      // The live view first: the group header is unchanged — title, no chip,
+      // composer up.
+      await openGroupLive();
+
+      expect(screen.getByTestId("chat-header-title").textContent).toBe(
+        "Research"
+      );
+      expect(screen.queryByTestId("chat-header-archived-chip")).toBeNull();
+      expect(screen.getByTestId("chat-composer")).not.toBeNull();
+
+      // The rail's archived-child click opens the chapter read-only.
+      await act(async () => {
+        await useChatStore.getState().openGroupThread("g1", "th-arch-1");
+      });
+
+      await waitFor(() =>
+        expect(useChatStore.getState().viewedGroupThreadID).toBe("th-arch-1")
+      );
+
+      // The header names the chapter under the chip, no status word (spec
+      // chat-view "Group thread expansion", scenario "Archived thread opens
+      // read-only").
+      expect(screen.getByTestId("chat-header-title").textContent).toBe(
+        "first chapter"
+      );
+      expect(screen.getByTestId("chat-header-archived-chip").textContent).toBe(
+        "Archived"
+      );
+      expect(screen.queryByTestId("chat-header-status")).toBeNull();
+
+      // The composer area is REPLACED by the banner: no input element at
+      // all, exactly one action.
+      expect(screen.getByTestId("chat-archived-group-banner")).not.toBeNull();
+      expect(screen.getByTestId("btn-start-group-thread")).not.toBeNull();
+      expect(screen.queryByTestId("chat-composer")).toBeNull();
+      expect(screen.queryByRole("textbox")).toBeNull();
+
+      // The transcript renders the archived chapter's own page.
+      expect(mockedClient.groups.groupThreadTranscript).toHaveBeenCalledWith(
+        "th-arch-1",
+        0,
+        TRANSCRIPT_PAGE_SIZE
+      );
+      await waitFor(() =>
+        expect(screen.getByTestId("transcript").textContent).toContain(
+          "archived answer"
+        )
+      );
+    });
+
+    it("the banner's start action lands the live thread and restores the composer", async () => {
+      await openArchivedChapter();
+
+      // The mint: an untitled successor; the post-start listing reads the
+      // archived old chapter behind the new live one, whose page is empty
+      // (the store suite pins the same shape).
+      mockedClient.groups.startThread.mockResolvedValueOnce(threadRow("th-2"));
+      groupThreadsListing = [
+        threadRow("th-2"),
+        threadRow("th-arch-1", "2026-03-01T00:00:00Z", "first chapter"),
+      ];
+      groupLivePage = [];
+
+      await act(async () => {
+        fireEvent.click(screen.getByTestId("btn-start-group-thread"));
+      });
+
+      expect(mockedClient.groups.startThread).toHaveBeenCalledWith("g1");
+
+      // The conversation landed on the fresh live thread: the composer
+      // returned, the fence and chip are gone, the header is the group's.
+      await waitFor(() =>
+        expect(useChatStore.getState().viewedGroupThreadID).toBeNull()
+      );
+      expect(screen.getByTestId("chat-composer")).not.toBeNull();
+      expect(screen.queryByTestId("chat-archived-group-banner")).toBeNull();
+      expect(screen.queryByTestId("chat-header-archived-chip")).toBeNull();
+      expect(screen.getByTestId("chat-header-title").textContent).toBe(
+        "Research"
+      );
+      expect(useChatStore.getState().error).toBeNull();
+    });
+
+    it("a start refusal surfaces the reason verbatim in the banner and keeps the fence", async () => {
+      await openArchivedChapter();
+
+      // The exact wrapped chain the groups service rejects with (the store
+      // suite pins the same shape).
+      mockedClient.groups.startThread.mockRejectedValueOnce(
+        new Error("start thread: a member turn is in flight")
+      );
+
+      await act(async () => {
+        fireEvent.click(screen.getByTestId("btn-start-group-thread"));
+      });
+
+      // The backend's reason is visible — the store's error slot renders in
+      // the banner (the composer that hosts an inline notice is absent).
+      await waitFor(() =>
+        expect(
+          screen.getByTestId("chat-archived-group-error").textContent
+        ).toContain("a member turn is in flight")
+      );
+
+      // Nothing moved: the banner stays read-only, no input appeared.
+      expect(screen.getByTestId("chat-archived-group-banner")).not.toBeNull();
+      expect(screen.getByTestId("btn-start-group-thread")).not.toBeNull();
+      expect(screen.queryByTestId("chat-composer")).toBeNull();
+      expect(screen.queryByRole("textbox")).toBeNull();
+      expect(useChatStore.getState().viewedGroupThreadID).toBe("th-arch-1");
+    });
+
+    it("/new typed while the group is open routes to the group's start flow", async () => {
+      await openGroupLive();
+
+      const composer = await findByComposer();
+      const user = userEvent.setup();
+
+      // The trailing space closes the trigger popover (the literal token
+      // followed by whitespace no longer matches the slash detection), so
+      // Enter submits and the composer's interception dispatches /new.
+      await user.type(composer, "/new ");
+      await user.keyboard("{Enter}");
+
+      // The GROUP path ran (design D8: routed by what is open)…
+      expect(mockedClient.groups.startThread).toHaveBeenCalledWith("g1");
+      // …and the AGENT archive path never did.
+      expect(mockedClient.chat.archiveSession).not.toHaveBeenCalled();
+      // The landing: the live view restored (the routing is store-tested;
+      // this pins the composer command reaching it).
+      await waitFor(() =>
+        expect(useChatStore.getState().viewedGroupThreadID).toBeNull()
+      );
+    });
+
+    it("deleting the viewed archived chapter lands the view on the live thread", async () => {
+      await openArchivedChapter();
+
+      expect(screen.getByTestId("chat-archived-group-banner")).not.toBeNull();
+
+      groupThreadsListing = [threadRow("th-live")];
+
+      // The rail's delete affordance drives this store action (task 4.2's
+      // rail half); the SURFACE pins the landing.
+      await act(async () => {
+        await useChatStore.getState().deleteGroupThread("g1", "th-arch-1");
+      });
+
+      // The store's landing opened the live thread; the surface followed —
+      // banner gone, composer back, chip gone.
+      expect(useChatStore.getState().viewedGroupThreadID).toBeNull();
+      expect(screen.getByTestId("chat-composer")).not.toBeNull();
+      expect(screen.queryByTestId("chat-archived-group-banner")).toBeNull();
+      expect(screen.queryByTestId("chat-header-archived-chip")).toBeNull();
+      await waitFor(() =>
+        expect(screen.getByTestId("transcript").textContent).toContain("hello")
+      );
+    });
+
+    it("returning to the live thread restores the composer and the group header", async () => {
+      await openArchivedChapter();
+
+      expect(screen.getByTestId("chat-archived-group-banner")).not.toBeNull();
+
+      // The rail's group row body / live child action — the store's group
+      // open path, which clears the read-only marker.
+      await act(async () => {
+        await useChatStore.getState().openGroup("g1");
+      });
+
+      expect(useChatStore.getState().viewedGroupThreadID).toBeNull();
+      expect(screen.getByTestId("chat-composer")).not.toBeNull();
+      expect(screen.queryByTestId("chat-archived-group-banner")).toBeNull();
+      expect(screen.queryByTestId("chat-header-archived-chip")).toBeNull();
+      expect(screen.getByTestId("chat-header-title").textContent).toBe(
+        "Research"
+      );
+    });
   });
 });
 

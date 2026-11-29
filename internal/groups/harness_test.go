@@ -347,12 +347,24 @@ func (h *harness) taskByID(taskID string) *store.AgentGroupTask {
 	return t
 }
 
-// transcript returns the group's full transcript, oldest first.
+// transcript returns the live thread's transcript, oldest first.
 func (h *harness) transcript(groupID string) []store.AgentGroupMessage {
 	h.t.Helper()
 	rows, err := h.svc.Transcript(h.ctx, groupID, 0, 1000)
 	require.NoError(h.t, err)
 	return rows
+}
+
+// liveThreadID returns the group's live thread's id — the first append
+// mints it (add-group-threads design D4), so any group that has appended
+// holds one. Fixtures seeding rows directly through the store stamp the id,
+// matching production: every post-migration row carries its thread
+// assignment.
+func (h *harness) liveThreadID(groupID string) string {
+	h.t.Helper()
+	t, err := h.st.Groups().LiveThreadByGroup(h.ctx, groupID)
+	require.NoError(h.t, err)
+	return t.ID
 }
 
 // messagesOf returns the transcript's rows of one kind.

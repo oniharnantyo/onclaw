@@ -399,18 +399,6 @@ func (s *Service) ensureSession(ctx context.Context, chat *store.ChannelChat) (s
 	return sess.ID, agentID, nil
 }
 
-// clearSessionBinding un-pins the chat's session (/new, design D5); the old
-// session stays in the rail.
-func (s *Service) clearSessionBinding(ctx context.Context, chat *store.ChannelChat) error {
-	persisted := *chat
-	persisted.SessionID = ""
-	if err := s.chans.SaveChannelChat(ctx, persisted); err != nil {
-		return err
-	}
-	*chat = persisted
-	return nil
-}
-
 // resolveAgent applies the per-chat resolution order (design D7): the chat's
 // pinned agent, then the gateway default; neither is a chat-visible error.
 func (s *Service) resolveAgent(ctx context.Context, chat *store.ChannelChat) (string, error) {

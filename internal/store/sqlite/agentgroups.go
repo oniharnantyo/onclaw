@@ -9,32 +9,46 @@ import (
 	"github.com/oniharnantyo/buddies/internal/store"
 )
 
-type agentGroupStore struct{ e executor }
+// agentGroupStore is the agent-group aggregate's adapter. parent is the
+// owning *Store, set only on the connection-rooted instance (newStore):
+// StartThread and DeleteThread need it to wrap their multi-statement writes
+// in one WithTx transaction. The transaction-derived instance (tx.go)
+// leaves it nil and both run inline, joining the caller's ambient
+// transaction — the sessionsStore.SwapLive pattern.
+type agentGroupStore struct {
+	e      executor
+	parent *Store
+}
 
 const agentGroupColumns = `id, name, title, instructions, lead_agent_id, archived, revision, created_at, updated_at`
 
 const agentGroupMemberColumns = `group_id, agent_id, added_at`
 
-const agentGroupMessageColumns = `group_id, message_id, seq, kind, author_kind, author_agent_id, task_id, payload, occurred_at`
+const agentGroupMessageColumns = `group_id, message_id, seq, kind, author_kind, author_agent_id, task_id, payload, thread_id, occurred_at`
 
 const agentGroupContextColumns = `group_id, agent_id, session_id, through_seq, summary_version`
 
 const agentGroupTaskColumns = `task_id, group_id, parent_task_id, root_task_id, owner_agent_id, request_message_id, instruction, expected_result, state, stop_reason, revision, assignment_count, error`
 
-const agentGroupSummaryColumns = `group_id, version, through_seq, text`
+const agentGroupSummaryColumns = `thread_id, version, through_seq, text`
+
+const agentGroupThreadColumns = `id, group_id, title, created_at, archived_at`
 
 // appendMessageSQL inserts one transcript row. The sequence is allocated
 // inside the statement (MAX(seq)+1 for the group): under SQLite's
 // single-writer rule two concurrent appends serialize, so sequences are
-// gapless per group and strictly monotonic. ?NNN placeholders let group_id
-// appear once in the column list and again in the seq subquery. A duplicate
-// (group_id, message_id) violates the UNIQUE key and surfaces as
-// store.ErrDuplicate.
+// gapless per group and strictly monotonic — including across threads,
+// which is what keeps archived chapters collision-free (add-group-threads
+// design D2). ?NNN placeholders let group_id appear once in the column
+// list and again in the seq subquery. ThreadID persists exactly as given —
+// the caller resolves the live thread and stamps it (design D4); the empty
+// id stores as NULL. A duplicate (group_id, message_id) violates the
+// UNIQUE key and surfaces as store.ErrDuplicate.
 const appendMessageSQL = `
-INSERT INTO agent_group_messages (group_id, message_id, seq, kind, author_kind, author_agent_id, task_id, payload, occurred_at)
+INSERT INTO agent_group_messages (group_id, message_id, seq, kind, author_kind, author_agent_id, task_id, payload, thread_id, occurred_at)
 VALUES (?1, ?2,
         (SELECT COALESCE(MAX(seq), 0) + 1 FROM agent_group_messages WHERE group_id = ?1),
-        ?3, ?4, ?5, ?6, ?7, ?8)`
+        ?3, ?4, ?5, ?6, ?7, ?9, ?8)`
 
 // Group CRUD
 
@@ -203,7 +217,9 @@ WHERE group_id = ? ORDER BY added_at, agent_id`, groupID)
 
 // AppendMessage appends one transcript row, allocating the next per-group
 // Seq and stamping OccurredAt when empty; MessageID is assigned when empty.
-// A MessageID already stored for the group is ErrDuplicate.
+// ThreadID persists exactly as given (add-group-threads design D4) — the
+// caller resolves the live thread and stamps it. A MessageID already stored
+// for the group is ErrDuplicate.
 func (s *agentGroupStore) AppendMessage(ctx context.Context, m *store.AgentGroupMessage) error {
 	if m.MessageID == "" {
 		id, err := newID()
@@ -217,7 +233,7 @@ func (s *agentGroupStore) AppendMessage(ctx context.Context, m *store.AgentGroup
 	}
 	if _, err := s.e.ExecContext(ctx, appendMessageSQL,
 		m.GroupID, m.MessageID, m.Kind, m.AuthorKind, nullAgentID(m.AuthorAgentID),
-		nullAgentID(m.TaskID), m.Payload, formatTime(m.OccurredAt),
+		nullAgentID(m.TaskID), m.Payload, formatTime(m.OccurredAt), nullString(m.ThreadID),
 	); err != nil {
 		if isUniqueConstraintErr(err) {
 			return fmt.Errorf("append group message %s/%s: %w", m.GroupID, m.MessageID, store.ErrDuplicate)
@@ -307,6 +323,247 @@ SELECT COALESCE(MAX(seq), 0) FROM agent_group_messages WHERE group_id = ?`,
 		return 0, fmt.Errorf("last group seq %s: %w", groupID, err)
 	}
 	return seq, nil
+}
+
+// Threads
+
+// ThreadsByGroup returns the group's threads, archived included, most
+// recent first (CreatedAt descending, then id descending). The result is
+// never nil.
+func (s *agentGroupStore) ThreadsByGroup(ctx context.Context, groupID string) ([]store.AgentGroupThread, error) {
+	rows, err := s.e.QueryContext(ctx, `
+SELECT `+agentGroupThreadColumns+` FROM agent_group_threads
+WHERE group_id = ? ORDER BY created_at DESC, id DESC`, groupID)
+	if err != nil {
+		return nil, fmt.Errorf("list group threads: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]store.AgentGroupThread, 0)
+	for rows.Next() {
+		t, err := scanAgentGroupThread(rows)
+		if err != nil {
+			return nil, fmt.Errorf("list group threads: %w", err)
+		}
+		out = append(out, *t)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list group threads: %w", err)
+	}
+	return out, nil
+}
+
+// LiveThreadByGroup returns the group's live (non-archived) thread;
+// ErrNotFound when the group has none (the append choke point mints on this
+// miss, add-group-threads design D4).
+func (s *agentGroupStore) LiveThreadByGroup(ctx context.Context, groupID string) (*store.AgentGroupThread, error) {
+	row := s.e.QueryRowContext(ctx, `
+SELECT `+agentGroupThreadColumns+` FROM agent_group_threads
+WHERE group_id = ? AND archived_at IS NULL
+ORDER BY created_at DESC, id DESC LIMIT 1`, groupID)
+	t, err := scanAgentGroupThread(row)
+	if err != nil {
+		return nil, readErr("get live group thread", err)
+	}
+	return t, nil
+}
+
+// ThreadByID returns the thread with the given ID; ErrNotFound when absent.
+func (s *agentGroupStore) ThreadByID(ctx context.Context, id string) (*store.AgentGroupThread, error) {
+	row := s.e.QueryRowContext(ctx, `
+SELECT `+agentGroupThreadColumns+` FROM agent_group_threads WHERE id = ?`, id)
+	t, err := scanAgentGroupThread(row)
+	if err != nil {
+		return nil, readErr("get group thread", err)
+	}
+	return t, nil
+}
+
+// InsertThread stores a new thread, assigning ID and stamping CreatedAt
+// when empty. A live insert that loses the race against another live thread
+// for the group violates schema v26's partial unique index and surfaces as
+// store.ErrDuplicate — callers re-resolve the winner (add-group-threads
+// design D4).
+func (s *agentGroupStore) InsertThread(ctx context.Context, t *store.AgentGroupThread) error {
+	if t.ID == "" {
+		id, err := newID()
+		if err != nil {
+			return fmt.Errorf("insert group thread: %w", err)
+		}
+		t.ID = id
+	}
+	if t.CreatedAt.IsZero() {
+		t.CreatedAt = nowUTC()
+	}
+	var archivedAt any
+	if !t.ArchivedAt.IsZero() {
+		archivedAt = formatTime(t.ArchivedAt)
+	}
+	if _, err := s.e.ExecContext(ctx, `
+INSERT INTO agent_group_threads (`+agentGroupThreadColumns+`)
+VALUES (?, ?, ?, ?, ?)`,
+		t.ID, t.GroupID, t.Title, formatTime(t.CreatedAt), archivedAt,
+	); err != nil {
+		if isUniqueConstraintErr(err) {
+			return fmt.Errorf("insert group thread %s: %w", t.ID, store.ErrDuplicate)
+		}
+		return fmt.Errorf("insert group thread %s: %w", t.ID, err)
+	}
+	return nil
+}
+
+// StartThread begins a chapter in one transaction: the group's live thread
+// (if any) stamps archived, the untitled seed mints live, and every
+// member's acceptance cursor re-baselines (through_seq 0, summary_version
+// 0). The stamp runs strictly before the mint so the partial unique index
+// never sees two live rows, and any failure rolls the whole chapter back.
+// Member sessions are untouched — different tables entirely.
+func (s *agentGroupStore) StartThread(ctx context.Context, groupID string, seed *store.AgentGroupThread) (*store.AgentGroupThread, error) {
+	if s.parent != nil {
+		// The connection-rooted instance opens its own transaction; the
+		// transaction-derived instance (parent nil) runs the body inline so
+		// a caller's ambient WithTx keeps the chapter atomic with its own
+		// writes.
+		var minted *store.AgentGroupThread
+		if err := s.parent.WithTx(ctx, func(tx store.Store) error {
+			var err error
+			minted, err = tx.Groups().StartThread(ctx, groupID, seed)
+			return err
+		}); err != nil {
+			return nil, err
+		}
+		return minted, nil
+	}
+	if seed == nil {
+		seed = &store.AgentGroupThread{}
+	}
+	if seed.GroupID == "" {
+		seed.GroupID = groupID
+	}
+	seed.Title = "" // the successor is untitled until its first user message (design D9)
+	if _, err := s.GroupByID(ctx, groupID); err != nil {
+		return nil, err // ErrNotFound when the group is absent
+	}
+	// Stamp FIRST: the outgoing thread leaving the live set can never
+	// violate the partial unique index, and a group without a live thread
+	// is the documented no-op.
+	if _, err := s.e.ExecContext(ctx, `
+UPDATE agent_group_threads SET archived_at = ?
+WHERE group_id = ? AND archived_at IS NULL`,
+		formatTime(nowUTC()), groupID); err != nil {
+		return nil, fmt.Errorf("start group thread %s: %w", groupID, err)
+	}
+	if err := s.InsertThread(ctx, seed); err != nil {
+		return nil, fmt.Errorf("start group thread %s: %w", groupID, err)
+	}
+	// Re-baseline the members' cursors so the next packet covers the new
+	// thread from its beginning (design D5). Members without a cursor row
+	// were never dispatched — their defaults already read 0.
+	if _, err := s.e.ExecContext(ctx, `
+UPDATE agent_group_contexts SET through_seq = 0, summary_version = 0
+WHERE group_id = ?`, groupID); err != nil {
+		return nil, fmt.Errorf("start group thread %s: %w", groupID, err)
+	}
+	return seed, nil
+}
+
+// TitleThread sets the thread's title only while it is currently untitled —
+// the idempotent guard in the WHERE clause keeps the first user message's
+// title (design D9). ErrNotFound when the thread is absent; an
+// already-titled thread is the documented no-op success.
+func (s *agentGroupStore) TitleThread(ctx context.Context, threadID, title string) error {
+	res, err := s.e.ExecContext(ctx, `
+UPDATE agent_group_threads SET title = ? WHERE id = ? AND title = ''`,
+		title, threadID)
+	if err != nil {
+		return fmt.Errorf("title group thread %s: %w", threadID, err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		// Zero rows is either an absent thread or an already-titled one;
+		// the read separates them — absent is the not-found sentinel,
+		// titled is the no-op.
+		if _, err := s.ThreadByID(ctx, threadID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// DeleteThread removes the thread row and all its messages; ErrNotFound
+// when absent, store.ErrLiveThread when the thread is the group's live one
+// (archive it by starting a successor instead). The explicit message delete
+// is load-bearing — thread_id carries no foreign key, mirroring the
+// sessions-events precedent — and the summary cascades with the thread row
+// (schema v26's ON DELETE CASCADE).
+func (s *agentGroupStore) DeleteThread(ctx context.Context, threadID string) error {
+	if s.parent != nil {
+		// Both deletes join one transaction: a thread is never left
+		// half-deleted with orphaned messages (the sessions delete's
+		// WithTx shape).
+		return s.parent.WithTx(ctx, func(tx store.Store) error {
+			return tx.Groups().DeleteThread(ctx, threadID)
+		})
+	}
+	t, err := s.ThreadByID(ctx, threadID)
+	if err != nil {
+		return err
+	}
+	if t.ArchivedAt.IsZero() {
+		return fmt.Errorf("delete group thread %s: %w", threadID, store.ErrLiveThread)
+	}
+	if _, err := s.e.ExecContext(ctx,
+		`DELETE FROM agent_group_messages WHERE thread_id = ?`, threadID); err != nil {
+		return fmt.Errorf("delete group thread %s: %w", threadID, err)
+	}
+	res, err := s.e.ExecContext(ctx,
+		`DELETE FROM agent_group_threads WHERE id = ?`, threadID)
+	if err != nil {
+		return fmt.Errorf("delete group thread %s: %w", threadID, err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("delete group thread %s: %w", threadID, store.ErrNotFound)
+	}
+	return nil
+}
+
+// ListMessagesByThread returns one window of one thread's transcript — the
+// same newest-window semantics as ListMessages, filtered to the thread's
+// rows. The per-group Seq is a strictly increasing subsequence within a
+// thread, so Seq order replays the chapter in transcript order. Unknown
+// threads read as an empty (not nil) window.
+func (s *agentGroupStore) ListMessagesByThread(ctx context.Context, threadID string, beforeSeq int64, limit int) ([]store.AgentGroupMessage, error) {
+	query := `SELECT ` + agentGroupMessageColumns + ` FROM agent_group_messages WHERE thread_id = ?`
+	args := []any{threadID}
+	if beforeSeq > 0 {
+		query += ` AND seq < ?`
+		args = append(args, beforeSeq)
+	}
+	// Newest window first, replayed in ascending order.
+	query += ` ORDER BY seq DESC LIMIT ?`
+	args = append(args, limit)
+
+	rows, err := s.e.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list group thread messages: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]store.AgentGroupMessage, 0)
+	for rows.Next() {
+		m, err := scanAgentGroupMessage(rows)
+		if err != nil {
+			return nil, fmt.Errorf("list group thread messages: %w", err)
+		}
+		out = append(out, *m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list group thread messages: %w", err)
+	}
+	// Reverse into replay (ascending) order.
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	return out, nil
 }
 
 // Cursors
@@ -429,27 +686,42 @@ WHERE state IN (`+placeholders+`) ORDER BY task_id`, args...)
 
 // Summaries
 
-// GetSummary returns the group's transcript summary.
+// GetSummary returns the group's transcript summary — its live thread's
+// summary since schema v26 (add-group-threads design D5): the summary key
+// is the thread. ErrNotFound when none exists yet or the group has no live
+// thread.
 func (s *agentGroupStore) GetSummary(ctx context.Context, groupID string) (*store.AgentGroupSummary, error) {
-	row := s.e.QueryRowContext(ctx, `SELECT `+agentGroupSummaryColumns+` FROM agent_group_summaries WHERE group_id = ?`, groupID)
+	live, err := s.LiveThreadByGroup(ctx, groupID)
+	if err != nil {
+		return nil, err
+	}
+	row := s.e.QueryRowContext(ctx, `SELECT `+agentGroupSummaryColumns+` FROM agent_group_summaries WHERE thread_id = ?`, live.ID)
 	var sum store.AgentGroupSummary
-	if err := row.Scan(&sum.GroupID, &sum.Version, &sum.ThroughSeq, &sum.Text); err != nil {
+	if err := row.Scan(&sum.ThreadID, &sum.Version, &sum.ThroughSeq, &sum.Text); err != nil {
 		return nil, readErr("get group summary", err)
 	}
+	sum.GroupID = groupID
 	return &sum, nil
 }
 
-// SaveSummary upserts the group's transcript summary; the caller owns the
-// versioning.
+// SaveSummary upserts the group's transcript summary onto the group's live
+// thread (sum.GroupID names the group); the caller owns the versioning.
+// ErrNotFound when the group has no live thread — the append choke point
+// resolves-or-mints it before any turn can produce a summary
+// (add-group-threads design D4).
 func (s *agentGroupStore) SaveSummary(ctx context.Context, sum *store.AgentGroupSummary) error {
-	_, err := s.e.ExecContext(ctx, `
+	live, err := s.LiveThreadByGroup(ctx, sum.GroupID)
+	if err != nil {
+		return err
+	}
+	sum.ThreadID = live.ID
+	if _, err := s.e.ExecContext(ctx, `
 INSERT INTO agent_group_summaries (`+agentGroupSummaryColumns+`)
 VALUES (?, ?, ?, ?)
-ON CONFLICT(group_id) DO UPDATE SET
+ON CONFLICT(thread_id) DO UPDATE SET
 version = excluded.version, through_seq = excluded.through_seq, text = excluded.text`,
-		sum.GroupID, sum.Version, sum.ThroughSeq, sum.Text,
-	)
-	if err != nil {
+		sum.ThreadID, sum.Version, sum.ThroughSeq, sum.Text,
+	); err != nil {
 		return fmt.Errorf("save group summary %s: %w", sum.GroupID, err)
 	}
 	return nil
@@ -481,13 +753,14 @@ func scanAgentGroup(row scanner) (*store.AgentGroup, error) {
 }
 
 // scanAgentGroupMessage scans one agent_group_messages row from a single-
-// or multi-row result.
+// or multi-row result. thread_id is nullable (unstamped pre-v26 rows);
+// NULL reads back as the empty ThreadID.
 func scanAgentGroupMessage(row scanner) (*store.AgentGroupMessage, error) {
 	var m store.AgentGroupMessage
-	var authorAgentID, taskID sql.NullString
+	var authorAgentID, taskID, threadID sql.NullString
 	var occurredAt string
 	if err := row.Scan(&m.GroupID, &m.MessageID, &m.Seq, &m.Kind, &m.AuthorKind,
-		&authorAgentID, &taskID, &m.Payload, &occurredAt); err != nil {
+		&authorAgentID, &taskID, &m.Payload, &threadID, &occurredAt); err != nil {
 		return nil, err
 	}
 	if authorAgentID.Valid {
@@ -496,11 +769,36 @@ func scanAgentGroupMessage(row scanner) (*store.AgentGroupMessage, error) {
 	if taskID.Valid {
 		m.TaskID = &taskID.String
 	}
+	if threadID.Valid {
+		m.ThreadID = threadID.String
+	}
 	var err error
 	if m.OccurredAt, err = parseTime(occurredAt); err != nil {
 		return nil, err
 	}
 	return &m, nil
+}
+
+// scanAgentGroupThread scans one agent_group_threads row from a single- or
+// multi-row result. archived_at is nullable — NULL reads the zero time, a
+// live thread (the devices.last_seen_at mapping precedent).
+func scanAgentGroupThread(row scanner) (*store.AgentGroupThread, error) {
+	var t store.AgentGroupThread
+	var createdAt string
+	var archivedAt sql.NullString
+	if err := row.Scan(&t.ID, &t.GroupID, &t.Title, &createdAt, &archivedAt); err != nil {
+		return nil, err
+	}
+	var err error
+	if t.CreatedAt, err = parseTime(createdAt); err != nil {
+		return nil, err
+	}
+	if archivedAt.Valid {
+		if t.ArchivedAt, err = parseTime(archivedAt.String); err != nil {
+			return nil, err
+		}
+	}
+	return &t, nil
 }
 
 // scanAgentGroupTasks drains a task result set, closing it.

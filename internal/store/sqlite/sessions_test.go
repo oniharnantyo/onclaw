@@ -14,9 +14,9 @@ import (
 
 // TestSessions_LifecycleAndOrdering mirrors the fake's session registry test
 // against the real adapter: store-assigned IDs, per-agent listing ordered by
-// latest activity, touch, title updates, and the not-found paths. The
-// one-live-thread invariant (schema v25) shapes the fixture: a second live
-// session for the agent is rejected until the first is archived.
+// latest activity, touch, title updates, and the not-found paths. Several
+// live sessions per agent coexist (schema v27 dropped the v25 partial
+// unique index); the live read resolves the most recently active one.
 func TestSessions_LifecycleAndOrdering(t *testing.T) {
 	ctx := context.Background()
 	s := newTestStore(t)
@@ -28,24 +28,24 @@ func TestSessions_LifecycleAndOrdering(t *testing.T) {
 	require.Equal(t, first.CreatedAt, first.LastActivityAt, "activity defaults to creation time")
 	require.True(t, first.ArchivedAt.IsZero(), "a fresh session is live")
 
-	// The one-live-thread constraint: minting a second live session for the
-	// agent is the ErrDuplicate sentinel (adopt-single-thread-per-agent D2).
+	// Several live sessions per agent coexist (schema v27 dropped the v25
+	// partial unique index): the second mint succeeds and both read back
+	// live.
 	second := &store.Session{AgentID: "agent-1"}
-	require.ErrorIs(t, s.Sessions().Create(ctx, second), store.ErrDuplicate)
-
-	// Archiving frees the agent for a fresh live session; archiving again is
-	// the not-found sentinel (already archived). The live read reflects the
-	// marker: no live session between the archive and the next create.
-	require.NoError(t, s.Sessions().Archive(ctx, first.ID, time.Time{}))
-	require.ErrorIs(t, s.Sessions().Archive(ctx, first.ID, time.Time{}), store.ErrNotFound)
-	_, err := s.Sessions().LiveByAgent(ctx, "agent-1")
-	require.ErrorIs(t, err, store.ErrNotFound)
 	require.NoError(t, s.Sessions().Create(ctx, second))
 	live, err := s.Sessions().LiveByAgent(ctx, "agent-1")
 	require.NoError(t, err)
-	require.Equal(t, second.ID, live.ID)
-	require.True(t, live.ArchivedAt.IsZero())
-	archived, err := s.Sessions().ByID(ctx, first.ID)
+	require.Equal(t, second.ID, live.ID, "the newest mint is the most recently active")
+
+	// Archiving removes a row from the live read; archiving again is the
+	// not-found sentinel (already archived). The live read falls to the
+	// agent's other live row.
+	require.NoError(t, s.Sessions().Archive(ctx, second.ID, time.Time{}))
+	require.ErrorIs(t, s.Sessions().Archive(ctx, second.ID, time.Time{}), store.ErrNotFound)
+	live, err = s.Sessions().LiveByAgent(ctx, "agent-1")
+	require.NoError(t, err)
+	require.Equal(t, first.ID, live.ID, "the remaining live row resolves")
+	archived, err := s.Sessions().ByID(ctx, second.ID)
 	require.NoError(t, err)
 	require.False(t, archived.ArchivedAt.IsZero(), "the archived row reads back stamped")
 
@@ -181,7 +181,7 @@ func TestSessions_MigrateForwardFromV24(t *testing.T) {
 	db := openRaw(t, path)
 	var version int
 	require.NoError(t, db.QueryRow(`SELECT COALESCE(MAX(version), 0) FROM schema_migrations`).Scan(&version))
-	require.Equal(t, 25, version, "migration 000025 must be recorded as applied")
+	require.Equal(t, 27, version, "the embedded migrations through 000027 must be recorded as applied")
 
 	// Nothing was deleted: all four rows survive the upgrade.
 	require.Equal(t, 4, countRows(t, db, "sessions"), "the migration must not delete rows")
@@ -205,12 +205,105 @@ func TestSessions_MigrateForwardFromV24(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, newest.ID, live.ID)
 
-	// The partial unique index enforces one live thread per agent from here.
-	err = st.Sessions().Create(ctx, &store.Session{AgentID: "agent-1"})
-	require.ErrorIs(t, err, store.ErrDuplicate, "a second live session must violate the unique index")
-	// ... while a second archived session stays allowed.
-	require.NoError(t, st.Sessions().Archive(ctx, newest.ID, time.Time{}))
-	require.NoError(t, st.Sessions().Create(ctx, &store.Session{AgentID: "agent-1"}))
+	// The v27 revision dropped the v25 partial unique index: a second live
+	// session for the agent mints freely from here (refine-roster-session-
+	// history "Live threads"), and the legacy archived rows stay stamped.
+	require.NoError(t, st.Sessions().Create(ctx, &store.Session{AgentID: "agent-1"}),
+		"several live sessions per agent are allowed since v27")
+	stamped, err := st.Sessions().ByID(ctx, oldest.ID)
+	require.NoError(t, err)
+	require.False(t, stamped.ArchivedAt.IsZero(), "the backfill's archive stamps stay intact")
+}
+
+// TestSessions_Unarchive covers refine-roster-session-history task 2.1's
+// unarchive primitive: the stamp clears and the session is live again, an
+// absent row is the not-found sentinel, and an already-live row is a no-op
+// success (the resume manager validates archived-first).
+func TestSessions_Unarchive(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+
+	session := &store.Session{AgentID: "agent-1"}
+	require.NoError(t, s.Sessions().Create(ctx, session))
+	require.NoError(t, s.Sessions().Archive(ctx, session.ID, time.Time{}))
+
+	// The stamp clears: the row is live again, alongside any other live
+	// rows the agent holds (schema v27 allows several — the unarchive never
+	// touches them).
+	require.NoError(t, s.Sessions().Unarchive(ctx, session.ID))
+	got, err := s.Sessions().ByID(ctx, session.ID)
+	require.NoError(t, err)
+	require.True(t, got.ArchivedAt.IsZero(), "the unarchived row reads back unstamped")
+	require.NoError(t, s.Sessions().Create(ctx, &store.Session{AgentID: "agent-1"}),
+		"a second live mint succeeds alongside the unarchived row")
+
+	// Absent is not-found; already-live is the documented no-op.
+	require.ErrorIs(t, s.Sessions().Unarchive(ctx, "nope"), store.ErrNotFound)
+	require.NoError(t, s.Sessions().Unarchive(ctx, session.ID), "an already-live row unarchives as a no-op")
+	got, err = s.Sessions().ByID(ctx, session.ID)
+	require.NoError(t, err)
+	require.True(t, got.ArchivedAt.IsZero())
+}
+
+// TestSessions_MultipleLiveRows covers refine-roster-session-history
+// section 7 (the 2026-11-21 revision): several live rows per agent coexist
+// — the v25 partial unique index is gone (migration 000027) — and
+// LiveByAgent resolves the most recently ACTIVE one, archived rows never
+// participating.
+func TestSessions_MultipleLiveRows(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+
+	first := &store.Session{AgentID: "agent-1", Title: "First"}
+	require.NoError(t, s.Sessions().Create(ctx, first))
+	second := &store.Session{AgentID: "agent-1", Title: "Second"}
+	require.NoError(t, s.Sessions().Create(ctx, second))
+	archived := &store.Session{AgentID: "agent-1", Title: "Archived"}
+	require.NoError(t, s.Sessions().Create(ctx, archived))
+	require.NoError(t, s.Sessions().Archive(ctx, archived.ID, time.Time{}))
+
+	// Both live rows stand; the archived row is stamped.
+	rows, err := s.Sessions().ListByAgent(ctx, "agent-1")
+	require.NoError(t, err)
+	require.Len(t, rows, 3)
+	liveCount := 0
+	for _, row := range rows {
+		if row.ArchivedAt.IsZero() {
+			liveCount++
+		}
+	}
+	require.Equal(t, 2, liveCount, "both live rows coexist — no unique index refuses the second")
+
+	// The live read resolves the most recently active live row: second was
+	// created after first, so it outranks; the archived row never wins even
+	// when re-touched forward.
+	live, err := s.Sessions().LiveByAgent(ctx, "agent-1")
+	require.NoError(t, err)
+	require.Equal(t, second.ID, live.ID)
+	require.NoError(t, s.Sessions().Touch(ctx, archived.ID, first.LastActivityAt.Add(time.Hour)))
+	live, err = s.Sessions().LiveByAgent(ctx, "agent-1")
+	require.NoError(t, err)
+	require.Equal(t, second.ID, live.ID, "an archived row never resolves as the live thread")
+
+	// Advancing the older live row's activity re-ranks it as the inbound
+	// target.
+	require.NoError(t, s.Sessions().Touch(ctx, first.ID, second.LastActivityAt.Add(time.Hour)))
+	live, err = s.Sessions().LiveByAgent(ctx, "agent-1")
+	require.NoError(t, err)
+	require.Equal(t, first.ID, live.ID, "the most recently active live row is the ambient-inbound target")
+
+	// Unarchiving one row leaves the other live row untouched — several live
+	// rows after the fact are exactly the resume shape.
+	require.NoError(t, s.Sessions().Unarchive(ctx, archived.ID))
+	rows, err = s.Sessions().ListByAgent(ctx, "agent-1")
+	require.NoError(t, err)
+	liveCount = 0
+	for _, row := range rows {
+		if row.ArchivedAt.IsZero() {
+			liveCount++
+		}
+	}
+	require.Equal(t, 3, liveCount, "the unarchive joined the live set without touching the others")
 }
 
 // appendMessageEvent appends one persisted message event (user_message or

@@ -131,12 +131,21 @@ export interface Transport {
   chat: {
     CreateSession(agentID: string): Promise<storeModels.Session>;
     /**
-     * Archives the agent's live thread (adopt-single-thread-per-agent design
-     * D4/D5) and reports the tidy flush's outcome; refused with the
-     * delete-guard's two messages while a turn is in flight or parked on a
-     * pending approval.
+     * Mints the agent's fresh live thread (refine-roster-session-history
+     * "New chat starts a thread", the 2026-11-21 multi-live revision): a new
+     * untitled live session, nothing archived or refused — even mid-turn.
      */
-    ArchiveSession(agentID: string): Promise<serviceModels.ChatArchiveResult>;
+    StartSession(agentID: string): Promise<storeModels.Session>;
+    /**
+     * Unarchives the chosen archived session (refine-roster-session-history
+     * "Resume unarchives a thread"): it joins the agent's live set alongside
+     * its other live threads. Refused for a target that is already live or
+     * foreign.
+     */
+    ResumeSession(
+      agentID: string,
+      sessionID: string
+    ): Promise<serviceModels.ChatResumeResult>;
     /**
      * Compacts one session on the user's explicit /compact (add-manual-
      * compaction design D1): the runtime resolves the effective model,
@@ -572,6 +581,39 @@ export interface Transport {
       limit: number
     ): Promise<storeModels.AgentGroupMessage[] | null>;
     Tasks(groupID: string): Promise<storeModels.AgentGroupTask[] | null>;
+    /**
+     * The group's threads — archived chapters included — most recent first,
+     * the live chapter pinned by its position at the front (add-group-threads
+     * design D1): the rail expansion's listing and the delete landing's
+     * live-thread resolution.
+     */
+    Threads(groupID: string): Promise<storeModels.AgentGroupThread[] | null>;
+    /**
+     * Begins a new chapter (add-group-threads design D5): the live thread
+     * archives with its transcript and summary intact, an untitled successor
+     * mints, and the members' read positions re-baseline. A member turn or
+     * group task in flight refuses — the rejection carries the backend's
+     * named reason verbatim, and neither thread is mutated.
+     */
+    StartThread(groupID: string): Promise<storeModels.AgentGroupThread | null>;
+    /**
+     * One thread's transcript window (add-group-threads design D6) under the
+     * same windowing contract as TranscriptPage — the newest `limit` rows
+     * strictly below `beforeSeq`, or the newest overall when 0 — the archived
+     * chapter's read-only browse; no other thread's rows leak in.
+     */
+    GroupThreadTranscript(
+      threadID: string,
+      beforeSeq: number,
+      limit: number
+    ): Promise<storeModels.AgentGroupMessage[] | null>;
+    /**
+     * Removes one thread and its messages permanently (add-group-threads
+     * design D5); the group's live thread is refused — the rejection carries
+     * the backend's reason verbatim (archive it by starting a successor
+     * instead).
+     */
+    DeleteGroupThread(threadID: string): Promise<void>;
     Send(req: groupsModels.SendRequest): Promise<void>;
     StopTask(taskID: string, reason: string): Promise<void>;
     ContinueTask(taskID: string, message: string): Promise<void>;

@@ -1,17 +1,19 @@
 /**
- * LibrarySection (add-buddy-panel task 2.2): the buddy panel's workspace-
- * skills section — the agent's own skills listed with name and description,
- * each row carrying promote and delete through the client seam's agents
- * wrappers (promoteWorkspaceSkill / deleteWorkspaceSkill — the SAME calls
- * with the SAME (agentID, name) shape the agent config pane's skills surface
- * makes; design D2 keeps agent-skills' rules the single source of truth, so
- * a promote colliding with an existing global skill rejects with the
- * backend's message naming the collision and nothing changes).
+ * SkillsSection (refine-right-bar-agent-home tasks 3.1, design D2 — move,
+ * not rewrite): LibrarySection from the retired buddy panel moved into the
+ * agent home's section stack verbatim — the SAME seams (the client seam's
+ * agents wrappers listWorkspaceSkills / promoteWorkspaceSkill /
+ * deleteWorkspaceSkill with the SAME (agentID, name) shape the agent config
+ * pane's skills surface makes; design D2 keeps agent-skills' rules the
+ * single source of truth, so a promote colliding with an existing global
+ * skill rejects with the backend's message naming the collision and nothing
+ * changes), the SAME inline action-error slot, and the SAME
+ * inert-while-in-flight row actions.
  *
  * The affordances copy that surface's presentation — ghost Promote button,
  * trash IconButton, delete removes immediately (the existing surface
  * confirms nothing) — with the same inert-while-in-flight row actions. The
- * difference is the feedback channel: at panel density the section surfaces
+ * difference is the feedback channel: at home density the section surfaces
  * action rejections inline (the KnowledgePanel's action-error slot) rather
  * than toasts, and success is the refreshed list itself.
  *
@@ -19,7 +21,9 @@
  * ListWorkspaceSkills binding through client.agents.listWorkspaceSkills —
  * transport D1 keeps UI off the generated binding modules). Error isolation
  * (design D4): the fetch and the actions are this section's alone; a failure
- * renders the section's error line and never blanks the siblings.
+ * renders the section's error line and never blanks the siblings. The
+ * `buddy-library-*` testids ride along verbatim — they are the pinned
+ * contract this move preserves.
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ReactElement } from "react";
@@ -31,7 +35,7 @@ import { IconButton } from "../../../../components";
 import { Button } from "../../../../components/ui/Button";
 import { client } from "../../../../lib/client";
 
-export function LibrarySection({ agentID }: { agentID: string }): ReactElement {
+export function SkillsSection({ agentID }: { agentID: string }): ReactElement {
   const [skills, setSkills] = useState<WorkspaceSkill[] | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -80,9 +84,9 @@ export function LibrarySection({ agentID }: { agentID: string }): ReactElement {
     }
   }, [agentID]);
 
-  // A re-scoped tab (another agent's row) restarts the section's fetch
+  // A re-scoped home (another agent's row) restarts the section's fetch
   // state while it renders — the adjustment lands before any paint, so a
-  // stale list never lingers when the tab re-scopes to another agent.
+  // stale list never lingers when the home re-scopes to another agent.
   const [scope, setScope] = useState(agentID);
 
   if (scope !== agentID) {
@@ -147,7 +151,7 @@ export function LibrarySection({ agentID }: { agentID: string }): ReactElement {
 
   return (
     <section data-agent={agentID} data-testid="buddy-library">
-      <h3 className="text-[13px] font-semibold text-fg">Library</h3>
+      <h3 className="text-[13px] font-semibold text-fg">Skills</h3>
 
       {actionError !== null ? (
         <p

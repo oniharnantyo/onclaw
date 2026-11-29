@@ -34,6 +34,11 @@ type Service interface {
 	// design D1); the store stamps the archived-at instant. store.ErrNotFound
 	// when the session is absent or already archived.
 	Archive(ctx context.Context, id string) error
+	// Archived reports whether the session is archived (refine-roster-
+	// session-history task 1.1): the turn guard's read — callers check the
+	// marker before dispatching a turn instead of duplicating the row load.
+	// store.ErrNotFound when the session is absent.
+	Archived(ctx context.Context, id string) (bool, error)
 	// SetTitle rewrites the session's title; store.ErrNotFound when absent.
 	SetTitle(ctx context.Context, id, title string) error
 	// SetOverrides rewrites the session's model and reasoning-effort

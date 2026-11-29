@@ -33,6 +33,7 @@ func TestPacket_ContentsAndCommit(t *testing.T) {
 	// Prior transcript: the roster change lines plus one user row.
 	require.NoError(t, h.st.Groups().AppendMessage(h.ctx, &store.AgentGroupMessage{
 		GroupID:    g.ID,
+		ThreadID:   h.liveThreadID(g.ID),
 		Kind:       store.GroupMessageKindMessage,
 		AuthorKind: store.GroupAuthorKindUser,
 		Payload:    mustPayload(t, "prior context"),
@@ -65,6 +66,7 @@ func TestPacket_ContentsAndCommit(t *testing.T) {
 	// The next packet carries only the unread rows.
 	require.NoError(t, h.st.Groups().AppendMessage(h.ctx, &store.AgentGroupMessage{
 		GroupID:    g.ID,
+		ThreadID:   h.liveThreadID(g.ID),
 		Kind:       store.GroupMessageKindMessage,
 		AuthorKind: store.GroupAuthorKindUser,
 		Payload:    mustPayload(t, "fresh news"),
@@ -154,6 +156,7 @@ func TestPacket_RecentWindowBounded(t *testing.T) {
 	for i := 0; i < recentWindow+7; i++ {
 		require.NoError(t, h.st.Groups().AppendMessage(h.ctx, &store.AgentGroupMessage{
 			GroupID:    g.ID,
+			ThreadID:   h.liveThreadID(g.ID),
 			Kind:       store.GroupMessageKindMessage,
 			AuthorKind: store.GroupAuthorKindUser,
 			Payload:    mustPayload(t, fmt.Sprintf("row %d", i)),
@@ -210,10 +213,12 @@ func TestSummary_OnlyAboveThreshold(t *testing.T) {
 	require.Empty(t, h.rtSummaries(), "no summary below the threshold")
 
 	// Above the threshold: one asynchronous, versioned summarization over
-	// the older range.
+	// the older range. The rows stage into the live thread (schema v26:
+	// summaries and packet reads resolve the live thread).
 	for i := 0; i < summaryThreshold+5; i++ {
 		require.NoError(t, h.st.Groups().AppendMessage(h.ctx, &store.AgentGroupMessage{
 			GroupID:    g.ID,
+			ThreadID:   h.liveThreadID(g.ID),
 			Kind:       store.GroupMessageKindMessage,
 			AuthorKind: store.GroupAuthorKindUser,
 			Payload:    mustPayload(t, fmt.Sprintf("line %d", i)),
@@ -257,9 +262,12 @@ func (h *harness) rtSummaries() []summarizeCall {
 // state is persisted, within the test deadline.
 func TestSummary_CompletesWithoutBlocking(t *testing.T) {
 	h, g, atlas, _, _ := rosteredHarness(t)
+	// The rows stage into the live thread (schema v26: summaries and packet
+	// reads resolve the live thread).
 	for i := 0; i < summaryThreshold+1; i++ {
 		require.NoError(t, h.st.Groups().AppendMessage(h.ctx, &store.AgentGroupMessage{
 			GroupID:    g.ID,
+			ThreadID:   h.liveThreadID(g.ID),
 			Kind:       store.GroupMessageKindMessage,
 			AuthorKind: store.GroupAuthorKindUser,
 			Payload:    mustPayload(t, "x"),

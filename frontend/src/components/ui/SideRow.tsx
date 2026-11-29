@@ -10,7 +10,9 @@
  * (chat-session-previews design D1): a second, muted, single-line-truncated
  * line stacks under the label inside the same min-w-0 flex-1 column (both
  * lines truncate independently) and the row grows from the fixed 30px to a
- * py-based height. Rows without a `description` render exactly the
+ * min-h-[38px] py-based height (refine-roster-space-search design D2);
+ * `items-center` keeps the content centered in the taller row. Rows without
+ * a `description` render exactly the
  * single-line grammar. The `title` fallback stays the label — the variant
  * stays text-agnostic — so a caller wanting the snippet in the tooltip
  * composes `title` itself (the rail's preview rows do).
@@ -67,9 +69,9 @@ export function SideRow({
       aria-controls={ariaControls}
       className={cn(
         "flex w-full items-center gap-2 rounded-md px-2.5 text-left transition-colors",
-        // The variant grows the row py-wise; the single-line grammar keeps
-        // its exact 30px.
-        description === undefined ? "h-[30px]" : "py-1",
+        // The variant grows to the ~38px two-line minimum (refine-roster-
+        // space-search D2); the single-line grammar keeps its exact 30px.
+        description === undefined ? "h-[30px]" : "min-h-[38px] py-1",
         active
           ? "bg-[color-mix(in_oklab,var(--accent)_15%,transparent)] text-fg"
           : "text-fg2 hover:bg-[color-mix(in_oklab,var(--fg)_6%,transparent)] hover:text-fg"

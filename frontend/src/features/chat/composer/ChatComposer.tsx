@@ -383,15 +383,13 @@ function ComposerSurface(): ReactElement {
 
     if (!trimmed && readyKeys.length === 0) return;
 
-    // The /new command archives the live thread and lands on the fresh
-    // empty state (adopt-single-thread-per-agent design D4/D5) — a group
-    // conversation has no thread to archive, so the literal text routes to
-    // the group like any other message.
-    if (
-      trimmed === "/new" &&
-      readyKeys.length === 0 &&
-      activeGroupID === null
-    ) {
+    // The /new command (adopt-single-thread-per-agent design D4/D5,
+    // add-group-threads design D8): routed by what is open — the store's
+    // newChat starts a group thread while a group conversation is open (the
+    // same guards, refusals surfacing through the error slot) and archives
+    // the active agent's live thread otherwise, landing on the fresh empty
+    // state either way.
+    if (trimmed === "/new" && readyKeys.length === 0) {
       aui.composer.setText("");
       void newChat();
 

@@ -44,7 +44,6 @@ import type {
 import type { GroupEvent } from "../../../bindings/github.com/oniharnantyo/buddies/internal/services/models";
 import type { WorkspaceSkill } from "../../../bindings/github.com/oniharnantyo/buddies/internal/services/models";
 import type { ModelCapability } from "../../../bindings/github.com/oniharnantyo/buddies/internal/services/models";
-import type { ChatArchiveResult } from "../../../bindings/github.com/oniharnantyo/buddies/internal/services/models";
 import type { ChatCompactResult } from "../../../bindings/github.com/oniharnantyo/buddies/internal/services/models";
 import type { TurnsChangedEvent } from "../../lib/events";
 import type { Unsubscribe } from "../../lib/transport";
@@ -53,7 +52,6 @@ import { useNavStore } from "../../stores/nav";
 import { mapGroupMessages } from "../groups/groupEntries";
 import { usePanelStore } from "../panel/store";
 import type { PanelTab } from "../panel/types";
-import type { BuddyTabData } from "./components/buddy/BuddyPanel";
 import { useAttachmentStore, type AttachmentChip } from "./attachments";
 import {
   applyEvent,
@@ -65,27 +63,19 @@ import {
   mergePrepended,
 } from "./entries";
 import type { ToolCatalog } from "./tools/toolDisplay";
-import type { ChatStore, Entry, PickerSkill, QueuedMessage } from "./types";
+import type {
+  ChatStore,
+  Entry,
+  PickerSkill,
+  QueuedMessage,
+  WorkspaceFileTabData,
+} from "./types";
 
 export type { ChatStore, QueuedMessage } from "./types";
 
 /**
- * The archive refusals' bare sentinel texts (internal/agents/types.go, the
- * delete guard's two-message precedent): the ChatService wrapping
- * (internal/services/chat.go, "archive session for agent <id>: archive
- * session:") prefixes them in the rejected call's message, so the fresh-chat
- * flow matches the sentinel INSIDE the text — the exact phrases, never a
- * looser fragment (both read as "turn" wording, and the delete guard's own
- * refusal carries a different sentence).
- */
-const ARCHIVE_BUSY_SENTINEL = "the live thread has a turn in flight";
-
-const ARCHIVE_APPROVAL_SENTINEL =
-  "the live thread is waiting on a pending approval";
-
-/**
  * The compaction refusals' bare sentinel texts (internal/agents/types.go,
- * the archive guard's two-message precedent): the ChatService wrapping
+ * the delete guard's two-message precedent): the ChatService wrapping
  * (internal/services/chat.go, "compact session <id>: ") prefixes them in
  * the rejected call's message, so the /compact flow matches the sentinel
  * INSIDE the text — the exact phrases, never a looser fragment.
@@ -94,6 +84,15 @@ const COMPACT_BUSY_SENTINEL = "the session has a turn in flight";
 
 const COMPACT_APPROVAL_SENTINEL =
   "the session is waiting on a pending approval";
+
+/**
+ * The zero time as the bindings marshal a Go time.Time — a live thread row
+ * reads this, an archived row's ArchivedAt is stamped (the same grammar
+ * SessionRail's preview join matches on). The delete flow's landing uses it
+ * to prefer the agent's live thread over whatever row merely ranks newest
+ * (refine-roster-session-history design D7).
+ */
+const LIVE_THREAD_ZERO_TIME = "0001-01-01T00:00:00Z";
 
 /** A live terminal outcome of the viewed session (add-live-agent-avatar
  * design D4): reactions are edges, never derivable from a replayed
@@ -160,6 +159,23 @@ export interface ChatStoreExtras {
    * surfaces the quiet no-op's note without a roundtrip.
    */
   compactSession: () => Promise<boolean>;
+  /**
+   * Resume (refine-roster-session-history "Resume unarchives a thread",
+   * the 2026-11-21 multi-live revision) — the archived banner's "Resume
+   * here" action. The unarchive runs backend-side through
+   * client.chat.resumeSession: the chosen archived row's stamp clears and
+   * it joins the agent's live set alongside its other live threads —
+   * nothing else is archived or refused. On success the sessions listing
+   * refreshes through the existing refetch path and the conversation lands
+   * on the resumed session via selectAgent — the row is live now, so plain
+   * explicit selection opens it with the full subscribe/page/context load.
+   * A refusal (an already-live or foreign target) surfaces the backend's
+   * reason VERBATIM through the store's error slot — the inline composer
+   * notice's surface, the compactSession precedent — and mutates NOTHING:
+   * the archived row stays open read-only exactly as viewed, the listing is
+   * untouched.
+   */
+  resumeSession: (agentID: string, sessionID: string) => Promise<void>;
   /**
    * The send action widened with the attachment keys (task 5.4, design D5).
    * Intersected with the ChatStore member, so existing one-argument callers
@@ -239,10 +255,16 @@ function sessionTurnPhase(s: ExtendedChatStore, sessionID: string): TurnPhase {
 /**
  * One conversation's turn phase (design D1), keyed by AGENT id — the roster
  * row's key: the agent's live thread row joins into the app-wide sets — or
- * by SESSION id. The key resolves as an agent first: the listing is live-only
- * (one thread per agent), so a key matching no row is a session-less agent
- * and the bare key falls through to the session read, where the sets name it
- * idle — the roster's "no live thread is quiet", unchanged.
+ * by SESSION id. The key resolves as an agent first. The listing is the
+ * backend's all-sessions answer and holds EVERY session, archived rows
+ * included (refine-roster-session-history design D8: AllSessions never
+ * dropped them; v25's backfill archived all but each agent's newest), and
+ * the find takes the agent's newest-activity row — its live thread, the only
+ * thread turns append to, so its LastActivityAt stays freshest while an
+ * archived row's froze at its archive. A key matching no row is a
+ * session-less agent and the bare key falls through to the session read,
+ * where the sets name it idle — the roster's "no live thread is quiet",
+ * unchanged.
  */
 export function turnPhaseOf(
   s: ExtendedChatStore,
@@ -363,6 +385,24 @@ function groupOldestSeqOf(page: AgentGroupMessage[]): number | null {
   return min;
 }
 
+/** The transcript fetch for the open group view (add-group-threads tasks
+ * 3.1, design D6): the LIVE thread pages through TranscriptPage; a viewed
+ * ARCHIVED chapter pages through GroupThreadTranscript — no other thread's
+ * rows leak in. One fold downstream (groupOldestSeqOf, the dedupe, the
+ * entries mapping) serves both. */
+function groupPageFetch(
+  groupID: string,
+  threadID: string | null,
+  beforeSeq: number,
+  limit: number
+): Promise<AgentGroupMessage[]> {
+  if (threadID !== null) {
+    return client.groups.groupThreadTranscript(threadID, beforeSeq, limit);
+  }
+
+  return client.groups.transcriptPage(groupID, beforeSeq, limit);
+}
+
 /** Inserts or refreshes one group row in the rail's list (a fresh open or a
  * rename must not wait for the next groups:changed). */
 function upsertGroupRow(groups: AgentGroup[], row: AgentGroup): AgentGroup[] {
@@ -383,16 +423,27 @@ async function loadGroupEarlierPage(): Promise<void> {
   if (!groupID || s.oldestSeq === null || s.loadingEarlier) return;
 
   const before = s.oldestSeq;
+  // The viewed chapter decides the fetch (add-group-threads tasks 3.1):
+  // an archived browse pages its own thread; the live view pages the live
+  // thread as before.
+  const threadID = s.viewedGroupThreadID;
   useChatStore.setState({ loadingEarlier: true });
 
   try {
-    const page = await client.groups.transcriptPage(
+    const page = await groupPageFetch(
       groupID,
+      threadID,
       before,
       TRANSCRIPT_PAGE_SIZE
     );
 
-    if (useChatStore.getState().activeGroupID !== groupID) return;
+    // The stale view guard (add-group-threads tasks 3.1): a superseded
+    // fetch — the group switched, or another thread opened mid-page — must
+    // not write its rows into the new view.
+    const view = useChatStore.getState();
+
+    if (view.activeGroupID !== groupID || view.viewedGroupThreadID !== threadID)
+      return;
 
     const fresh = page.filter(
       (m: AgentGroupMessage): boolean => !seenGroupMessageIDs.has(m.MessageID)
@@ -409,7 +460,10 @@ async function loadGroupEarlierPage(): Promise<void> {
       loadingEarlier: false,
     });
   } catch (err: unknown) {
-    if (useChatStore.getState().activeGroupID !== groupID) return;
+    const view = useChatStore.getState();
+
+    if (view.activeGroupID !== groupID || view.viewedGroupThreadID !== threadID)
+      return;
     useChatStore.setState({
       error: errorMessage(err, "Failed to load earlier messages"),
       loadingEarlier: false,
@@ -967,11 +1021,16 @@ async function refreshTasksFor(groupID: string): Promise<void> {
  * copy-back replace after a regenerate, design D7) replaces in place. The
  * rendered entries re-map from the rows — the mapping is pure and the
  * MessageID-keyed entry ids keep the render stable. Events for a group that
- * is not open are ignored (its transcript loads on open). */
+ * is not open are ignored (its transcript loads on open), and while an
+ * ARCHIVED chapter is browsed read-only the live appends stand down
+ * (add-group-threads tasks 3.1): they land on the live thread, and the view
+ * returns there through the open path. */
 function ingestGroupMessage(groupID: string, row: AgentGroupMessage): void {
   const state = useChatStore.getState();
 
   if (state.activeGroupID !== groupID) return;
+
+  if (state.viewedGroupThreadID !== null) return;
 
   const known = seenGroupMessageIDs.has(row.MessageID);
   let rows: AgentGroupMessage[];
@@ -1420,6 +1479,10 @@ export const useChatStore = create<ExtendedChatStore>(
     groupTasks: [],
     busyGroups: new Set<string>(),
     groupRecipient: null,
+    // add-group-threads tasks 3.1: no listings fetched yet, and the live
+    // thread is every group's view until an archived child is opened.
+    groupThreads: {},
+    viewedGroupThreadID: null,
 
     models: [],
     modelOverride: "",
@@ -1464,24 +1527,27 @@ export const useChatStore = create<ExtendedChatStore>(
           skills: pickerSkills(null, []),
         });
 
-        // The deleted-agent sweep (add-buddy-panel): this fresh all-agents
+        // The deleted-agent sweep (refine-right-bar-agent-home design D4 —
+        // still the only seam a deletion reaches): this fresh all-agents
         // list is the chat side's authoritative roster, and the one seam a
-        // deletion reflects in — the agents menu deletes while the chat
-        // view is unmounted, and this init re-run lands the updated list on
-        // remount. A buddy tab whose agent is missing from the list is
-        // stale content: the agent, and every row the tab would read, is
-        // gone. The open tabs' own identities are what close — the sweep
-        // reads kind + payload here (the grammar this feature registered),
-        // and the kit's closeIdentities applies the close with the
-        // active-tab fallback.
+        // deletion reflects in — a delete can land while the chat view is
+        // unmounted, and this init re-run lands the updated list on
+        // remount. A workspace-file tab — the agent-scoped kind now that
+        // the buddy kind retired (design D6) — whose agent is missing from
+        // the list is stale content: the agent, and every file the tab
+        // would read, is gone. The open tabs' own identities are what
+        // close — the sweep reads kind + payload here (the grammar this
+        // feature registered), and the kit's closeIdentities applies the
+        // close with the active-tab fallback.
         const { tabs, closeIdentities } = usePanelStore.getState();
 
         const deadIdentities = tabs
-          .filter((t: PanelTab) => t.kind === "buddy")
+          .filter((t: PanelTab) => t.kind === "workspace-file")
           .filter((t: PanelTab) => {
-            // SAFETY: a buddy tab was opened through buddyTab, which shapes
-            // `data` exactly as BuddyTabData declares.
-            const { agentID } = t.data as BuddyTabData;
+            // SAFETY: a workspace-file tab was opened through
+            // workspaceFileTab, which shapes `data` exactly as
+            // WorkspaceFileTabData declares.
+            const { agentID } = t.data as WorkspaceFileTabData;
 
             return !agents.some((a: Agent) => a.ID === agentID);
           })
@@ -1532,6 +1598,22 @@ export const useChatStore = create<ExtendedChatStore>(
       }
     },
 
+    // The roster's row-replace seam (refine-right-bar-agent-home task 6.4,
+    // design D4): the right bar's in-place config pane bubbles its save
+    // here, so the home identity header's model · effort line and the
+    // description re-derive from the saved row without an init roundtrip.
+    // An unknown id is a no-op — the fresh all-agents list init fetches is
+    // the roster's authority, and creation never rides this seam.
+    updateAgent: (agent: Agent): void => {
+      if (!get().agents.some((a: Agent): boolean => a.ID === agent.ID)) return;
+
+      set({
+        agents: get().agents.map((a: Agent): Agent =>
+          a.ID === agent.ID ? agent : a
+        ),
+      });
+    },
+
     selectAgent: async (
       agentID: string,
       sessionID?: string | null
@@ -1550,6 +1632,10 @@ export const useChatStore = create<ExtendedChatStore>(
         groupMembers: [],
         groupTasks: [],
         groupRecipient: null,
+        // Leaving the group surface also leaves any archived chapter it
+        // browsed (add-group-threads tasks 3.1) — the per-group listings
+        // stay cached in groupThreads.
+        viewedGroupThreadID: null,
       });
       // The composer's model/effort pickers read the agent's provider
       // capabilities; a stale continuation must not overwrite a newer agent's.
@@ -1593,11 +1679,12 @@ export const useChatStore = create<ExtendedChatStore>(
       }
 
       // The opened session must belong to the agent being selected — with
-      // the all-agents list in the store, the plain newest row could belong
-      // to another agent. The listing is LIVE-ONLY (adopt-single-thread-per-
-      // agent design D2: schema v25's partial unique index), so this holds
-      // the agent's live thread or nothing — an archived row never reaches
-      // the frontend.
+      // the all-agents list in the store, an unscoped pick could land on
+      // another agent's row. The listing holds EVERY session, archived rows
+      // included (refine-roster-session-history design D8: AllSessions never
+      // dropped them — v25's backfill archived all but each agent's newest),
+      // so this filter scopes the agent's whole history: the live thread and
+      // the archived rows the rail's expansion renders.
       const agentSessions = sessions.filter(
         (s: Session): boolean => s.AgentID === agentID
       );
@@ -1606,9 +1693,11 @@ export const useChatStore = create<ExtendedChatStore>(
       // flow's landing, design D4/D5): no session is picked, none is created
       // — the composer starts empty and the send path mints the thread on
       // the first send. Subscriptions persist (the keep-set teardown above
-      // already closed orphans — an archived thread's subscription dies
-      // exactly here), so a background turn in the previously open session
-      // keeps streaming and its rail dot keeps working.
+      // closed only orphans — rows the fetched listing no longer holds), so
+      // the just-archived thread keeps its subscription: the listing retains
+      // ARCHIVED rows (refine-roster-session-history design D8), the row is
+      // quiet from here on (archived threads refuse turns), and its
+      // subscription dies with the row's eventual delete.
       if (sessionID === null) {
         set({
           activeSessionID: null,
@@ -1637,13 +1726,18 @@ export const useChatStore = create<ExtendedChatStore>(
         return;
       }
 
-      // The live-thread resolution (adopt-single-thread-per-agent design
-      // D3): the live-only listing holds the agent's thread or nothing —
-      // exactly one row loads its transcript, zero rows land on the
-      // session-less empty state, which is legitimate ONLY for a brand-new
-      // agent or a post-archive one. A stale explicit sessionID (a nav
-      // target naming an archived row) falls through to the same live
-      // resolution instead of opening a hidden session.
+      // The selection (refine-roster-session-history design D4): an explicit
+      // sessionID the agent's rows hold — LIVE or ARCHIVED — resolves that
+      // exact row; an archived id is the read-only open path and rides the
+      // same selectSession seam (subscribe, newest page, context read) as a
+      // live one. An absent id (a stale nav target naming a deleted row) or
+      // no id at all falls through to the default live resolution — the
+      // agent's newest row, which is its live thread: every turn appends
+      // there so its LastActivityAt stays freshest, and the archived rows'
+      // activity froze at their archive (this default and the rail's preview
+      // join are the two places that keep archived rows out of the live
+      // surface). Zero rows land on the session-less empty state, which is
+      // legitimate ONLY for a brand-new agent or a post-archive one.
       const next =
         sessionID && agentSessions.some((s: Session) => s.ID === sessionID)
           ? sessionID
@@ -1867,6 +1961,9 @@ export const useChatStore = create<ExtendedChatStore>(
         oldestSeq: null,
         loadingEarlier: false,
         lastTurnOutcome: null,
+        // The open path is the LIVE view (add-group-threads tasks 3.1):
+        // returning from an archived browse clears the read-only marker.
+        viewedGroupThreadID: null,
       });
       setBusy();
 
@@ -1893,6 +1990,11 @@ export const useChatStore = create<ExtendedChatStore>(
           loadingSession: false,
           oldestSeq: groupOldestSeqOf(page),
         });
+
+        // The group's thread listing rides the open (add-group-threads tasks
+        // 3.1) — the rail expansion's source and the archived browse's
+        // titles. Keep-going: a failed fetch leaves the current listing.
+        await get().listGroupThreads(groupID);
 
         // The opened group's live channel rides the same seam as the rail's
         // subscriptions (design D9): ensure it is listening even when
@@ -2013,6 +2115,153 @@ export const useChatStore = create<ExtendedChatStore>(
       await refreshTasksFor(groupID);
     },
 
+    // The group's thread listing (add-group-threads tasks 3.1, design D1):
+    // the rail expansion's children — the live chapter pinned first, the
+    // archived ones most recent first — and the archived browse's titles.
+    // Fired at group open, after a start or delete, and by the rail on
+    // expand. Keep-going (the refreshGroups contract): a failed fetch keeps
+    // the current listing for the next open or mutation to retry.
+    listGroupThreads: async (groupID: string): Promise<void> => {
+      try {
+        const threads = await client.groups.threads(groupID);
+
+        useChatStore.setState({
+          groupThreads: {
+            ...useChatStore.getState().groupThreads,
+            [groupID]: threads,
+          },
+        });
+      } catch {
+        // Keep the last known listing; the next open or mutation retries.
+      }
+    },
+
+    // The chapter boundary (add-group-threads tasks 3.1, design D5): begins
+    // a new chapter for the group. A member turn or group task in flight
+    // refuses backend-side — the refusal surfaces VERBATIM through the store
+    // error slot (the resumeSession precedent: no sentinel surgery) and
+    // NOTHING mutates: no listing churn, no view move. On success the
+    // listing refreshes (the archived chapter joined it) and the
+    // conversation lands on the fresh live thread through the existing
+    // group open path — the minted successor's transcript pages empty
+    // (TranscriptPage is live-scoped), so the landing IS the fresh chat.
+    startGroupThread: async (groupID: string): Promise<void> => {
+      try {
+        await client.groups.startThread(groupID);
+      } catch (err: unknown) {
+        set({ error: errorMessage(err, "Failed to start a new thread") });
+
+        return;
+      }
+
+      await get().listGroupThreads(groupID);
+      await get().openGroup(groupID);
+    },
+
+    // The read-only archive's per-entry delete (add-group-threads tasks
+    // 3.1, the deleteSession mirror): the backend removes the thread and
+    // its messages and refuses the group's live thread — that refusal
+    // surfaces VERBATIM through the store error (the rail toasts it) and
+    // nothing changes. On success the listing refreshes; deleting the VIEWED
+    // archived thread lands the view on the group's live thread through the
+    // existing open path (openGroup clears the read-only marker), exactly
+    // the deleteSession landing's live-thread rule.
+    deleteGroupThread: async (
+      groupID: string,
+      threadID: string
+    ): Promise<void> => {
+      try {
+        await client.groups.deleteGroupThread(threadID);
+      } catch (err: unknown) {
+        set({ error: errorMessage(err, "Failed to delete thread") });
+
+        return;
+      }
+
+      await get().listGroupThreads(groupID);
+
+      const state = useChatStore.getState();
+
+      if (
+        state.activeGroupID === groupID &&
+        state.viewedGroupThreadID === threadID
+      ) {
+        await get().openGroup(groupID);
+      }
+    },
+
+    // The archived chapter's read-only browse (add-group-threads tasks 3.1,
+    // design D6): the thread's transcript pages through the same fold
+    // machinery as the live open — the dedupe set, groupOldestSeqOf, the
+    // entries mapping — with `viewedGroupThreadID` marking the view. The
+    // marker stands the live-append ingest down (appends land on the live
+    // thread while the user reads the archive), and "load earlier" pages
+    // THIS thread (groupPageFetch routes by the marker). Going back to live
+    // is the existing group open path, which clears the marker. The loadSeq
+    // guard mirrors openGroup: a superseded load must not write state.
+    openGroupThread: async (
+      groupID: string,
+      threadID: string
+    ): Promise<void> => {
+      const seq = ++loadSeq;
+      eventBuffer = null;
+      clearPendingDeltas();
+      seenEventIDs = new Set<string>();
+      seenGroupMessageIDs = new Set<string>();
+      set({
+        activeGroupID: groupID,
+        activeAgentID: null,
+        activeSessionID: null,
+        entries: [],
+        groupMessages: [],
+        groupMembers: [],
+        groupTasks: [],
+        groupRecipient: null,
+        usage: null,
+        loadingSession: true,
+        error: null,
+        queue: [],
+        dispatching: false,
+        activeTurnID: null,
+        finishedTurnIDs: new Set<string>(),
+        modelOverride: "",
+        effortOverride: "",
+        oldestSeq: null,
+        loadingEarlier: false,
+        lastTurnOutcome: null,
+        viewedGroupThreadID: threadID,
+      });
+      setBusy();
+
+      try {
+        const page = await client.groups.groupThreadTranscript(
+          threadID,
+          0,
+          TRANSCRIPT_PAGE_SIZE
+        );
+
+        if (seq !== loadSeq) return;
+
+        seenGroupMessageIDs = new Set(
+          page.map((m: AgentGroupMessage): string => m.MessageID)
+        );
+
+        set({
+          groupMessages: page,
+          entries: mapGroupMessages(page),
+          loadingSession: false,
+          oldestSeq: groupOldestSeqOf(page),
+        });
+      } catch (err: unknown) {
+        if (seq !== loadSeq) return;
+
+        set({
+          error: errorMessage(err, "Failed to load thread"),
+          loadingSession: false,
+        });
+      }
+    },
+
     // The mention picker's explicit recipient (design D4): recorded between
     // the pick and the send, cleared with it.
     setGroupRecipient: (agentID: string | null): void => {
@@ -2130,7 +2379,17 @@ export const useChatStore = create<ExtendedChatStore>(
         ? remaining.filter((s: Session): boolean => s.AgentID === agentID)
         : [];
 
-      const next = agentRows[0]?.ID;
+      // The landing is the agent's LIVE thread (refine-roster-session-
+      // history design D7, task 5.3): the newest remaining row is not
+      // necessarily it — the listing keeps archived rows, and a just-flushed
+      // swap leftover can outrank the live thread until its next append. The
+      // live row wins when one exists; deleting the live thread itself has
+      // no live row left, and the newest remaining row is the fallback.
+      const next = (
+        agentRows.find(
+          (s: Session): boolean => s.ArchivedAt === LIVE_THREAD_ZERO_TIME
+        ) ?? agentRows[0]
+      )?.ID;
 
       if (next) {
         await get().selectSession(next);
@@ -2217,58 +2476,51 @@ export const useChatStore = create<ExtendedChatStore>(
       }));
     },
 
-    // The /new flow (adopt-single-thread-per-agent design D4/D5): archives
-    // the agent's live thread through client.chat.archiveSession — the same
-    // seam Telegram /new and every scheduled/webhook fire share — then lands
-    // on its session-less empty state (the explicit-null branch of
-    // selectAgent: windowing markers, pending deltas, queue, and turn-phase
-    // state all reset exactly like a fresh chat). Bare calls (the rail's
-    // per-agent + button, the composer's /new command) default to the active
-    // agent. On success a skipped tidy flush's note surfaces through the
-    // store error (the rail toasts it); a refusal — a turn in flight, or one
-    // parked on a pending approval, matched by the exact sentinel texts —
-    // surfaces its reason there and leaves EVERY view state untouched: the
-    // live thread stays open exactly as viewed.
+    // The /new flow (refine-roster-session-history "New chat starts a
+    // thread", the 2026-11-21 multi-live revision): mints a fresh untitled
+    // live session through client.chat.startSession and lands the
+    // conversation on it (the explicit-id branch of selectAgent: windowing
+    // markers, pending deltas, queue, and turn-phase state all reset like a
+    // fresh chat). NOTHING is archived and nothing is refused — the
+    // previous live thread stays live and listed, and a turn streaming on it
+    // keeps running (the new session's turn slot is free by construction).
+    // Bare calls (the composer's /new command, an agent conversation open,
+    // nothing open) default to the active agent. Only a backend failure
+    // surfaces through the store error slot, leaving the open view
+    // untouched.
     newChat: async (agentID?: string): Promise<void> => {
-      const target = agentID ?? get().activeAgentID;
+      // The routing by open conversation (add-group-threads design D8, task
+      // 3.2): with a group conversation open and no explicit agent target,
+      // /new starts a group thread — startGroupThread's guards refuse a
+      // member turn or task in flight and surface the reason through the
+      // same error slot. An explicit agent target (the rail's per-agent +,
+      // an agent conversation open, nothing open) behaves exactly as before.
+      const openGroupID = get().activeGroupID;
 
-      if (!target) return;
-
-      let result: ChatArchiveResult;
-
-      try {
-        result = await client.chat.archiveSession(target);
-      } catch (err: unknown) {
-        const message = errorMessage(err, "Failed to start a new chat");
-
-        // The refusals (the delete guard's precedent, two messages) match by
-        // their exact sentinel texts inside the wrapped chain — never a
-        // looser fragment. A recognized refusal surfaces its reason alone
-        // (the sentinel sentence onward: the busy guard's text, or the
-        // approval-pending one naming the parked command), dropping the
-        // backend's plumbing prefix; anything else surfaces raw. BOTH leave
-        // every view state untouched.
-        const refusal = message.includes(ARCHIVE_BUSY_SENTINEL)
-          ? message.slice(message.indexOf(ARCHIVE_BUSY_SENTINEL))
-          : message.includes(ARCHIVE_APPROVAL_SENTINEL)
-            ? message.slice(message.indexOf(ARCHIVE_APPROVAL_SENTINEL))
-            : null;
-
-        set({ error: refusal ?? message });
+      if (agentID === undefined && openGroupID !== null) {
+        await get().startGroupThread(openGroupID);
 
         return;
       }
 
-      await get().selectAgent(target, null);
+      const target = agentID ?? get().activeAgentID;
 
-      // The landing ran first (selectAgent clears the error slot); the
-      // fresh-start flow renders the flush's outcome note — why the tidy
-      // flush was skipped — on top of it, unless the landing itself failed
-      // (its load error is the one that matters). A flushed archive needs no
-      // announcement: the empty composer IS the fresh start.
-      if (!result.flushed && result.note !== "" && get().error === null) {
-        set({ error: result.note });
+      if (!target) return;
+
+      let fresh: Session;
+
+      try {
+        fresh = await client.chat.startSession(target);
+      } catch (err: unknown) {
+        set({ error: errorMessage(err, "Failed to start a new chat") });
+
+        return;
       }
+
+      // The landing names the minted row explicitly — the conversation moves
+      // to the fresh thread (full subscribe / newest-page / context load)
+      // while the previous live thread stays live and listed.
+      await get().selectAgent(target, fresh.ID);
     },
 
     // The /compact flow (add-manual-compaction design D3): compacts the
@@ -2321,6 +2573,43 @@ export const useChatStore = create<ExtendedChatStore>(
       }
 
       return true;
+    },
+
+    // Resume (refine-roster-session-history "Resume unarchives a thread",
+    // the 2026-11-21 multi-live revision): the archived banner's "Resume
+    // here". The unarchive runs backend-side — the chosen row's archive
+    // stamp clears and it joins the agent's live set alongside its other
+    // live threads; nothing is archived or refused. On success the listing
+    // refetches through the existing refreshSessions path (the sessions
+    // slice must show the joined row) and the conversation lands on the
+    // resumed session through selectAgent — the row is live now, so the
+    // plain explicit-id selection opens it with the full subscribe /
+    // newest-page / context load. A refusal surfaces the backend's reason
+    // verbatim in the store error slot (the inline composer notice's surface
+    // — the compactSession precedent) and mutates nothing: no selection
+    // change, no listing churn — the archived row stays open read-only
+    // exactly as viewed. No busy flag of its own: a single guarded call, the
+    // same posture as newChat/compactSession.
+    resumeSession: async (
+      agentID: string,
+      sessionID: string
+    ): Promise<void> => {
+      let resumed: Session;
+
+      try {
+        // The unarchive binding: resolves the resumed session as the store
+        // now holds it — the landing follows it.
+        const result = await client.chat.resumeSession(agentID, sessionID);
+
+        resumed = result.live;
+      } catch (err: unknown) {
+        set({ error: errorMessage(err, "Failed to resume session") });
+
+        return;
+      }
+
+      await get().refreshSessions(agentID);
+      await get().selectAgent(agentID, resumed.ID);
     },
 
     // Attachment keys ride the send (task 5.4, design D5): ready uploads

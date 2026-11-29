@@ -77,7 +77,9 @@ describe("DeliveriesModal", () => {
     useNavStore.setState({
       menu: "settings",
       chatTarget: null,
-      returnMenu: "agents",
+      // refine-right-bar-agent-home D7: "agents" left the Menu union; the
+      // seed only needs a plausible return target.
+      returnMenu: "schedules",
     });
   });
 

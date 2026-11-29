@@ -50,29 +50,36 @@ type Manager interface {
 	// the session from its first message.
 	CreateSession(ctx context.Context, agentID string) (sessions.Session, error)
 	// SessionForInbound resolves the agent's live (non-archived) thread for
-	// an inbound trigger (adopt-single-thread-per-agent design D3) — the one
-	// routing seam every entry surface shares: the desktop send path,
-	// scheduled fires, webhook deliveries, and telegram dispatch. The agent's
-	// live session returns as-is; when none exists one is minted (untitled,
-	// like CreateSession); when a concurrent surface mints first, the unique
-	// conflict re-resolves the winner — exactly one session results from a
-	// race (design D2). store.ErrNotFound when the agent does not exist.
+	// an inbound trigger (adopt-single-thread-per-agent design D3; the
+	// refine-roster-session-history 2026-11-21 revision re-keys it) — the
+	// one routing seam every entry surface shares: the desktop send path,
+	// scheduled fires, webhook deliveries, and telegram dispatch. The
+	// agent's most recently active live session returns as-is (several live
+	// sessions per agent may coexist — schema v27 dropped the v25 partial
+	// unique index); when none exists one is minted (untitled, like
+	// CreateSession). store.ErrNotFound when the agent does not exist.
 	// Group member sessions do not pass through this seam (design D3).
 	SessionForInbound(ctx context.Context, agentID string) (sessions.Session, error)
-	// ArchiveSession archives the agent's live thread (adopt-single-thread-
-	// per-agent design D4/D5): nothing is deleted, the session row is marked
-	// archived so the agent's next inbound trigger mints a fresh thread. The
-	// archive first refuses when the live thread has a turn in flight —
-	// ErrArchiveApprovalPending naming the approval when the turn is parked
-	// on one, ErrArchiveBusy otherwise (the delete precedent's guard, two
-	// messages); the archived state is left intact on a refusal. Before the
-	// write, a best-effort tidy flush runs one compaction pass over the
-	// thread's history (RunCompaction — the checkpoint lands, the memory
-	// flush rides the summarizer prompt); any flush failure (provider down,
-	// nothing compactable) becomes the result's note and the archive
-	// proceeds. An agent with no live thread is a safe no-op with a note
-	// (the delete precedent), as is an unknown agent's ErrNotFound.
-	ArchiveSession(ctx context.Context, agentID string) (ArchiveResult, error)
+	// StartSession mints the fresh live thread the new-chat action asks for
+	// (refine-roster-session-history "New chat starts a thread", the
+	// 2026-11-21 revision): a new untitled live session is created
+	// immediately and nothing else changes — no archive, no busy guard (the
+	// new session's turn slot is free by construction; a turn streaming on
+	// another of the agent's threads is untouched). The minted session is
+	// the agent's most recently created live one, so ambient inbound lands
+	// in it. store.ErrNotFound when the agent does not exist. The runtime
+	// titles the session from its first message.
+	StartSession(ctx context.Context, agentID string) (sessions.Session, error)
+	// ResumeSession unarchives the chosen archived session (refine-roster-
+	// session-history "Resume unarchives a thread", the 2026-11-21
+	// multi-live revision): the archive stamp clears and the session joins
+	// the agent's live set alongside its other live threads — no other
+	// session is archived, mutated, or refused, and the resumed transcript
+	// continues where it left off. Ordered refusals: the target must exist,
+	// belong to the agent, and be archived — an already-live target fails
+	// with ErrResumeLive and a foreign or absent one with store.ErrNotFound
+	// (store.ErrNotFound for an unknown agent too).
+	ResumeSession(ctx context.Context, agentID, sessionID string) (sessions.Session, error)
 	// CompactSession compacts the session on the user's explicit request
 	// (add-manual-compaction design D1, spec agent-runtime "Manual
 	// compaction"): the log boundary is taken at the last complete turn

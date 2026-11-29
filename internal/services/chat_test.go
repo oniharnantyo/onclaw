@@ -76,12 +76,18 @@ type fakeAgentManager struct {
 	contextUsageErr error
 
 	// inboundSession is what SessionForInbound resolves (the live-thread
-	// seam); archiveResult and archiveErr back the ArchiveSession mapping,
-	// and archived records the agents whose thread archived.
+	// seam); startedSession and startErr back the StartSession mapping, and
+	// started records the agents whose fresh thread was minted.
 	inboundSession sessions.Session
-	archiveResult  agents.ArchiveResult
-	archiveErr     error
-	archived       []string
+	startedSession sessions.Session
+	startErr       error
+	started        []string
+
+	// resumeSession and resumeErr back the ResumeSession mapping, and resumed
+	// records the "agentID|sessionID" resumes the runtime was asked for.
+	resumeSession sessions.Session
+	resumeErr     error
+	resumed       []string
 
 	// compactResult and compactErr back the CompactSession mapping, and
 	// compacted records the sessions whose compaction was requested.
@@ -93,6 +99,7 @@ type fakeAgentManager struct {
 	resolvedApprove   []string
 	resolvedDeny      []string
 	resolvedIDs       []string
+	sent              []string // session ids whose dispatch reached the runtime
 	regenerated       []string
 	resolvedInputs    []string // "session|interrupt|text|identifier|savedAs|savedLoginID"
 	begunTakeovers    []string // "session|interrupt"
@@ -131,16 +138,34 @@ func (m *fakeAgentManager) SessionForInbound(_ context.Context, agentID string) 
 	return sessions.Session{ID: "session-" + agentID, AgentID: agentID}, nil
 }
 
-// ArchiveSession records the archived agent and answers the fake's archive
-// result; archiveErr injects the guarded refusals.
-func (m *fakeAgentManager) ArchiveSession(_ context.Context, agentID string) (agents.ArchiveResult, error) {
-	if m.archiveErr != nil {
-		return agents.ArchiveResult{}, m.archiveErr
+// StartSession records the minted agent and answers the fake's fresh
+// session; startErr injects failures.
+func (m *fakeAgentManager) StartSession(_ context.Context, agentID string) (sessions.Session, error) {
+	if m.startErr != nil {
+		return sessions.Session{}, m.startErr
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.archived = append(m.archived, agentID)
-	return m.archiveResult, nil
+	m.started = append(m.started, agentID)
+	if m.startedSession.ID != "" {
+		return m.startedSession, nil
+	}
+	return sessions.Session{ID: "started-" + agentID, AgentID: agentID}, nil
+}
+
+// ResumeSession records the requested resume and answers the fake's resumed
+// session; resumeErr injects the guarded refusals.
+func (m *fakeAgentManager) ResumeSession(_ context.Context, agentID, sessionID string) (sessions.Session, error) {
+	if m.resumeErr != nil {
+		return sessions.Session{}, m.resumeErr
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.resumed = append(m.resumed, agentID+"|"+sessionID)
+	if m.resumeSession.ID != "" {
+		return m.resumeSession, nil
+	}
+	return sessions.Session{ID: sessionID, AgentID: agentID}, nil
 }
 
 // CompactSession records the compacted session and answers the fake's
@@ -156,10 +181,17 @@ func (m *fakeAgentManager) CompactSession(_ context.Context, sessionID string) (
 	return m.compactResult, nil
 }
 
-func (m *fakeAgentManager) Send(_ context.Context, _, _ string, _ ...string) (*agents.Turn, error) {
+// Send records the dispatched session and answers the guard refusals; a
+// successful send needs a real *agents.Turn, so the recorded pass-through
+// still fails with the unsupported error (the real-runtime send is
+// exercised in TestChatService_Send_ReturnsTurnID).
+func (m *fakeAgentManager) Send(_ context.Context, sessionID, _ string, _ ...string) (*agents.Turn, error) {
 	if m.sendErr != nil {
 		return nil, m.sendErr
 	}
+	m.mu.Lock()
+	m.sent = append(m.sent, sessionID)
+	m.mu.Unlock()
 	return nil, errors.New("fakeAgentManager: successful Send not supported; use the real runtime")
 }
 
@@ -385,6 +417,14 @@ func (s *fakeSessionsService) Archive(ctx context.Context, id string) error {
 	return s.store.Sessions().Archive(ctx, id, time.Time{})
 }
 
+func (s *fakeSessionsService) Archived(ctx context.Context, id string) (bool, error) {
+	row, err := s.store.Sessions().ByID(ctx, id)
+	if err != nil {
+		return false, err
+	}
+	return !row.ArchivedAt.IsZero(), nil
+}
+
 func (s *fakeSessionsService) SetTitle(ctx context.Context, id, title string) error {
 	return s.store.Sessions().SetTitle(ctx, id, title)
 }
@@ -470,51 +510,24 @@ func TestChatService_CreateSession_AdoptsLiveThread(t *testing.T) {
 	require.Equal(t, "agent1", session.AgentID)
 }
 
-// TestChatService_ArchiveSession_MapsResult pins the desktop /new surface
-// (adopt-single-thread-per-agent design D5): the runtime's archive result —
-// the tidy flush's outcome and its note — maps onto the frontend's render
-// shape.
-func TestChatService_ArchiveSession_MapsResult(t *testing.T) {
+// TestChatService_StartSession_MapsMint pins the desktop /new surface
+// (refine-roster-session-history "New chat starts a thread", the 2026-11-21
+// revision): the runtime's minted fresh session maps straight onto the
+// frontend's landing shape, and the agent is recorded as started.
+func TestChatService_StartSession_MapsMint(t *testing.T) {
 	turns := newFakeAgentManager()
-	turns.archiveResult = agents.ArchiveResult{
-		Flushed: true,
-		Note:    "tidied: the conversation was summarized before archiving",
-	}
+	turns.startedSession = sessions.Session{ID: "started-1", AgentID: "agent1"}
 	svc := newTestChatService(t, turns, &fakeSessionsService{store: fake.New()}, &recordingEmitter{})
 
-	res, err := svc.ArchiveSession(context.Background(), "agent1")
+	res, err := svc.StartSession(context.Background(), "agent1")
 	require.NoError(t, err)
-	require.True(t, res.Flushed)
-	require.Equal(t, "tidied: the conversation was summarized before archiving", res.Note)
-	require.Equal(t, []string{"agent1"}, turns.archived)
-}
+	require.Equal(t, "started-1", res.ID)
+	require.Equal(t, "agent1", res.AgentID)
+	require.Equal(t, []string{"agent1"}, turns.started)
 
-// TestChatService_ArchiveSession_BusyRefusal pins the guard mapping: the
-// busy refusal surfaces as its sentinel (the delete guard's precedent) so
-// the frontend can distinguish it and render the reason.
-func TestChatService_ArchiveSession_BusyRefusal(t *testing.T) {
-	turns := newFakeAgentManager()
-	turns.archiveErr = fmt.Errorf("archive session: %w", agents.ErrArchiveBusy)
-	svc := newTestChatService(t, turns, &fakeSessionsService{store: fake.New()}, &recordingEmitter{})
-
-	_, err := svc.ArchiveSession(context.Background(), "agent1")
-	require.ErrorIs(t, err, agents.ErrArchiveBusy)
-	require.Empty(t, turns.archived, "a refusal archives nothing")
-}
-
-// TestChatService_ArchiveSession_ApprovalPendingRefusal pins the distinct
-// "waiting on you" refusal: the sentinel carries through and the wrapped
-// text names the parked approval's command.
-func TestChatService_ArchiveSession_ApprovalPendingRefusal(t *testing.T) {
-	turns := newFakeAgentManager()
-	turns.archiveErr = fmt.Errorf("archive session: %w: awaiting approval of %q",
-		agents.ErrArchiveApprovalPending, "rm -rf /tmp/scratch")
-	svc := newTestChatService(t, turns, &fakeSessionsService{store: fake.New()}, &recordingEmitter{})
-
-	_, err := svc.ArchiveSession(context.Background(), "agent1")
-	require.ErrorIs(t, err, agents.ErrArchiveApprovalPending)
-	require.Contains(t, err.Error(), "rm -rf /tmp/scratch", "the refusal names the pending approval")
-	require.Empty(t, turns.archived, "a refusal archives nothing")
+	turns.startErr = store.ErrNotFound
+	_, err = svc.StartSession(context.Background(), "ghost")
+	require.ErrorIs(t, err, store.ErrNotFound)
 }
 
 // TestChatService_CompactSession_MapsResult pins the /compact surface
@@ -623,9 +636,13 @@ func TestChatService_Send_ReturnsTurnID(t *testing.T) {
 }
 
 func TestChatService_Send_PropagatesBusy(t *testing.T) {
+	// The session row exists and is live, so the archived fence passes the
+	// dispatch through to the runtime's busy refusal.
+	st := fake.New()
+	require.NoError(t, st.Sessions().Create(context.Background(), &store.Session{ID: "s1", AgentID: "agent1"}))
 	turns := newFakeAgentManager()
 	turns.sendErr = agents.ErrTurnInProgress
-	svc := newTestChatService(t, turns, &fakeSessionsService{store: fake.New()}, &recordingEmitter{})
+	svc := newTestChatService(t, turns, &fakeSessionsService{store: st}, &recordingEmitter{})
 
 	_, err := svc.Send(context.Background(), "s1", "hi", nil)
 	require.ErrorIs(t, err, agents.ErrTurnInProgress)

@@ -13,14 +13,6 @@ export const PROMPTS_STATUS = {
   FAILED: "failed",
 } as const;
 
-export interface AgentCardProps {
-  agent: Agent;
-  onChat: (id: string) => void;
-  onConfigure: (id: string) => void;
-  /** Re-runs prompt generation for a failed agent (card retry affordance). */
-  onRetry: (id: string) => void;
-}
-
 export interface AgentConfigPaneProps {
   agent: Agent;
   onClose?: () => void;
@@ -31,8 +23,6 @@ export interface AgentConfigPaneProps {
    */
   onDeleted: (id: string) => void;
 }
-
-export type AgentConfigModalProps = AgentConfigPaneProps;
 
 export interface CreateAgentModalProps {
   /** The loaded agents; the slug step validates uniqueness against them. */

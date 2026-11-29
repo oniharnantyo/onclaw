@@ -39,7 +39,7 @@ type TriggerChar = "/" | "@" | "$";
 /** Base slash commands; `/new` and `/compact` are intercepted locally before
  * any send. */
 const BASE_COMMANDS: readonly { cmd: string; desc: string }[] = [
-  { cmd: "/new", desc: "Archive this chat and start fresh" },
+  { cmd: "/new", desc: "Start a fresh thread — the current one stays live" },
   { cmd: "/compact", desc: "Compact this chat's context now" },
 ];
 
